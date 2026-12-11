@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type AnimationEvent as ReactAnimationEvent, type FormEvent, type MouseEvent as ReactMouseEvent, type TouchEvent as ReactTouchEvent } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type AnimationEvent as ReactAnimationEvent, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type TouchEvent as ReactTouchEvent } from 'react';
 import { playInterfaceSound as playCallSound, setInterfaceSoundOutputDevice, unlockInterfaceSounds, type InterfaceSoundName } from './callSounds';
 import type { NoiseSuppressorPipeline } from './audioNoiseSuppression';
 import { createPrivateRoom, parseInvite, signalUrl, type IceServerConfig, type Invite, type RoomParticipant, type RoomProfile, type SessionDescription } from './protocol';
@@ -900,13 +900,12 @@ function detectVoiceTrackSupport(track: MediaStreamTrack, fallback: VoiceSetting
 
 /**
  * Chromium's "detail" screen-content encoder becomes disproportionately
- * expensive when one captured track is fanned out to several peer
- * connections. Keep it for the one place where it helps (a healthy,
- * low-framerate, one-to-one share) and favour the real-time encoder whenever
- * latency or fan-out matters more than preserving tiny static text.
+ * expensive and aggressively drops framerate (down to 5–10 FPS) during motion.
+ * Reserve it for explicit 15 FPS static-content sharing and favour the real-time
+ * motion encoder for 30/45/60 FPS, multi-peer fan-out, or constrained links.
  */
 function preferredScreenContentHint(fps: FrameRate, peerCount: number, networkLevel = 0): 'detail' | 'motion' {
-  return fps >= 45 || peerCount > 1 || networkLevel > 0 ? 'motion' : 'detail';
+  return fps >= 30 || peerCount > 1 || networkLevel > 0 ? 'motion' : 'detail';
 }
 
 function setScreenContentHint(track: MediaStreamTrack | null | undefined, fps: FrameRate, peerCount: number, networkLevel = 0) {
@@ -915,6 +914,38 @@ function setScreenContentHint(track: MediaStreamTrack | null | undefined, fps: F
     track.contentHint = preferredScreenContentHint(fps, peerCount, networkLevel);
   } catch {
     // contentHint is advisory and is not implemented by every WebRTC engine.
+  }
+}
+
+function preferScreenVideoCodecs(transceiver: RTCRtpTransceiver | null | undefined) {
+  if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
+  const senderCodecs = RTCRtpSender.getCapabilities?.('video')?.codecs;
+  if (!senderCodecs?.length) return;
+  const receiverCodecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs;
+  const codecKey = (codec: RTCRtpCodec) => `${codec.mimeType.toLowerCase()}|${codec.clockRate}|${codec.sdpFmtpLine ?? ''}`;
+  const receiverSet = receiverCodecs?.length ? new Set(receiverCodecs.map(codecKey)) : null;
+  const compatible = receiverSet ? senderCodecs.filter(codec => receiverSet.has(codecKey(codec))) : senderCodecs;
+  const pool = compatible.length ? compatible : senderCodecs;
+
+  const h264: RTCRtpCodec[] = [];
+  const rtx: RTCRtpCodec[] = [];
+  const other: RTCRtpCodec[] = [];
+  for (const codec of pool) {
+    const mime = codec.mimeType.toLowerCase();
+    if (mime === 'video/h264') h264.push(codec);
+    else if (mime === 'video/rtx') rtx.push(codec);
+    else other.push(codec);
+  }
+  if (!h264.length) return;
+  h264.sort((left, right) => {
+    const leftMode1 = left.sdpFmtpLine?.includes('packetization-mode=1') ? 0 : 1;
+    const rightMode1 = right.sdpFmtpLine?.includes('packetization-mode=1') ? 0 : 1;
+    return leftMode1 - rightMode1;
+  });
+  try {
+    transceiver.setCodecPreferences([...h264, ...rtx, ...other]);
+  } catch {
+    // Alguns navegadores rejeitam preferências específicas de codec; mantém a ordem padrão.
   }
 }
 
@@ -931,16 +962,16 @@ async function configureScreenSender(sender: RTCRtpSender | null, resolution: Re
   parameters.encodings[0]!.maxBitrate = Math.round((adaptive ? adaptiveTargetBitrateMbps(resolution, fps, peerCount, networkLevel) : manualMbps) * 1_000_000);
   parameters.encodings[0]!.maxFramerate = adaptive ? Math.max(12, Math.round(fps * profile.frameRateFactor)) : fps;
   parameters.encodings[0]!.scaleResolutionDownBy = adaptive ? profile.scaleResolutionDownBy : 1;
-  // Mantém a resolução da trilha compartilhada e delega a redução por conexão a scaleResolutionDownBy;
-  // caso contrário, 'balanced' em um único par reduz a captura para todos os espectadores.
-  parameters.degradationPreference = 'maintain-resolution';
+  // Em chamadas 1-para-1 com alta fluidez (45/60 FPS), prioriza manter o FPS liso; com vários
+  // espectadores, mantém a resolução da trilha compartilhada e delega redução a scaleResolutionDownBy.
+  parameters.degradationPreference = peerCount === 1 && fps >= 45 ? 'maintain-framerate' : 'maintain-resolution';
   try {
     await sender.setParameters(parameters);
   } catch {
     // Alguns motores não aceitam escala por encoding para captura de tela. O limite
     // de bitrate e FPS ainda é útil nesses casos.
     delete parameters.encodings[0]!.scaleResolutionDownBy;
-    parameters.degradationPreference = adaptive && peerCount === 1 ? 'balanced' : 'maintain-resolution';
+    parameters.degradationPreference = peerCount === 1 ? (fps >= 45 ? 'maintain-framerate' : adaptive ? 'balanced' : 'maintain-resolution') : 'maintain-resolution';
     await sender.setParameters(parameters).catch(() => undefined);
   }
 }
@@ -1262,6 +1293,10 @@ export default function RoomApp() {
   const dismissMobileOverlayRef = useRef<() => void>(() => undefined);
   const staleMobileOverlayCleanedRef = useRef(false);
   const fullscreenHideTimerRef = useRef<number | null>(null);
+  const fullscreenLastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const fullscreenSuppressMoveUntilRef = useRef(0);
+  const fullscreenTouchDraggedRef = useRef(false);
+  const fullscreenTouchStartRef = useRef<{ x: number; y: number } | null>(null);
   const skipOverlayHistoryBackRef = useRef(false);
 
   useEffect(() => {
@@ -1978,6 +2013,9 @@ export default function RoomApp() {
     call.direction = 'sendrecv';
     screenVideo.direction = 'sendrecv';
     screenAudio.direction = 'sendrecv';
+    if (record.pc.signalingState === 'have-remote-offer') {
+      preferScreenVideoCodecs(screenVideo);
+    }
     record.callAudioSender = call.sender;
     record.screenAudioSender = screenAudio.sender;
     record.screenVideoSender = screenVideo.sender;
@@ -2096,6 +2134,7 @@ export default function RoomApp() {
       const screenAudio = localScreenStreamRef.current?.getAudioTracks()[0] ?? null;
       const callTransceiver = pc.addTransceiver(microphone ?? 'audio', { direction: 'sendrecv' });
       const videoTransceiver = pc.addTransceiver(screenVideo ?? 'video', { direction: 'sendrecv' });
+      preferScreenVideoCodecs(videoTransceiver);
       const screenAudioTransceiver = pc.addTransceiver(screenAudio ?? 'audio', { direction: 'sendrecv' });
       record.callAudioSender = callTransceiver.sender;
       record.callAudioReceiver = callTransceiver.receiver;
@@ -3457,13 +3496,58 @@ export default function RoomApp() {
     setFullscreenControlsVisible(true);
   }
 
+  function handleStagePointerDown(event: ReactPointerEvent<HTMLElement>) {
+    if (!effectiveFullscreen) return;
+    if (event.pointerType === 'touch' || event.pointerType === 'pen') {
+      fullscreenTouchStartRef.current = { x: event.clientX, y: event.clientY };
+      fullscreenTouchDraggedRef.current = false;
+    }
+    const target = event.target;
+    if (target instanceof Element && target.closest('.host-call-dock, .fullscreen-exit-button')) {
+      revealFullscreenControls();
+    }
+  }
+
+  function handleStagePointerMove(event: ReactPointerEvent<HTMLElement>) {
+    if (!effectiveFullscreen) return;
+    if (event.pointerType === 'touch' || event.pointerType === 'pen') {
+      const start = fullscreenTouchStartRef.current;
+      if (!start) return;
+      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 12) {
+        fullscreenTouchDraggedRef.current = true;
+        revealFullscreenControls();
+      }
+      return;
+    }
+    if (event.pointerType === 'mouse') {
+      const last = fullscreenLastPointerRef.current;
+      const movedEnough = !last || Math.hypot(event.clientX - last.x, event.clientY - last.y) >= 6;
+      if (!movedEnough) return;
+      fullscreenLastPointerRef.current = { x: event.clientX, y: event.clientY };
+      if (performance.now() >= fullscreenSuppressMoveUntilRef.current) {
+        revealFullscreenControls();
+      }
+    }
+  }
+
   function handleStageClick(event: ReactMouseEvent<HTMLElement>) {
     if (!effectiveFullscreen) return;
     const target = event.target;
     if (!(target instanceof Element)) return;
     if (target.closest('.host-call-dock, .fullscreen-exit-button, .mobile-sheet-layer, .screen-tile-focus')) return;
     if (audioMenuOpen || screenMenuOpen || moreMenuOpen || leaveMenuOpen) return;
-    setFullscreenControlsVisible(visible => !visible);
+    if (fullscreenTouchDraggedRef.current) {
+      fullscreenTouchDraggedRef.current = false;
+      return;
+    }
+    if (fullscreenControlsVisible) {
+      clearFullscreenHideTimer();
+      fullscreenSuppressMoveUntilRef.current = performance.now() + 350;
+      fullscreenLastPointerRef.current = { x: event.clientX, y: event.clientY };
+      setFullscreenControlsVisible(false);
+    } else {
+      revealFullscreenControls();
+    }
   }
 
   async function togglePictureInPicture() {
@@ -4224,7 +4308,8 @@ export default function RoomApp() {
         <section
           ref={stageRef}
           className={`share-stage unified-room-stage ${sharingParticipants.length ? 'has-screens' : ''} ${effectiveFullscreen ? 'is-fullscreen' : ''} ${effectiveFullscreen && !fullscreenControlsVisible ? 'is-hud-hidden' : ''}`}
-          onMouseMove={effectiveFullscreen ? revealFullscreenControls : undefined}
+          onPointerDown={effectiveFullscreen ? handleStagePointerDown : undefined}
+          onPointerMove={effectiveFullscreen ? handleStagePointerMove : undefined}
           onClick={effectiveFullscreen ? handleStageClick : undefined}
         >
           {session && sharingParticipants.length === 0 && <button className={`stage-room-pill ${copied === 'code' ? 'is-copied' : ''}`} type="button" onClick={() => void copyValue('code')} disabled={!session.joinCode} aria-label={copied === 'code' ? `Código ${roomLabel} copiado` : `Copiar código da sala ${roomLabel}`} title="Copiar código da sala"><MotionIcon active={copied === 'code'} activeIcon="check" inactiveIcon="copy"/><span className="stage-room-pill-copy"><span className="stage-room-pill-default"><span>Sala</span><strong>{roomLabel}</strong></span><span className="stage-room-pill-copied" aria-hidden={copied !== 'code'}>Código copiado</span></span></button>}

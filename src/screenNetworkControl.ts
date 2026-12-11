@@ -315,16 +315,35 @@ export function updateAdaptiveNetworkLevel(
     && lowRtt;
   const effectiveBandwidthLimited = metrics.bandwidthLimited && !bandwidthHeadroomCoversTarget;
 
+  // WebRTC GCC is application-limited when screen content compresses well below maxBitrate
+  // (e.g. 1080p60 sending 2.5–4 Mb/s against a 14 Mb/s target). In that state, availableOutgoingMbps
+  // probes only modestly above actual send rate and must not be mistaken for congestion.
+  const applicationLimitedHeadroom = !metrics.bandwidthLimited
+    && lowLoss
+    && lowRtt
+    && metrics.availableOutgoingMbps !== null
+    && metrics.outboundMbps !== null
+    && metrics.availableOutgoingMbps >= Math.max(metrics.outboundMbps * 1.25, 0.5);
+  const applicationLimitedRecovery = applicationLimitedHeadroom
+    && metrics.outboundMbps !== null
+    && metrics.outboundMbps < targetMbps * 0.75
+    && metrics.availableOutgoingMbps !== null
+    && metrics.availableOutgoingMbps >= Math.max(metrics.outboundMbps * 1.5, 0.75);
+
   const poor = effectiveBandwidthLimited
     || (metrics.packetLoss !== null && metrics.packetLoss >= 0.06)
     || (metrics.rttMs !== null && metrics.rttMs >= 450)
-    || (metrics.availableOutgoingMbps !== null && metrics.availableOutgoingMbps < targetMbps * 0.85);
+    || (metrics.availableOutgoingMbps !== null
+      && metrics.availableOutgoingMbps < targetMbps * 0.85
+      && !applicationLimitedHeadroom);
 
   const healthy = lowLoss
     && lowRtt
     && (metrics.bandwidthLimited
       ? bandwidthHeadroomForRecovery
-      : (metrics.availableOutgoingMbps === null || metrics.availableOutgoingMbps >= recoveryTarget));
+      : (metrics.availableOutgoingMbps === null
+        || metrics.availableOutgoingMbps >= recoveryTarget
+        || applicationLimitedRecovery));
 
   if (poor) {
     record.poorNetworkSamples += 1;

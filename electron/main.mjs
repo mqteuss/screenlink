@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker, session, shell } from 'electron';
 import { createServer as createNetServer } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -25,10 +25,18 @@ let appUrlToLoad = '';
 let disposeProfileIpc = null;
 let disposeDisplayMedia = null;
 let updateManager = null;
+let powerSaveBlockerId = null;
 let microphonePermissionState = 'prompt';
 let microphonePermissionRequest = null;
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+// Mantém a captura de tela em 60 FPS no Windows (evita o teto padrão de 50% de CPU do capturador
+// WebRTC) e impede que o Chromium reduza a taxa de quadros quando o app fica atrás de outra janela.
+app.commandLine.appendSwitch('webrtc-max-cpu-consumption-percentage', '100');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 app.setName('ScreenLink');
 app.setAppUserModelId(APP_ID);
 
@@ -264,10 +272,12 @@ async function createMainWindow() {
       sandbox: true,
       webSecurity: true,
       spellcheck: false,
+      backgroundThrottling: false,
       devTools: !app.isPackaged
     }
   });
 
+  window.webContents.setBackgroundThrottling(false);
   mainWindow = window;
   configureWindowSecurity(window);
   window.once('ready-to-show', () => window.show());
@@ -279,6 +289,9 @@ async function createMainWindow() {
 }
 
 async function bootstrap() {
+  if (powerSaveBlockerId === null || !powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+    powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+  }
   configureSession();
   disposeProfileIpc = registerProfileIpc({
     ipcMain,
@@ -335,6 +348,10 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) {
+    powerSaveBlocker.stop(powerSaveBlockerId);
+  }
+  powerSaveBlockerId = null;
   disposeDisplayMedia?.();
   disposeDisplayMedia = null;
   disposeProfileIpc?.();

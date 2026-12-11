@@ -350,4 +350,53 @@ function makeVideoStats({
   }
 }
 
+// 8. Application-limited (ALR) high-FPS stream (1080p60) must not falsely degrade or deadlock recovery
+{
+  const target1080p60 = adaptiveTargetBitrateMbps(1080, 60, 1, 0); // 14.0 Mb/s
+  assert.equal(target1080p60, 14.0);
+  const alrPeer = { networkLevel: 0, poorNetworkSamples: 0, healthyNetworkSamples: 0 };
+  for (let i = 0; i < 8; i += 1) {
+    assert.equal(
+      updateAdaptiveNetworkLevel(
+        alrPeer,
+        { rttMs: 12, packetLoss: 0, availableOutgoingMbps: 5.7, outboundMbps: 2.6, bandwidthLimited: false },
+        target1080p60
+      ),
+      false
+    );
+  }
+  assert.equal(alrPeer.networkLevel, 0);
+
+  // If an ALR stream did drop temporarily, it must recover back to level 0 when sending well below target with ample headroom
+  const recoveringAlr = { networkLevel: 2, poorNetworkSamples: 0, healthyNetworkSamples: 0 };
+  for (let i = 0; i < 10; i += 1) {
+    const currentTarget = adaptiveTargetBitrateMbps(1080, 60, 1, recoveringAlr.networkLevel);
+    const recoveryTarget = adaptiveTargetBitrateMbps(1080, 60, 1, Math.max(0, recoveringAlr.networkLevel - 1));
+    updateAdaptiveNetworkLevel(
+      recoveringAlr,
+      { rttMs: 10, packetLoss: 0, availableOutgoingMbps: 6.5, outboundMbps: 2.6, bandwidthLimited: false },
+      currentTarget,
+      recoveryTarget
+    );
+  }
+  assert.equal(recoveringAlr.networkLevel, 0);
+
+  // A genuinely capped 2.0 Mb/s link at level 2 (target 1.73 Mb/s, outbound 1.5 Mb/s) must NOT oscillate upward
+  const cappedLink = { networkLevel: 2, poorNetworkSamples: 0, healthyNetworkSamples: 0 };
+  for (let i = 0; i < 10; i += 1) {
+    const currentTarget = adaptiveTargetBitrateMbps(720, 30, 1, cappedLink.networkLevel);
+    const recoveryTarget = adaptiveTargetBitrateMbps(720, 30, 1, Math.max(0, cappedLink.networkLevel - 1));
+    assert.equal(
+      updateAdaptiveNetworkLevel(
+        cappedLink,
+        { rttMs: 25, packetLoss: 0, availableOutgoingMbps: 2.0, outboundMbps: 1.5, bandwidthLimited: false },
+        currentTarget,
+        recoveryTarget
+      ),
+      false
+    );
+  }
+  assert.equal(cappedLink.networkLevel, 2);
+}
+
 console.log('ALL screenNetworkControl tests passed.');
