@@ -4,6 +4,26 @@ import type { NoiseSuppressorPipeline } from './audioNoiseSuppression';
 import { createPrivateRoom, parseInvite, signalUrl, type IceServerConfig, type Invite, type RoomParticipant, type RoomProfile, type SessionDescription } from './protocol';
 import { loadStoredProfile, prepareAvatar, profileStorageKind, saveStoredProfile, type DesktopDisplaySource, type DesktopUpdateState } from './profileStore';
 import { AndroidMark, BrandMark, Icon, MotionIcon, WindowsMark } from './components/Icons';
+import { FriendsPanel, IncomingInviteBanner } from './components/FriendsPanel';
+import {
+  acceptFriendRequest,
+  ensureOwnProfile,
+  fetchFriendsSnapshot,
+  removeFriendship,
+  respondToRoomInvite,
+  sendDirectRoomInvite,
+  sendFriendRequestByUsername,
+  signInAccount,
+  signOutAccount,
+  signUpAccount,
+  subscribeFriendsRealtime,
+  supabase,
+  syncCloudProfile,
+  touchPresenceHeartbeat,
+  type CloudProfile,
+  type FriendsSnapshot,
+  type IncomingRoomInvite
+} from './supabaseClient';
 import { ChatComposer, type ChatComposerHandle } from './components/ChatComposer';
 import {
   ADAPTIVE_NETWORK_PROFILES,
@@ -1238,6 +1258,24 @@ export default function RoomApp() {
   }));
   const [participantVolumes, setParticipantVolumes] = useState<Record<string, number>>({});
   const [screenVolumes, setScreenVolumes] = useState<Record<string, number>>({});
+  const [authUserId, setAuthUserId] = useState<string | null>(null);
+  const [cloudProfile, setCloudProfile] = useState<CloudProfile | null>(null);
+  const [friendsSnapshot, setFriendsSnapshot] = useState<FriendsSnapshot>({
+    friends: [],
+    incomingRequests: [],
+    outgoingRequests: [],
+    incomingInvites: []
+  });
+  const [invitedFriendIds, setInvitedFriendIds] = useState<Set<string>>(() => new Set());
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
+  const [copiedUsername, setCopiedUsername] = useState(false);
+
+  const authUserIdRef = useRef<string | null>(null);
+  const onlinePresenceIdsRef = useRef<Set<string>>(new Set());
+  const seenRoomInviteIdsRef = useRef<Set<string>>(new Set());
+  const pendingFriendInviteIdsRef = useRef<Set<string>>(new Set());
 
   const socketRef = useRef<WebSocket | null>(null);
   const iceServersRef = useRef<IceServerConfig[]>([]);
@@ -2205,6 +2243,19 @@ export default function RoomApp() {
           const peer = await createPeer(participant.id, true);
           if (message.resumed && peer.pc.connectionState === 'disconnected') await restartPeerIce(peer);
         }));
+      if (pendingFriendInviteIdsRef.current.size > 0 && authUserIdRef.current && message.invite.token) {
+        const queued = [...pendingFriendInviteIdsRef.current];
+        pendingFriendInviteIdsRef.current.clear();
+        for (const recipientId of queued) {
+          void sendDirectRoomInvite({
+            senderId: authUserIdRef.current,
+            recipientId,
+            roomId: message.invite.roomId,
+            roomToken: message.invite.token,
+            joinCode: message.joinCode
+          });
+        }
+      }
       updateSelfMediaState();
       flushPendingChat();
       return;
@@ -2973,6 +3024,223 @@ export default function RoomApp() {
     disposeMicrophonePipeline();
   }, [destroyPeer, disposeMicrophonePipeline]);
 
+  useEffect(() => {
+    authUserIdRef.current = authUserId;
+  }, [authUserId]);
+
+  const refreshFriends = useCallback(async (uid: string | null = authUserIdRef.current) => {
+    if (!uid) return;
+    const snap = await fetchFriendsSnapshot(uid, onlinePresenceIdsRef.current);
+    for (const inv of snap.incomingInvites) {
+      if (!seenRoomInviteIdsRef.current.has(inv.id)) {
+        seenRoomInviteIdsRef.current.add(inv.id);
+        playSound('participantJoined');
+      }
+    }
+    setFriendsSnapshot(snap);
+  }, [playSound]);
+
+  useEffect(() => {
+    let active = true;
+    const syncSession = async (uid: string | null) => {
+      if (!active) return;
+      authUserIdRef.current = uid;
+      setAuthUserId(uid);
+      if (!uid) {
+        setCloudProfile(null);
+        setFriendsSnapshot({ friends: [], incomingRequests: [], outgoingRequests: [], incomingInvites: [] });
+        seenRoomInviteIdsRef.current.clear();
+        return;
+      }
+      const ensured = await ensureOwnProfile(
+        uid,
+        undefined,
+        profileRef.current.name,
+        profileRef.current.avatar,
+        profileRef.current.status
+      );
+      if (!active) return;
+      if (ensured) {
+        setCloudProfile(ensured);
+        const synced: RoomProfile = {
+          ...profileRef.current,
+          name: normalizeName(ensured.display_name),
+          avatar: AVATARS.some(item => item.id === ensured.avatar) ? ensured.avatar : profileRef.current.avatar,
+          status: normalizeStatus(ensured.status_text)
+        };
+        profileRef.current = synced;
+        setProfile(synced);
+        profileNameDraftRef.current = synced.name;
+        setProfileNameDraft(synced.name);
+        profileStatusDraftRef.current = synced.status;
+        setProfileStatusDraft(synced.status);
+      }
+      await touchPresenceHeartbeat(uid).catch(() => undefined);
+      if (active) await refreshFriends(uid);
+    };
+
+    void supabase.auth.getSession().then(({ data }) => syncSession(data.session?.user?.id ?? null));
+    const { data: authSub } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      void syncSession(nextSession?.user?.id ?? null);
+    });
+    return () => {
+      active = false;
+      authSub.subscription.unsubscribe();
+    };
+  }, [refreshFriends]);
+
+  useEffect(() => {
+    if (!authUserId) return undefined;
+    const unsubscribe = subscribeFriendsRealtime(authUserId, {
+      onDataChanged: () => { void refreshFriends(authUserId); },
+      onPresenceChanged: onlineIds => {
+        onlinePresenceIdsRef.current = onlineIds;
+        setFriendsSnapshot(current => ({
+          ...current,
+          friends: current.friends
+            .map(item => ({
+              ...item,
+              online: onlineIds.has(item.profile.id) || (Date.now() - Date.parse(item.profile.last_seen_at) <= 95_000)
+            }))
+            .sort((a, b) => Number(b.online) - Number(a.online) || a.profile.display_name.localeCompare(b.profile.display_name))
+        }));
+      }
+    });
+    const heartbeat = window.setInterval(() => {
+      void touchPresenceHeartbeat(authUserId).catch(() => undefined);
+      void refreshFriends(authUserId);
+    }, 45_000);
+    return () => {
+      unsubscribe();
+      window.clearInterval(heartbeat);
+    };
+  }, [authUserId, refreshFriends]);
+
+  async function handleAccountSignIn(emailInput: string, passwordInput: string) {
+    setAuthBusy(true);
+    setAuthError('');
+    setAuthNotice('');
+    const result = await signInAccount(emailInput, passwordInput);
+    setAuthBusy(false);
+    if (result.error) setAuthError(result.error);
+  }
+
+  async function handleAccountSignUp(emailInput: string, passwordInput: string, usernameInput: string) {
+    setAuthBusy(true);
+    setAuthError('');
+    setAuthNotice('');
+    const result = await signUpAccount({
+      email: emailInput,
+      password: passwordInput,
+      username: usernameInput,
+      displayName: profileRef.current.name !== 'Você' ? profileRef.current.name : usernameInput,
+      avatar: AVATARS.some(item => item.id === profileRef.current.avatar) ? profileRef.current.avatar : 'orbit',
+      statusText: profileRef.current.status
+    });
+    setAuthBusy(false);
+    if (result.error) {
+      setAuthError(result.error);
+    } else if (result.needsEmailConfirmation) {
+      setAuthNotice('Conta criada! Verifique seu e-mail para confirmar e depois faça login.');
+    }
+  }
+
+  async function handleAccountSignOut() {
+    await signOutAccount();
+    setInvitedFriendIds(new Set());
+  }
+
+  async function handleSendFriendRequest(rawUsername: string) {
+    if (!authUserIdRef.current) return { ok: false, message: 'Entre na sua conta primeiro.' };
+    const result = await sendFriendRequestByUsername(authUserIdRef.current, rawUsername);
+    if (result.ok) await refreshFriends(authUserIdRef.current);
+    return result;
+  }
+
+  async function handleAcceptFriendRequest(friendshipId: string) {
+    await acceptFriendRequest(friendshipId);
+    await refreshFriends(authUserIdRef.current);
+  }
+
+  async function handleRemoveFriendship(friendshipId: string) {
+    await removeFriendship(friendshipId);
+    await refreshFriends(authUserIdRef.current);
+  }
+
+  function markFriendInvitedTemporarily(friendId: string) {
+    setInvitedFriendIds(prev => {
+      const next = new Set(prev);
+      next.add(friendId);
+      return next;
+    });
+    window.setTimeout(() => {
+      setInvitedFriendIds(prev => {
+        if (!prev.has(friendId)) return prev;
+        const next = new Set(prev);
+        next.delete(friendId);
+        return next;
+      });
+    }, 3_500);
+  }
+
+  async function handleInviteFriend(friendId: string) {
+    const uid = authUserIdRef.current;
+    if (!uid) return;
+    markFriendInvitedTemporarily(friendId);
+    const active = sessionRef.current;
+    if (active && active.invite.token && mode === 'connected') {
+      await sendDirectRoomInvite({
+        senderId: uid,
+        recipientId: friendId,
+        roomId: active.invite.roomId,
+        roomToken: active.invite.token,
+        joinCode: active.joinCode || ''
+      });
+    } else {
+      pendingFriendInviteIdsRef.current.add(friendId);
+      await createRoom();
+    }
+  }
+
+  async function handleAcceptIncomingInvite(invite: IncomingRoomInvite) {
+    void unlockInterfaceSounds();
+    setFriendsSnapshot(prev => ({
+      ...prev,
+      incomingInvites: prev.incomingInvites.filter(item => item.id !== invite.id)
+    }));
+    void respondToRoomInvite(invite.id, 'accepted');
+    const nextSession: Session = {
+      invite: { roomId: invite.roomId, token: invite.roomToken },
+      joinCode: invite.joinCode
+    };
+    setError('');
+    hasJoinedRoomRef.current = false;
+    roomRecoveryDeadlineRef.current = 0;
+    setSignalingConnected(false);
+    mediaRequestEpochRef.current += 1;
+    sessionRef.current = nextSession;
+    history.replaceState(null, '', `${location.pathname}#${new URLSearchParams({ room: invite.roomId, key: invite.roomToken })}`);
+    setSession(nextSession);
+    setMode('connecting');
+    setControlsOpen(false);
+    setChatOpen(!usesCompactLayout());
+    void acquireMicrophone();
+  }
+
+  function handleDeclineIncomingInvite(invite: IncomingRoomInvite) {
+    setFriendsSnapshot(prev => ({
+      ...prev,
+      incomingInvites: prev.incomingInvites.filter(item => item.id !== invite.id)
+    }));
+    void respondToRoomInvite(invite.id, 'declined');
+  }
+
+  function handleCopyOwnUsername(handle: string) {
+    void navigator.clipboard?.writeText(`@${handle}`).catch(() => undefined);
+    setCopiedUsername(true);
+    window.setTimeout(() => setCopiedUsername(false), 1_800);
+  }
+
   function updateProfile(next: Partial<RoomProfile>) {
     profileEditRevisionRef.current += 1;
     const updated = { ...profileRef.current, ...next, name: normalizeName(next.name ?? profileRef.current.name), avatar: normalizeAvatar(next.avatar ?? profileRef.current.avatar), status: normalizeStatus(next.status ?? profileRef.current.status), device: isMobileDevice() ? 'mobile' : 'desktop' } as RoomProfile;
@@ -2981,6 +3249,16 @@ export default function RoomApp() {
     const id = selfIdRef.current;
     if (id && participantsRef.current[id]) updateParticipant({ ...participantsRef.current[id], ...updated });
     updateSelfMediaState();
+    if (authUserIdRef.current) {
+      const safeAvatar = AVATARS.some(item => item.id === updated.avatar) ? updated.avatar : undefined;
+      void syncCloudProfile(authUserIdRef.current, {
+        display_name: updated.name,
+        status_text: updated.status,
+        ...(safeAvatar ? { avatar: safeAvatar } : {})
+      }).then(({ profile: saved }) => {
+        if (saved) setCloudProfile(saved);
+      });
+    }
   }
 
   function commitProfileName() {
@@ -4162,6 +4440,25 @@ export default function RoomApp() {
           <div className="section-heading"><h3>Na chamada</h3><small>{connectedParticipants.length} conectado{connectedParticipants.length === 1 ? '' : 's'}</small></div>
           <div className="unified-participant-list">{connectedParticipants.map(participant => <div key={participant.id}><Avatar avatar={participant.avatar} name={participant.name} speaking={speakingIds.has(participant.id)} size="small"/><span><strong>{participant.name}{participant.id === selfId && participant.name.trim().toLowerCase() !== 'você' ? ' · você' : ''}</strong><small>{participant.sharing ? 'Compartilhando tela' : participant.microphoneEnabled ? 'Microfone ativo' : participant.status}</small></span>{participant.id === leaderId && <Icon name="crown"/>}</div>)}</div>
         </section>}
+        <FriendsPanel
+          signedIn={Boolean(authUserId)}
+          cloudProfile={cloudProfile}
+          snapshot={friendsSnapshot}
+          inRoom={Boolean(session && mode === 'connected')}
+          invitedFriendIds={invitedFriendIds}
+          authBusy={authBusy}
+          authError={authError}
+          authNotice={authNotice}
+          onSignIn={handleAccountSignIn}
+          onSignUp={handleAccountSignUp}
+          onSignOut={handleAccountSignOut}
+          onSendFriendRequest={handleSendFriendRequest}
+          onAcceptRequest={handleAcceptFriendRequest}
+          onRemoveFriendship={handleRemoveFriendship}
+          onInviteFriend={handleInviteFriend}
+          onCopyUsername={handleCopyOwnUsername}
+          copiedUsername={copiedUsername}
+        />
         {session && mobile && !screenShareSupported && <section className="panel-section mobile-screen-capability" role="status"><Icon name="screen"/><span><strong>Compartilhamento pelo celular</strong><small>Este navegador pode assistir à chamada, mas não consegue enviar a tela. <a className="mobile-capability-link" href={ANDROID_APK_URL}>Baixar app Android</a></small></span></section>}
         {!compactJoinPanel && <section className="panel-section quality-section">
           <div className="section-heading"><h3>Qualidade do vídeo</h3><small>{automaticQuality ? `${activeResolution}p · ${activeFps} FPS` : 'Manual'}</small></div>
@@ -4422,6 +4719,13 @@ export default function RoomApp() {
             onFinish={finishOnboarding}
           />
         </Suspense>
+      )}
+      {friendsSnapshot.incomingInvites[0] && (
+        <IncomingInviteBanner
+          invite={friendsSnapshot.incomingInvites[0]}
+          onAccept={inv => void handleAcceptIncomingInvite(inv)}
+          onDecline={handleDeclineIncomingInvite}
+        />
       )}
       {callErrorPresence.present && <aside className={`call-error motion-call-error ${callErrorPresence.className}`} role="alert" aria-live="assertive"><Icon name="warning"/><span>{callErrorTextRef.current}</span><div>{connectionRetryAvailable && <button type="button" onClick={retryConnection}><Icon name="refresh"/>Tentar novamente</button>}{connectionRetryAvailable && <button type="button" onClick={leaveRoom}>Sair</button>}<button className="call-error-dismiss" type="button" onClick={() => setError('')} aria-label="Fechar aviso"><Icon name="close"/></button></div></aside>}
     </div>

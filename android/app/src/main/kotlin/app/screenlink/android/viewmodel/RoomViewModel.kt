@@ -7,10 +7,13 @@ import androidx.lifecycle.viewModelScope
 import app.screenlink.android.audio.CallSoundCue
 import app.screenlink.android.audio.CallSoundPlayer
 import app.screenlink.android.data.ProfilePreferences
+import app.screenlink.android.data.SupabaseRepository
 import app.screenlink.android.model.ActiveSession
 import app.screenlink.android.model.AudioSettings
 import app.screenlink.android.model.ChatDelivery
 import app.screenlink.android.model.ChatMessage
+import app.screenlink.android.model.FriendsUiState
+import app.screenlink.android.model.IncomingRoomInvite
 import app.screenlink.android.model.OwnedRoomSession
 import app.screenlink.android.model.RoomEntry
 import app.screenlink.android.model.RoomMode
@@ -44,6 +47,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val preferences = ProfilePreferences(appContext)
+    private val supabaseRepo = SupabaseRepository(appContext)
     private val soundPlayer = CallSoundPlayer()
     private val initialAudioSettings = preferences.loadAudioSettings()
 
@@ -52,7 +56,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             serverOrigin = preferences.loadServerOrigin(),
             profile = preferences.loadProfile(),
             savedOwnerSession = preferences.loadOwnedSession(),
-            audioSettings = initialAudioSettings
+            audioSettings = initialAudioSettings,
+            friendsState = FriendsUiState(signedIn = supabaseRepo.isSignedIn)
         )
     )
     val uiState: StateFlow<RoomUiState> = _uiState.asStateFlow()
@@ -60,7 +65,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val participantsMap = LinkedHashMap<String, RoomParticipant>()
     private val seenChatIds = LinkedHashSet<String>()
     private val pendingChatAcks = ConcurrentHashMap<String, MutableSet<String>>()
+    private val seenIncomingInviteIds = LinkedHashSet<String>()
+    private val pendingFriendInviteIds = LinkedHashSet<String>()
     private var copyFeedbackJob: Job? = null
+    private var friendsPollingJob: Job? = null
     @Volatile
     private var chatSheetOpen = false
     @Volatile
@@ -146,6 +154,233 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 stopScreenShare()
             }
         }
+        if (supabaseRepo.isSignedIn) {
+            bootstrapSignedInSocial()
+        }
+    }
+
+    private fun bootstrapSignedInSocial() {
+        viewModelScope.launch {
+            val local = _uiState.value.profile
+            val cloud = supabaseRepo.ensureOwnProfile(
+                displayName = local.name,
+                avatar = local.avatar,
+                statusText = local.status
+            )
+            if (cloud != null) {
+                val synced = RoomProfile(
+                    name = ScreenLinkProtocol.normalizeName(cloud.displayName),
+                    avatar = ScreenLinkProtocol.normalizeAvatar(cloud.avatar),
+                    status = ScreenLinkProtocol.normalizeStatus(cloud.statusText),
+                    device = "mobile"
+                )
+                preferences.saveProfile(synced)
+                _uiState.update { state ->
+                    state.copy(
+                        profile = synced,
+                        friendsState = state.friendsState.copy(signedIn = true, ownProfile = cloud)
+                    )
+                }
+            }
+            supabaseRepo.touchHeartbeat()
+            refreshFriendsNow()
+            startFriendsPolling()
+        }
+    }
+
+    private fun startFriendsPolling() {
+        friendsPollingJob?.cancel()
+        friendsPollingJob = viewModelScope.launch {
+            var tick = 0
+            while (supabaseRepo.isSignedIn) {
+                delay(4_000L)
+                if (!supabaseRepo.isSignedIn) break
+                tick += 1
+                if (tick % 11 == 0) {
+                    supabaseRepo.touchHeartbeat()
+                }
+                refreshFriendsNow()
+            }
+        }
+    }
+
+    private suspend fun refreshFriendsNow() {
+        val snap = supabaseRepo.fetchFriendsSnapshot() ?: return
+        for (inv in snap.incomingInvites) {
+            if (seenIncomingInviteIds.add(inv.id)) {
+                playCue(CallSoundCue.PARTICIPANT_JOINED)
+            }
+        }
+        _uiState.update { state ->
+            state.copy(
+                friendsState = state.friendsState.copy(
+                    signedIn = supabaseRepo.isSignedIn,
+                    friends = snap.friends,
+                    incomingRequests = snap.incomingRequests,
+                    outgoingRequests = snap.outgoingRequests,
+                    incomingInvites = snap.incomingInvites
+                )
+            )
+        }
+    }
+
+    fun clearAuthMessages() {
+        _uiState.update { state ->
+            state.copy(
+                friendsState = state.friendsState.copy(authError = "", authNotice = "")
+            )
+        }
+    }
+
+    fun signInAccount(email: String, password: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(friendsState = it.friendsState.copy(authBusy = true, authError = "", authNotice = "")) }
+            val result = supabaseRepo.signIn(email, password)
+            _uiState.update { state ->
+                state.copy(
+                    friendsState = state.friendsState.copy(
+                        authBusy = false,
+                        signedIn = result.signedIn,
+                        authError = result.error.orEmpty()
+                    )
+                )
+            }
+            if (result.signedIn) bootstrapSignedInSocial()
+        }
+    }
+
+    fun signUpAccount(email: String, password: String, username: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(friendsState = it.friendsState.copy(authBusy = true, authError = "", authNotice = "")) }
+            val local = _uiState.value.profile
+            val result = supabaseRepo.signUp(
+                email = email,
+                password = password,
+                username = username,
+                displayName = if (local.name != "Você") local.name else username,
+                avatar = local.avatar,
+                statusText = local.status
+            )
+            _uiState.update { state ->
+                state.copy(
+                    friendsState = state.friendsState.copy(
+                        authBusy = false,
+                        signedIn = result.signedIn,
+                        authError = result.error.orEmpty(),
+                        authNotice = if (result.needsEmailConfirmation) {
+                            "Conta criada! Confirme seu e-mail para entrar."
+                        } else ""
+                    )
+                )
+            }
+            if (result.signedIn) bootstrapSignedInSocial()
+        }
+    }
+
+    fun signOutAccount() {
+        friendsPollingJob?.cancel()
+        friendsPollingJob = null
+        seenIncomingInviteIds.clear()
+        pendingFriendInviteIds.clear()
+        viewModelScope.launch {
+            supabaseRepo.signOut()
+            _uiState.update { it.copy(friendsState = FriendsUiState(signedIn = false)) }
+        }
+    }
+
+    fun sendFriendRequest(rawUsername: String) {
+        viewModelScope.launch {
+            val res = supabaseRepo.sendFriendRequestByUsername(rawUsername)
+            _uiState.update { state ->
+                state.copy(
+                    friendsState = state.friendsState.copy(
+                        requestFeedback = res.message,
+                        requestFeedbackIsError = !res.ok
+                    )
+                )
+            }
+            if (res.ok) refreshFriendsNow()
+        }
+    }
+
+    fun acceptFriendRequest(friendshipId: String) {
+        viewModelScope.launch {
+            if (supabaseRepo.acceptFriendRequest(friendshipId)) {
+                refreshFriendsNow()
+            }
+        }
+    }
+
+    fun removeFriendship(friendshipId: String) {
+        viewModelScope.launch {
+            if (supabaseRepo.removeFriendship(friendshipId)) {
+                refreshFriendsNow()
+            }
+        }
+    }
+
+    fun inviteFriendToRoom(friendId: String) {
+        if (!supabaseRepo.isSignedIn) return
+        _uiState.update { state ->
+            state.copy(
+                friendsState = state.friendsState.copy(
+                    invitedFriendIds = state.friendsState.invitedFriendIds + friendId
+                )
+            )
+        }
+        viewModelScope.launch {
+            delay(3_500L)
+            _uiState.update { state ->
+                state.copy(
+                    friendsState = state.friendsState.copy(
+                        invitedFriendIds = state.friendsState.invitedFriendIds - friendId
+                    )
+                )
+            }
+        }
+
+        val current = _uiState.value
+        val activeSession = current.session
+        if (current.mode == RoomMode.CONNECTED && activeSession != null && activeSession.invite.token.isNotBlank()) {
+            viewModelScope.launch {
+                supabaseRepo.sendDirectRoomInvite(
+                    recipientId = friendId,
+                    roomId = activeSession.invite.roomId,
+                    roomToken = activeSession.invite.token,
+                    joinCode = activeSession.joinCode
+                )
+            }
+        } else {
+            pendingFriendInviteIds.add(friendId)
+            createRoom()
+        }
+    }
+
+    fun acceptIncomingInvite(invite: IncomingRoomInvite) {
+        _uiState.update { state ->
+            state.copy(
+                friendsState = state.friendsState.copy(
+                    incomingInvites = state.friendsState.incomingInvites.filterNot { it.id == invite.id }
+                )
+            )
+        }
+        viewModelScope.launch {
+            supabaseRepo.respondToRoomInvite(invite.id, "accepted")
+        }
+        joinWithInvite(app.screenlink.android.model.RoomInvite(invite.roomId, invite.roomToken))
+    }
+
+    fun declineIncomingInvite(invite: IncomingRoomInvite) {
+        _uiState.update { state ->
+            state.copy(
+                friendsState = state.friendsState.copy(
+                    incomingInvites = state.friendsState.incomingInvites.filterNot { it.id == invite.id }
+                )
+            )
+        }
+        viewModelScope.launch {
+            supabaseRepo.respondToRoomInvite(invite.id, "declined")
+        }
     }
 
     private fun playCue(cue: CallSoundCue, force: Boolean = false) {
@@ -197,6 +432,14 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 publishParticipants()
             }
             sendSelfMediaState()
+        }
+        if (supabaseRepo.isSignedIn) {
+            viewModelScope.launch {
+                val saved = supabaseRepo.syncOwnProfile(updated.name, updated.avatar, updated.status)
+                if (saved != null) {
+                    _uiState.update { it.copy(friendsState = it.friendsState.copy(ownProfile = saved)) }
+                }
+            }
         }
     }
 
@@ -692,6 +935,20 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 if (event.resumed) {
                     webRtcManager.restartDisconnectedPeers()
                 }
+                if (pendingFriendInviteIds.isNotEmpty() && supabaseRepo.isSignedIn && event.invite.token.isNotBlank()) {
+                    val queued = pendingFriendInviteIds.toList()
+                    pendingFriendInviteIds.clear()
+                    viewModelScope.launch {
+                        for (recipientId in queued) {
+                            supabaseRepo.sendDirectRoomInvite(
+                                recipientId = recipientId,
+                                roomId = event.invite.roomId,
+                                roomToken = event.invite.token,
+                                joinCode = event.joinCode
+                            )
+                        }
+                    }
+                }
                 sendSelfMediaState()
             }
 
@@ -925,6 +1182,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        friendsPollingJob?.cancel()
         signalingClient.release()
         webRtcManager.release()
         soundPlayer.release()

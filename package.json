@@ -1,6 +1,6 @@
 {
   "name": "screenlink-web",
-  "version": "1.0.15",
+  "version": "1.0.16",
   "description": "Chamadas P2P, voz, chat e compartilhamento de tela no navegador e no desktop.",
   "author": "ScreenLink",
   "repository": {
@@ -30,6 +30,7 @@
   },
   "dependencies": {
     "@sapphi-red/web-noise-suppressor": "0.4.0",
+    "@supabase/supabase-js": "2.120.1",
     "electron-updater": "^6.8.9",
     "qrcode": "^1.5.4",
     "react": "^19.2.8",

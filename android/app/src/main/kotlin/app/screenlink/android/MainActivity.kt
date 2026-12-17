@@ -17,14 +17,19 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.screenlink.android.model.RoomMode
+import app.screenlink.android.ui.screens.IncomingInviteOverlay
 import app.screenlink.android.ui.screens.LandingScreen
 import app.screenlink.android.ui.screens.RoomScreen
 import app.screenlink.android.ui.theme.ScreenLinkTheme
@@ -88,67 +93,100 @@ class MainActivity : ComponentActivity() {
                     applyFullscreenBars(state.isFullscreen)
                 }
 
-                if (state.mode == RoomMode.LANDING) {
-                    LandingScreen(
-                        state = state,
-                        onCreateRoom = { viewModel.createRoom() },
-                        onJoinRoom = { input -> viewModel.joinRoom(input) },
-                        onResumeRoom = { viewModel.resumeSavedRoom() },
-                        onUpdateProfile = { name, avatar, status ->
-                            viewModel.updateProfile(name, avatar, status)
-                        },
-                        onUpdateServerOrigin = { origin ->
-                            viewModel.updateServerOrigin(origin)
-                        },
-                        onDismissError = { viewModel.clearError() }
-                    )
-                } else {
-                    RoomScreen(
-                        state = state,
-                        localScreenTrack = localScreenTrack,
-                        remoteScreenTracks = remoteScreenTracks,
-                        eglBaseContext = viewModel.eglBaseContext,
-                        onToggleMicrophone = { handleToggleMicrophone() },
-                        onToggleScreenShare = { handleToggleScreenShare(state.sharingScreen) },
-                        onToggleSpeakerphone = { viewModel.toggleSpeakerphone() },
-                        onTogglePlaybackMute = { viewModel.togglePlaybackMute() },
-                        onSetOutputVolume = { viewModel.setOutputVolume(it) },
-                        onSetParticipantVolume = { peerId, percent -> viewModel.setParticipantVolume(peerId, percent) },
-                        onSetScreenVolume = { peerId, percent -> viewModel.setScreenVolume(peerId, percent) },
-                        onUpdateVoiceProcessing = { echo, noise, agc ->
-                            viewModel.updateVoiceProcessing(echo, noise, agc)
-                        },
-                        onSetInterfaceSounds = { viewModel.setInterfaceSoundsEnabled(it) },
-                        onTestInterfaceSound = { viewModel.testInterfaceSound() },
-                        onSetKeepScreenAwake = { viewModel.setKeepScreenAwake(it) },
-                        onUpdateProfile = { name, avatar, status -> viewModel.updateProfile(name, avatar, status) },
-                        onCopyCode = { code ->
-                            copyToClipboard("Código da sala", code)
-                            viewModel.triggerCopiedFeedback("code")
-                        },
-                        onCopyLink = {
-                            viewModel.currentInviteLink()?.let { link ->
-                                copyToClipboard("Link da sala", link)
-                                viewModel.triggerCopiedFeedback("link")
-                            }
-                        },
-                        onShareInvite = { shareCurrentInvite() },
-                        onFocusScreen = { peerId -> viewModel.setFocusedScreen(peerId) },
-                        onToggleFullscreen = { viewModel.setFullscreen(!state.isFullscreen) },
-                        onSendChat = { text -> viewModel.sendChatMessage(text) },
-                        onChatSheetVisibilityChanged = { open -> viewModel.setChatSheetOpen(open) },
-                        onUpdateQuality = { auto, res, fps, adaptive, manualMbps ->
-                            viewModel.updateScreenSettings(
-                                automaticQuality = auto,
-                                resolution = res,
-                                fps = fps,
-                                adaptiveBitrate = adaptive,
-                                manualBitrateMbps = manualMbps
-                            )
-                        },
-                        onLeaveRoom = { closeForAll -> viewModel.leaveRoom(closeForAll) },
-                        onRetry = { viewModel.retryConnection() },
-                        onClearError = { viewModel.clearError() }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (state.mode == RoomMode.LANDING) {
+                        LandingScreen(
+                            state = state,
+                            onCreateRoom = { viewModel.createRoom() },
+                            onJoinRoom = { input -> viewModel.joinRoom(input) },
+                            onResumeRoom = { viewModel.resumeSavedRoom() },
+                            onUpdateProfile = { name, avatar, status ->
+                                viewModel.updateProfile(name, avatar, status)
+                            },
+                            onUpdateServerOrigin = { origin ->
+                                viewModel.updateServerOrigin(origin)
+                            },
+                            onSignIn = { email, pwd -> viewModel.signInAccount(email, pwd) },
+                            onSignUp = { email, pwd, handle -> viewModel.signUpAccount(email, pwd, handle) },
+                            onSignOut = { viewModel.signOutAccount() },
+                            onClearAuthMessages = { viewModel.clearAuthMessages() },
+                            onCopyUsername = { handle ->
+                                copyToClipboard("Usuário", "@$handle")
+                                viewModel.triggerCopiedFeedback("username")
+                            },
+                            onSendFriendRequest = { handle -> viewModel.sendFriendRequest(handle) },
+                            onAcceptFriendRequest = { id -> viewModel.acceptFriendRequest(id) },
+                            onRemoveFriendship = { id -> viewModel.removeFriendship(id) },
+                            onInviteFriend = { id -> viewModel.inviteFriendToRoom(id) },
+                            onDismissError = { viewModel.clearError() }
+                        )
+                    } else {
+                        RoomScreen(
+                            state = state,
+                            localScreenTrack = localScreenTrack,
+                            remoteScreenTracks = remoteScreenTracks,
+                            eglBaseContext = viewModel.eglBaseContext,
+                            onToggleMicrophone = { handleToggleMicrophone() },
+                            onToggleScreenShare = { handleToggleScreenShare(state.sharingScreen) },
+                            onToggleSpeakerphone = { viewModel.toggleSpeakerphone() },
+                            onTogglePlaybackMute = { viewModel.togglePlaybackMute() },
+                            onSetOutputVolume = { viewModel.setOutputVolume(it) },
+                            onSetParticipantVolume = { peerId, percent -> viewModel.setParticipantVolume(peerId, percent) },
+                            onSetScreenVolume = { peerId, percent -> viewModel.setScreenVolume(peerId, percent) },
+                            onUpdateVoiceProcessing = { echo, noise, agc ->
+                                viewModel.updateVoiceProcessing(echo, noise, agc)
+                            },
+                            onSetInterfaceSounds = { viewModel.setInterfaceSoundsEnabled(it) },
+                            onTestInterfaceSound = { viewModel.testInterfaceSound() },
+                            onSetKeepScreenAwake = { viewModel.setKeepScreenAwake(it) },
+                            onUpdateProfile = { name, avatar, status -> viewModel.updateProfile(name, avatar, status) },
+                            onSignIn = { email, pwd -> viewModel.signInAccount(email, pwd) },
+                            onSignUp = { email, pwd, handle -> viewModel.signUpAccount(email, pwd, handle) },
+                            onSignOut = { viewModel.signOutAccount() },
+                            onClearAuthMessages = { viewModel.clearAuthMessages() },
+                            onCopyUsername = { handle ->
+                                copyToClipboard("Usuário", "@$handle")
+                                viewModel.triggerCopiedFeedback("username")
+                            },
+                            onSendFriendRequest = { handle -> viewModel.sendFriendRequest(handle) },
+                            onAcceptFriendRequest = { id -> viewModel.acceptFriendRequest(id) },
+                            onRemoveFriendship = { id -> viewModel.removeFriendship(id) },
+                            onInviteFriend = { id -> viewModel.inviteFriendToRoom(id) },
+                            onCopyCode = { code ->
+                                copyToClipboard("Código da sala", code)
+                                viewModel.triggerCopiedFeedback("code")
+                            },
+                            onCopyLink = {
+                                viewModel.currentInviteLink()?.let { link ->
+                                    copyToClipboard("Link da sala", link)
+                                    viewModel.triggerCopiedFeedback("link")
+                                }
+                            },
+                            onShareInvite = { shareCurrentInvite() },
+                            onFocusScreen = { peerId -> viewModel.setFocusedScreen(peerId) },
+                            onToggleFullscreen = { viewModel.setFullscreen(!state.isFullscreen) },
+                            onSendChat = { text -> viewModel.sendChatMessage(text) },
+                            onChatSheetVisibilityChanged = { open -> viewModel.setChatSheetOpen(open) },
+                            onUpdateQuality = { auto, res, fps, adaptive, manualMbps ->
+                                viewModel.updateScreenSettings(
+                                    automaticQuality = auto,
+                                    resolution = res,
+                                    fps = fps,
+                                    adaptiveBitrate = adaptive,
+                                    manualBitrateMbps = manualMbps
+                                )
+                            },
+                            onLeaveRoom = { closeForAll -> viewModel.leaveRoom(closeForAll) },
+                            onRetry = { viewModel.retryConnection() },
+                            onClearError = { viewModel.clearError() }
+                        )
+                    }
+
+                    IncomingInviteOverlay(
+                        invite = state.friendsState.incomingInvites.firstOrNull(),
+                        onAccept = { viewModel.acceptIncomingInvite(it) },
+                        onDecline = { viewModel.declineIncomingInvite(it) },
+                        modifier = Modifier.align(Alignment.TopCenter)
                     )
                 }
             }

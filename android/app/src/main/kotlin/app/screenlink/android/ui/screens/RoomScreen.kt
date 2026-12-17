@@ -157,6 +157,15 @@ fun RoomScreen(
     onTestInterfaceSound: () -> Unit,
     onSetKeepScreenAwake: (Boolean) -> Unit,
     onUpdateProfile: (name: String, avatar: String, status: String) -> Unit,
+    onSignIn: (email: String, password: String) -> Unit,
+    onSignUp: (email: String, password: String, username: String) -> Unit,
+    onSignOut: () -> Unit,
+    onClearAuthMessages: () -> Unit,
+    onCopyUsername: (String) -> Unit,
+    onSendFriendRequest: (String) -> Unit,
+    onAcceptFriendRequest: (String) -> Unit,
+    onRemoveFriendship: (String) -> Unit,
+    onInviteFriend: (String) -> Unit,
     onCopyCode: (String) -> Unit,
     onCopyLink: () -> Unit,
     onShareInvite: () -> Unit,
@@ -179,7 +188,12 @@ fun RoomScreen(
     var audioOpen by rememberSaveable { mutableStateOf(false) }
     var controlsOpen by rememberSaveable { mutableStateOf(false) }
     var profileOpen by rememberSaveable { mutableStateOf(false) }
+    var authOpen by rememberSaveable { mutableStateOf(false) }
     var leaveDialogOpen by rememberSaveable { mutableStateOf(false) }
+
+    if (authOpen && state.friendsState.signedIn) {
+        authOpen = false
+    }
     var fullscreenHudVisible by remember { mutableStateOf(true) }
     var videoFillMode by rememberSaveable { mutableStateOf(false) }
 
@@ -309,6 +323,73 @@ fun RoomScreen(
                             } ?: if (screenTiles.size == 1) screenTiles.first() else null
 
                             if (focused != null) {
+                                if (focused.isLocal) {
+                                    // Avoid recursive hall-of-mirrors GPU feedback loop when sharing own phone screen
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(horizontal = 28.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(64.dp)
+                                                .clip(CircleShape)
+                                                .background(ScreenLinkColors.SurfaceElevated)
+                                                .border(1.dp, ScreenLinkColors.BorderStrong, CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Rounded.ScreenShare,
+                                                contentDescription = null,
+                                                tint = ScreenLinkColors.PrimarySolid,
+                                                modifier = Modifier.size(28.dp)
+                                            )
+                                        }
+                                        Spacer(Modifier.height(16.dp))
+                                        Text(
+                                            text = "Compartilhando sua tela",
+                                            style = MaterialTheme.typography.titleLarge,
+                                            color = ScreenLinkColors.TextPrimary,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = "Você pode abrir outros aplicativos — a transmissão continua em segundo plano.",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = ScreenLinkColors.TextSecondary,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        Spacer(Modifier.height(20.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            if (screenTiles.size > 1) {
+                                                OutlinedButton(
+                                                    onClick = { onFocusScreen(null) },
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    border = BorderStroke(1.dp, ScreenLinkColors.Border)
+                                                ) {
+                                                    Icon(Icons.Rounded.GridView, null, tint = ScreenLinkColors.TextPrimary, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text("Ver outras telas", color = ScreenLinkColors.TextPrimary)
+                                                }
+                                            }
+                                            Button(
+                                                onClick = onToggleScreenShare,
+                                                shape = RoundedCornerShape(999.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = ScreenLinkColors.SurfaceElevated,
+                                                    contentColor = ScreenLinkColors.TextPrimary
+                                                ),
+                                                border = BorderStroke(1.dp, ScreenLinkColors.BorderStrong)
+                                            ) {
+                                                Icon(Icons.AutoMirrored.Rounded.StopScreenShare, null, modifier = Modifier.size(17.dp))
+                                                Spacer(Modifier.width(8.dp))
+                                                Text("Parar compartilhamento", fontWeight = FontWeight.Medium)
+                                            }
+                                        }
+                                    }
+                                } else {
                                 Box(modifier = Modifier.fillMaxSize()) {
                                     WebRtcVideoView(
                                         videoTrack = focused.videoTrack,
@@ -337,7 +418,7 @@ fun RoomScreen(
                                                     .padding(horizontal = 12.dp, vertical = 6.dp)
                                             ) {
                                                 Text(
-                                                    text = if (focused.isLocal) "Sua tela" else "Tela de ${focused.participant.name}",
+                                                    text = "Tela de ${focused.participant.name}",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     color = ScreenLinkColors.TextPrimary
                                                 )
@@ -409,6 +490,7 @@ fun RoomScreen(
                                         }
                                     }
                                 }
+                                }
                             } else {
                                 LazyVerticalGrid(
                                     columns = GridCells.Fixed(1),
@@ -426,11 +508,34 @@ fun RoomScreen(
                                                 .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(14.dp))
                                                 .clickable { onFocusScreen(tile.participant.id) }
                                         ) {
-                                            WebRtcVideoView(
-                                                videoTrack = tile.videoTrack,
-                                                eglBaseContext = eglBaseContext,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
+                                            if (tile.isLocal) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .background(ScreenLinkColors.SurfaceSecondary),
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Rounded.ScreenShare,
+                                                        contentDescription = null,
+                                                        tint = ScreenLinkColors.PrimarySolid,
+                                                        modifier = Modifier.size(28.dp)
+                                                    )
+                                                    Spacer(Modifier.height(8.dp))
+                                                    Text(
+                                                        text = "Compartilhando sua tela",
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        color = ScreenLinkColors.TextPrimary
+                                                    )
+                                                }
+                                            } else {
+                                                WebRtcVideoView(
+                                                    videoTrack = tile.videoTrack,
+                                                    eglBaseContext = eglBaseContext,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            }
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomStart)
@@ -573,11 +678,32 @@ fun RoomScreen(
             onShareInvite = onShareInvite,
             onUpdateQuality = onUpdateQuality,
             onSetKeepScreenAwake = onSetKeepScreenAwake,
+            onOpenAuth = {
+                controlsOpen = false
+                onClearAuthMessages()
+                authOpen = true
+            },
+            onSignOut = onSignOut,
+            onCopyUsername = onCopyUsername,
+            onSendFriendRequest = onSendFriendRequest,
+            onAcceptFriendRequest = onAcceptFriendRequest,
+            onRemoveFriendship = onRemoveFriendship,
+            onInviteFriend = onInviteFriend,
             onEditProfile = {
                 controlsOpen = false
                 profileOpen = true
             },
             onDismiss = { controlsOpen = false }
+        )
+    }
+
+    if (authOpen) {
+        AuthBottomSheet(
+            friendsState = state.friendsState,
+            onSignIn = onSignIn,
+            onSignUp = onSignUp,
+            onClearMessages = onClearAuthMessages,
+            onDismiss = { authOpen = false }
         )
     }
 
@@ -1533,6 +1659,13 @@ private fun ControlsBottomSheet(
         manualBitrateMbps: Float
     ) -> Unit,
     onSetKeepScreenAwake: (Boolean) -> Unit,
+    onOpenAuth: () -> Unit,
+    onSignOut: () -> Unit,
+    onCopyUsername: (String) -> Unit,
+    onSendFriendRequest: (String) -> Unit,
+    onAcceptFriendRequest: (String) -> Unit,
+    onRemoveFriendship: (String) -> Unit,
+    onInviteFriend: (String) -> Unit,
     onEditProfile: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1601,6 +1734,20 @@ private fun ControlsBottomSheet(
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+
+            // Friends quick invite inside active call
+            FriendsSectionCard(
+                friendsState = state.friendsState,
+                inRoom = true,
+                copiedUsername = state.copiedFeedback == "username",
+                onOpenAuth = onOpenAuth,
+                onSignOut = onSignOut,
+                onCopyUsername = onCopyUsername,
+                onSendFriendRequest = onSendFriendRequest,
+                onAcceptRequest = onAcceptFriendRequest,
+                onRemoveFriendship = onRemoveFriendship,
+                onInviteFriend = onInviteFriend
+            )
 
             // Video quality section
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
