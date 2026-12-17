@@ -88,10 +88,24 @@ fun LandingScreen(
     onResumeRoom: () -> Unit,
     onUpdateProfile: (name: String, avatar: String, status: String) -> Unit,
     onUpdateServerOrigin: (String) -> Unit,
+    onSignIn: (email: String, password: String) -> Unit,
+    onSignUp: (email: String, password: String, username: String) -> Unit,
+    onSignOut: () -> Unit,
+    onClearAuthMessages: () -> Unit,
+    onCopyUsername: (String) -> Unit,
+    onSendFriendRequest: (String) -> Unit,
+    onAcceptFriendRequest: (String) -> Unit,
+    onRemoveFriendship: (String) -> Unit,
+    onInviteFriend: (String) -> Unit,
     onDismissError: () -> Unit
 ) {
     var joinInput by rememberSaveable { mutableStateOf("") }
     var profileSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var authSheetOpen by rememberSaveable { mutableStateOf(false) }
+
+    if (authSheetOpen && state.friendsState.signedIn) {
+        authSheetOpen = false
+    }
 
     val primaryInteraction = remember { MutableInteractionSource() }
     val primaryPressed by primaryInteraction.collectIsPressedAsState()
@@ -312,6 +326,34 @@ fun LandingScreen(
                 )
             }
         }
+
+        FriendsSectionCard(
+            friendsState = state.friendsState,
+            inRoom = false,
+            copiedUsername = state.copiedFeedback == "username",
+            onOpenAuth = {
+                onClearAuthMessages()
+                authSheetOpen = true
+            },
+            onSignOut = onSignOut,
+            onCopyUsername = onCopyUsername,
+            onSendFriendRequest = onSendFriendRequest,
+            onAcceptRequest = onAcceptFriendRequest,
+            onRemoveFriendship = onRemoveFriendship,
+            onInviteFriend = onInviteFriend
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+    }
+
+    if (authSheetOpen) {
+        AuthBottomSheet(
+            friendsState = state.friendsState,
+            onSignIn = onSignIn,
+            onSignUp = onSignUp,
+            onClearMessages = onClearAuthMessages,
+            onDismiss = { authSheetOpen = false }
+        )
     }
 
     if (profileSheetOpen) {

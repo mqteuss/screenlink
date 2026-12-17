@@ -3158,3 +3158,303 @@ input[type="range"]::-moz-range-thumb {
   pointer-events: none;
   transform: translate(-50%, 14px);
 }
+
+
+/* --------------------------------------------------------------------------
+   14. Friends List, Account Auth & Direct Room Invite Toast
+   -------------------------------------------------------------------------- */
+.sl-friends-section {
+  display: grid;
+  gap: 10px;
+}
+.sl-auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-subtle);
+  background: var(--color-surface-tertiary);
+}
+.sl-auth-tabs button {
+  height: 30px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.sl-auth-tabs button.is-active {
+  background: var(--color-surface-elevated);
+  color: var(--color-text);
+  font-weight: var(--font-weight-semibold);
+}
+.sl-auth-form {
+  display: grid;
+  gap: 8px;
+}
+.sl-field {
+  display: grid;
+  gap: 4px;
+}
+.sl-field span {
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+.sl-field input,
+.sl-add-friend-form input {
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-tertiary);
+  color: var(--color-text);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 150ms ease;
+}
+.sl-field input:focus,
+.sl-add-friend-form input:focus {
+  border-color: var(--color-border-strong);
+}
+.sl-auth-submit {
+  height: 38px;
+  margin-top: 2px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-primary-solid);
+  color: var(--color-text-primary-solid);
+  font-size: 13px;
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+  transition: opacity 150ms ease, transform 120ms ease;
+}
+.sl-auth-submit:hover { opacity: 0.94; }
+.sl-auth-submit:active { transform: scale(0.98); }
+.sl-auth-submit:disabled { opacity: 0.5; cursor: not-allowed; }
+.sl-auth-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--red-400);
+}
+.sl-auth-notice {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.sl-account-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sl-handle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-full);
+  background: var(--color-surface-tertiary);
+  color: var(--color-text);
+  font-size: 12px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+.sl-handle-pill.is-copied {
+  background: var(--alpha-12);
+  border-color: var(--color-border-strong);
+}
+.sl-handle-pill .icon {
+  width: 13px;
+  height: 13px;
+  color: var(--color-text-secondary);
+}
+.sl-signout-link {
+  border: 0;
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 4px 6px;
+}
+.sl-signout-link:hover { color: var(--color-text); }
+.sl-add-friend-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+.sl-add-friend-form button {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-elevated);
+  color: var(--color-text);
+  font-size: 12px;
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+}
+.sl-add-friend-form button:disabled { opacity: 0.45; cursor: not-allowed; }
+.sl-friend-group {
+  display: grid;
+  gap: 6px;
+}
+.sl-friend-group-label {
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+  font-weight: var(--font-weight-medium);
+}
+.sl-friends-empty {
+  margin: 0;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--color-text-tertiary);
+}
+.sl-friend-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-tertiary);
+}
+.sl-friend-avatar {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #0d0d0d;
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.sl-online-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid var(--color-surface-tertiary);
+  background: #5d5d5d;
+}
+.sl-online-dot.is-online {
+  background: #f3f3f3;
+}
+.sl-friend-meta {
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+.sl-friend-meta strong {
+  font-size: 12.5px;
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sl-friend-meta small {
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sl-friend-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sl-btn-primary-xs {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-primary-solid);
+  color: var(--color-text-primary-solid);
+  font-size: 11.5px;
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 150ms ease, transform 120ms ease;
+}
+.sl-btn-primary-xs:active { transform: scale(0.96); }
+.sl-btn-primary-xs.is-invited,
+.sl-btn-primary-xs:disabled {
+  background: var(--color-surface-elevated);
+  color: var(--color-text-secondary);
+  cursor: default;
+}
+.sl-btn-ghost-xs {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 7px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 11.5px;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+.sl-btn-ghost-xs:hover { color: var(--color-text); background: var(--alpha-06); }
+.sl-btn-ghost-xs .icon { width: 13px; height: 13px; }
+
+.sl-invite-toast {
+  position: fixed;
+  z-index: 60;
+  top: max(16px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(420px, calc(100vw - 24px));
+  padding: 12px 14px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-2xl);
+  background: var(--color-surface-elevated);
+  box-shadow: var(--shadow-popover);
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 11px;
+  animation: sl-invite-enter 220ms var(--cubic-enter);
+}
+@keyframes sl-invite-enter {
+  from { opacity: 0; transform: translate(-50%, -10px) scale(0.97); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+.sl-invite-toast-copy {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.sl-invite-toast-copy strong {
+  font-size: 13px;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sl-invite-toast-copy strong small {
+  color: var(--color-text-secondary);
+  font-weight: var(--font-weight-normal);
+}
+.sl-invite-toast-copy span {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.sl-invite-toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}

@@ -1,0 +1,343 @@
+import { useState, type FormEvent } from 'react';
+import { Icon } from './Icons';
+import {
+  normalizeUsername,
+  type CloudProfile,
+  type FriendsSnapshot,
+  type IncomingRoomInvite
+} from '../supabaseClient';
+
+const AVATAR_GRADIENTS: Record<string, [string, string]> = {
+  orbit: ['#8EE6ED', '#387F99'],
+  nova: ['#FFCF91', '#9C5E7E'],
+  pixel: ['#A9D18E', '#397266'],
+  lumen: ['#DBB5FF', '#6656AC'],
+  byte: ['#FFD0D0', '#A55367'],
+  echo: ['#BFD0FF', '#91A9EF']
+};
+
+function MiniAvatar({ avatar, name, online }: { avatar: string; name: string; online?: boolean }) {
+  const [start, end] = AVATAR_GRADIENTS[avatar] ?? AVATAR_GRADIENTS.orbit;
+  const initial = (name.trim()[0] || 'S').toUpperCase();
+  return (
+    <span className="sl-friend-avatar" style={{ background: `linear-gradient(135deg, ${start}, ${end})` }}>
+      <span>{initial}</span>
+      {typeof online === 'boolean' && <i className={`sl-online-dot ${online ? 'is-online' : ''}`} aria-hidden="true" />}
+    </span>
+  );
+}
+
+export function FriendsPanel({
+  signedIn,
+  cloudProfile,
+  snapshot,
+  inRoom,
+  invitedFriendIds,
+  authBusy,
+  authError,
+  authNotice,
+  onSignIn,
+  onSignUp,
+  onSignOut,
+  onSendFriendRequest,
+  onAcceptRequest,
+  onRemoveFriendship,
+  onInviteFriend,
+  onCopyUsername,
+  copiedUsername
+}: {
+  signedIn: boolean;
+  cloudProfile: CloudProfile | null;
+  snapshot: FriendsSnapshot;
+  inRoom: boolean;
+  invitedFriendIds: Set<string>;
+  authBusy: boolean;
+  authError: string;
+  authNotice: string;
+  onSignIn: (email: string, password: string) => Promise<void>;
+  onSignUp: (email: string, password: string, username: string) => Promise<void>;
+  onSignOut: () => Promise<void>;
+  onSendFriendRequest: (username: string) => Promise<{ ok: boolean; message: string }>;
+  onAcceptRequest: (friendshipId: string) => Promise<void>;
+  onRemoveFriendship: (friendshipId: string) => Promise<void>;
+  onInviteFriend: (friendId: string) => Promise<void>;
+  onCopyUsername: (username: string) => void;
+  copiedUsername: boolean;
+}) {
+  const [authTab, setAuthTab] = useState<'signin' | 'signup'>('signin');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [username, setUsername] = useState('');
+  const [friendQuery, setFriendQuery] = useState('');
+  const [requestFeedback, setRequestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [addingFriend, setAddingFriend] = useState(false);
+
+  const handleAuthSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (authTab === 'signin') {
+      await onSignIn(email, password);
+    } else {
+      await onSignUp(email, password, username);
+    }
+  };
+
+  const handleAddFriend = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!friendQuery.trim() || addingFriend) return;
+    setAddingFriend(true);
+    setRequestFeedback(null);
+    const result = await onSendFriendRequest(friendQuery);
+    setAddingFriend(false);
+    setRequestFeedback({ ok: result.ok, text: result.message });
+    if (result.ok) setFriendQuery('');
+  };
+
+  if (!signedIn) {
+    return (
+      <section className="panel-section sl-friends-section">
+        <div className="section-heading">
+          <h3>Amigos</h3>
+          <small>Convide com 1 clique</small>
+        </div>
+        <div className="sl-auth-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={authTab === 'signin'}
+            className={authTab === 'signin' ? 'is-active' : ''}
+            onClick={() => setAuthTab('signin')}
+          >
+            Entrar
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={authTab === 'signup'}
+            className={authTab === 'signup' ? 'is-active' : ''}
+            onClick={() => setAuthTab('signup')}
+          >
+            Criar conta
+          </button>
+        </div>
+        <form className="sl-auth-form" onSubmit={event => void handleAuthSubmit(event)}>
+          {authTab === 'signup' && (
+            <label className="sl-field">
+              <span>@usuario</span>
+              <input
+                type="text"
+                value={username}
+                onChange={e => setUsername(normalizeUsername(e.target.value))}
+                placeholder="ex.: mateus.silva"
+                autoComplete="username"
+                maxLength={24}
+                required
+              />
+            </label>
+          )}
+          <label className="sl-field">
+            <span>E-mail</span>
+            <input
+              type="email"
+              value={email}
+              onChange={e => setEmail(e.target.value)}
+              placeholder="voce@email.com"
+              autoComplete="email"
+              required
+            />
+          </label>
+          <label className="sl-field">
+            <span>Senha</span>
+            <input
+              type="password"
+              value={password}
+              onChange={e => setPassword(e.target.value)}
+              placeholder="Mínimo 6 caracteres"
+              autoComplete={authTab === 'signup' ? 'new-password' : 'current-password'}
+              minLength={6}
+              required
+            />
+          </label>
+          {authError && <p className="sl-auth-error" role="alert">{authError}</p>}
+          {authNotice && <p className="sl-auth-notice" role="status">{authNotice}</p>}
+          <button className="sl-auth-submit" type="submit" disabled={authBusy}>
+            {authBusy ? 'Aguarde…' : authTab === 'signin' ? 'Entrar na conta' : 'Criar conta'}
+          </button>
+        </form>
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel-section sl-friends-section">
+      <div className="section-heading">
+        <h3>Amigos</h3>
+        <small>{snapshot.friends.filter(f => f.online).length} online</small>
+      </div>
+
+      {cloudProfile && (
+        <div className="sl-account-bar">
+          <button
+            type="button"
+            className={`sl-handle-pill ${copiedUsername ? 'is-copied' : ''}`}
+            onClick={() => onCopyUsername(cloudProfile.username)}
+            title="Copiar seu @usuario"
+          >
+            <span>@{cloudProfile.username}</span>
+            <Icon name={copiedUsername ? 'check' : 'copy'} />
+          </button>
+          <button type="button" className="sl-signout-link" onClick={() => void onSignOut()}>
+            Sair
+          </button>
+        </div>
+      )}
+
+      <form className="sl-add-friend-form" onSubmit={event => void handleAddFriend(event)}>
+        <input
+          type="text"
+          value={friendQuery}
+          onChange={e => {
+            setFriendQuery(e.target.value);
+            if (requestFeedback) setRequestFeedback(null);
+          }}
+          placeholder="Adicionar por @usuario"
+          aria-label="Adicionar amigo por @usuario"
+          autoCapitalize="none"
+          spellCheck={false}
+          maxLength={25}
+        />
+        <button type="submit" disabled={!friendQuery.trim() || addingFriend}>
+          {addingFriend ? '…' : 'Adicionar'}
+        </button>
+      </form>
+      {requestFeedback && (
+        <p className={requestFeedback.ok ? 'sl-auth-notice' : 'sl-auth-error'} role="status">
+          {requestFeedback.text}
+        </p>
+      )}
+
+      {snapshot.incomingRequests.length > 0 && (
+        <div className="sl-friend-group">
+          <span className="sl-friend-group-label">Pedidos recebidos ({snapshot.incomingRequests.length})</span>
+          {snapshot.incomingRequests.map(req => (
+            <div className="sl-friend-row" key={req.friendshipId}>
+              <MiniAvatar avatar={req.profile.avatar} name={req.profile.display_name} />
+              <div className="sl-friend-meta">
+                <strong>{req.profile.display_name}</strong>
+                <small>@{req.profile.username}</small>
+              </div>
+              <div className="sl-friend-actions">
+                <button
+                  type="button"
+                  className="sl-btn-primary-xs"
+                  onClick={() => void onAcceptRequest(req.friendshipId)}
+                >
+                  Aceitar
+                </button>
+                <button
+                  type="button"
+                  className="sl-btn-ghost-xs"
+                  aria-label="Recusar pedido"
+                  onClick={() => void onRemoveFriendship(req.friendshipId)}
+                >
+                  <Icon name="close" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="sl-friend-group">
+        {snapshot.friends.length === 0 ? (
+          <p className="sl-friends-empty">
+            Adicione alguém pelo @usuario acima para chamar sem precisar enviar código ou link.
+          </p>
+        ) : (
+          snapshot.friends.map(friend => {
+            const invited = invitedFriendIds.has(friend.profile.id);
+            return (
+              <div className="sl-friend-row" key={friend.friendshipId}>
+                <MiniAvatar avatar={friend.profile.avatar} name={friend.profile.display_name} online={friend.online} />
+                <div className="sl-friend-meta">
+                  <strong>{friend.profile.display_name}</strong>
+                  <small>@{friend.profile.username} · {friend.online ? 'Online' : 'Offline'}</small>
+                </div>
+                <div className="sl-friend-actions">
+                  <button
+                    type="button"
+                    className={`sl-btn-primary-xs ${invited ? 'is-invited' : ''}`}
+                    disabled={invited}
+                    onClick={() => void onInviteFriend(friend.profile.id)}
+                  >
+                    {invited ? 'Enviado' : inRoom ? 'Convidar' : 'Chamar'}
+                  </button>
+                  <button
+                    type="button"
+                    className="sl-btn-ghost-xs"
+                    title="Remover amigo"
+                    aria-label={`Remover ${friend.profile.display_name}`}
+                    onClick={() => void onRemoveFriendship(friend.friendshipId)}
+                  >
+                    <Icon name="close" />
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {snapshot.outgoingRequests.length > 0 && (
+        <div className="sl-friend-group">
+          <span className="sl-friend-group-label">Pedidos enviados</span>
+          {snapshot.outgoingRequests.map(req => (
+            <div className="sl-friend-row" key={req.friendshipId}>
+              <MiniAvatar avatar={req.profile.avatar} name={req.profile.display_name} />
+              <div className="sl-friend-meta">
+                <strong>{req.profile.display_name}</strong>
+                <small>@{req.profile.username} · Pendente</small>
+              </div>
+              <button
+                type="button"
+                className="sl-btn-ghost-xs"
+                onClick={() => void onRemoveFriendship(req.friendshipId)}
+              >
+                Cancelar
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function IncomingInviteBanner({
+  invite,
+  onAccept,
+  onDecline
+}: {
+  invite: IncomingRoomInvite;
+  onAccept: (invite: IncomingRoomInvite) => void;
+  onDecline: (invite: IncomingRoomInvite) => void;
+}) {
+  const name = invite.senderProfile?.display_name || 'Um amigo';
+  const handle = invite.senderProfile?.username ? `@${invite.senderProfile.username}` : '';
+  return (
+    <aside className="sl-invite-toast" role="alert" aria-live="assertive">
+      <MiniAvatar avatar={invite.senderProfile?.avatar || 'orbit'} name={name} online />
+      <div className="sl-invite-toast-copy">
+        <strong>{name} {handle && <small>{handle}</small>}</strong>
+        <span>Convidou você para uma chamada</span>
+      </div>
+      <div className="sl-invite-toast-actions">
+        <button type="button" className="sl-btn-ghost-xs" onClick={() => onDecline(invite)}>
+          Recusar
+        </button>
+        <button type="button" className="sl-btn-primary-xs" onClick={() => onAccept(invite)}>
+          Entrar
+        </button>
+      </div>
+    </aside>
+  );
+}

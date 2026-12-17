@@ -2,6 +2,7 @@ package app.screenlink.android.webrtc
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
@@ -29,9 +30,9 @@ import kotlinx.coroutines.launch
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.CandidatePairChangeEvent
+import org.webrtc.Codec2HardwareVideoEncoderFactory
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
-import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.IceCandidateErrorEvent
@@ -53,6 +54,7 @@ import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -115,6 +117,9 @@ class WebRtcManager(
     }
 
     private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val displayManager = context.getSystemService(DisplayManager::class.java)
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var lastCaptureDims: Pair<Int, Int>? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var audioSessionConfigured = false
@@ -169,14 +174,14 @@ class WebRtcManager(
             .createAudioDeviceModule()
         audioDeviceModule.setMicrophoneMute(true)
 
-        val encoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
+        val encoderFactory = Codec2HardwareVideoEncoderFactory(eglBase.eglBaseContext, enableH264HighProfile = true)
         val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
         peerConnectionFactory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(audioDeviceModule)
             .setVideoEncoderFactory(encoderFactory)
             .setVideoDecoderFactory(decoderFactory)
             .createPeerConnectionFactory()
-        Log.i(TAG, "PeerConnectionFactory initialized")
+        Log.i(TAG, "PeerConnectionFactory initialized with Codec2HardwareVideoEncoderFactory")
     }
 
     private fun runRtc(block: () -> Unit) {
@@ -234,8 +239,10 @@ class WebRtcManager(
             val res = settings.effectiveResolution
             val fps = settings.effectiveFps
             val (targetW, targetH) = computeScreenDimensions(res.width, res.height)
+            lastCaptureDims = targetW to targetH
             runCatching {
                 screenCapturer?.changeCaptureFormat(targetW, targetH, fps.value)
+                screenVideoSource?.adaptOutputFormat(targetW, targetH, fps.value)
             }
             if (!settings.adaptiveBitrate) {
                 peers.values.forEach {
@@ -418,12 +425,16 @@ class WebRtcManager(
             }
             val capturer = ScreenCapturerAndroid(mediaProjectionResultData, callback)
             val surfaceHelper = SurfaceTextureHelper.create("ScreenLinkCaptureThread", eglBase.eglBaseContext)
-            val videoSource = peerConnectionFactory.createVideoSource(true)
+            // Use isScreencast = false so libwebrtc keeps smooth motion pacing (30-60 FPS)
+            // instead of kScreen slideshow throttling that drops frames during scrolling/video/games.
+            val videoSource = peerConnectionFactory.createVideoSource(false)
             capturer.initialize(surfaceHelper, context.applicationContext, videoSource.capturerObserver)
 
             val res = screenSettings.effectiveResolution
             val fps = screenSettings.effectiveFps
             val (captureWidth, captureHeight) = computeScreenDimensions(res.width, res.height)
+            lastCaptureDims = captureWidth to captureHeight
+            videoSource.adaptOutputFormat(captureWidth, captureHeight, fps.value)
             capturer.startCapture(captureWidth, captureHeight, fps.value)
             Log.i(TAG, "ScreenCapturer started ${captureWidth}x${captureHeight}@${fps.value}")
 
@@ -436,6 +447,7 @@ class WebRtcManager(
                 screenVideoSource = videoSource
                 localScreenVideoTrack = videoTrack
                 _localScreenTrack.value = videoTrack
+                registerDisplayRotationListener()
                 peers.values.forEach { session ->
                     runCatching { session.screenVideoSender?.setTrack(videoTrack, false) }
                 }
@@ -454,6 +466,8 @@ class WebRtcManager(
     }
 
     private fun stopScreenShareSync() {
+        unregisterDisplayRotationListener()
+        lastCaptureDims = null
         val track = localScreenVideoTrack
         localScreenVideoTrack = null
         _localScreenTrack.value = null
@@ -1004,18 +1018,21 @@ class WebRtcManager(
         runCatching {
             val params = sender.parameters
             val encoding = params.encodings.firstOrNull() ?: return
+            val maxBps = (targetMbps * 1_000_000.0).roundToInt()
             encoding.active = true
-            encoding.maxBitrateBps = (targetMbps * 1_000_000.0).roundToInt()
+            encoding.maxBitrateBps = maxBps
+            encoding.minBitrateBps = min(maxBps, 350_000)
             encoding.maxFramerate = if (settings.adaptiveBitrate) {
-                max(12, (fps.value * profile.frameRateFactor).roundToInt())
+                max(15, (fps.value * profile.frameRateFactor).roundToInt())
             } else {
                 fps.value
             }
             encoding.scaleResolutionDownBy = if (settings.adaptiveBitrate) profile.scaleResolutionDownBy else 1.0
-            params.degradationPreference = if (activePeers == 1 && fps.value >= 45) {
+            // Prioritize fluid framerate on 1-to-1 mobile screen sharing; balanced for multi-peer
+            params.degradationPreference = if (activePeers == 1) {
                 RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             } else {
-                RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+                RtpParameters.DegradationPreference.BALANCED
             }
             sender.parameters = params
         }
@@ -1053,6 +1070,8 @@ class WebRtcManager(
                 var remoteLost: Long? = null
                 var outboundTsUs: Double? = null
                 var bandwidthLimited = false
+                var limitationReason: String? = null
+                var encoderImpl: String? = null
                 var codecId: String? = null
                 var frameW: Int? = null
                 var frameH: Int? = null
@@ -1086,7 +1105,9 @@ class WebRtcManager(
                                 outboundFrames = (stat.members["framesEncoded"] as? Number)?.toLong()
                                 outboundPackets = (stat.members["packetsSent"] as? Number)?.toLong()
                                 outboundTsUs = stat.timestampUs
-                                bandwidthLimited = stat.members["qualityLimitationReason"]?.toString() == "bandwidth"
+                                limitationReason = stat.members["qualityLimitationReason"]?.toString()
+                                bandwidthLimited = limitationReason == "bandwidth"
+                                encoderImpl = stat.members["encoderImplementation"]?.toString()
                                 codecId = stat.members["codecId"]?.toString()
                                 frameW = (stat.members["frameWidth"] as? Number)?.toInt()
                                 frameH = (stat.members["frameHeight"] as? Number)?.toInt()
@@ -1202,6 +1223,15 @@ class WebRtcManager(
                 }
 
                 val activeCodec = (codecId?.let { codecs[it] }) ?: (inboundCodecId?.let { codecs[it] })
+                if (localScreenVideoTrack != null && encFps != null) {
+                    Log.i(
+                        TAG,
+                        "[${session.peerId}] SHARE TX codec=$activeCodec impl=$encoderImpl ${frameW}x${frameH}@${encFps}fps " +
+                            "out=${String.format(Locale.US, "%.2f", outboundMbps ?: 0.0)}Mbps " +
+                            "avail=${String.format(Locale.US, "%.2f", availMbps ?: 0.0)}Mbps " +
+                            "limit=$limitationReason lvl=${session.networkLevel} rtt=${rttMs}ms"
+                    )
+                }
                 val activeRes = when {
                     frameW != null && frameH != null && frameW > 0 && frameH > 0 -> "${frameW}×${frameH}"
                     inboundW != null && inboundH != null -> "${inboundW}×${inboundH}"
@@ -1239,6 +1269,39 @@ class WebRtcManager(
         )
     }
 
+    private fun registerDisplayRotationListener() {
+        unregisterDisplayRotationListener()
+        val dm = displayManager ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                runRtc {
+                    if (screenCapturer == null) return@runRtc
+                    val res = screenSettings.effectiveResolution
+                    val fps = screenSettings.effectiveFps
+                    val dims = computeScreenDimensions(res.width, res.height)
+                    if (dims != lastCaptureDims) {
+                        lastCaptureDims = dims
+                        Log.i(TAG, "Display rotated -> resizing capture to ${dims.first}x${dims.second}@${fps.value}")
+                        runCatching {
+                            screenCapturer?.changeCaptureFormat(dims.first, dims.second, fps.value)
+                            screenVideoSource?.adaptOutputFormat(dims.first, dims.second, fps.value)
+                        }
+                    }
+                }
+            }
+        }
+        displayListener = listener
+        runCatching { dm.registerDisplayListener(listener, null) }
+    }
+
+    private fun unregisterDisplayRotationListener() {
+        val listener = displayListener ?: return
+        displayListener = null
+        runCatching { displayManager?.unregisterDisplayListener(listener) }
+    }
+
     private fun computeScreenDimensions(targetMaxLong: Int, targetMaxShort: Int): Pair<Int, Int> {
         val wm = context.getSystemService(WindowManager::class.java)
         val (screenW, screenH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
@@ -1254,8 +1317,9 @@ class WebRtcManager(
         val maxW = if (isLandscape) targetMaxLong else targetMaxShort
         val maxH = if (isLandscape) targetMaxShort else targetMaxLong
         val scale = min(1.0, min(maxW.toDouble() / screenW.toDouble(), maxH.toDouble() / screenH.toDouble()))
-        val outW = ((screenW * scale).roundToInt() / 2) * 2
-        val outH = ((screenH * scale).roundToInt() / 2) * 2
+        // Align to 16px macroblocks for optimal Qualcomm/MediaTek hardware H.264 encoding
+        val outW = ((screenW * scale).roundToInt() / 16) * 16
+        val outH = ((screenH * scale).roundToInt() / 16) * 16
         return max(320, outW) to max(320, outH)
     }
 

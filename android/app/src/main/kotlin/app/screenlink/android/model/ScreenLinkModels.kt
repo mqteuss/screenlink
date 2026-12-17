@@ -156,6 +156,56 @@ data class AudioSettings(
 )
 
 @Immutable
+data class CloudProfile(
+    val id: String,
+    val username: String,
+    val displayName: String,
+    val avatar: String,
+    val statusText: String,
+    val lastSeenAtMs: Long
+)
+
+@Immutable
+data class FriendEntry(
+    val friendshipId: String,
+    val profile: CloudProfile,
+    val online: Boolean
+)
+
+@Immutable
+data class FriendRequestEntry(
+    val friendshipId: String,
+    val incoming: Boolean,
+    val profile: CloudProfile
+)
+
+@Immutable
+data class IncomingRoomInvite(
+    val id: String,
+    val senderId: String,
+    val senderProfile: CloudProfile?,
+    val roomId: String,
+    val roomToken: String,
+    val joinCode: String
+)
+
+@Immutable
+data class FriendsUiState(
+    val signedIn: Boolean = false,
+    val ownProfile: CloudProfile? = null,
+    val friends: List<FriendEntry> = emptyList(),
+    val incomingRequests: List<FriendRequestEntry> = emptyList(),
+    val outgoingRequests: List<FriendRequestEntry> = emptyList(),
+    val incomingInvites: List<IncomingRoomInvite> = emptyList(),
+    val invitedFriendIds: Set<String> = emptySet(),
+    val authBusy: Boolean = false,
+    val authError: String = "",
+    val authNotice: String = "",
+    val requestFeedback: String = "",
+    val requestFeedbackIsError: Boolean = false
+)
+
+@Immutable
 data class NetworkTelemetry(
     val rttMs: Int? = null,
     val packetLoss: Double? = null,
@@ -194,6 +244,7 @@ data class RoomUiState(
     val focusedScreenPeerId: String? = null,
     val isFullscreen: Boolean = false,
     val copiedFeedback: String? = null,
+    val friendsState: FriendsUiState = FriendsUiState(),
     val errorMessage: String = "",
     val statusNotice: String = ""
 ) {
