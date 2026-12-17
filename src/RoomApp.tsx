@@ -3,7 +3,7 @@ import { playInterfaceSound as playCallSound, setInterfaceSoundOutputDevice, unl
 import type { NoiseSuppressorPipeline } from './audioNoiseSuppression';
 import { createPrivateRoom, parseInvite, signalUrl, type IceServerConfig, type Invite, type RoomParticipant, type RoomProfile, type SessionDescription } from './protocol';
 import { loadStoredProfile, prepareAvatar, profileStorageKind, saveStoredProfile, type DesktopDisplaySource, type DesktopUpdateState } from './profileStore';
-import { BrandMark, Icon, MotionIcon, WindowsMark } from './components/Icons';
+import { AndroidMark, BrandMark, Icon, MotionIcon, WindowsMark } from './components/Icons';
 import { ChatComposer, type ChatComposerHandle } from './components/ChatComposer';
 import {
   ADAPTIVE_NETWORK_PROFILES,
@@ -109,6 +109,7 @@ const COMPACT_LAYOUT_QUERY = '(max-width: 1240px)';
 const PHONE_LAYOUT_QUERY = '(max-width: 760px), (pointer: coarse) and (max-width: 980px)';
 const MOBILE_DEVICE_QUERY = '(pointer: coarse) and (max-width: 980px)';
 const WINDOWS_INSTALLER_URL = 'https://github.com/mqteuss/screenlink/releases/latest/download/ScreenLink-Setup-x64.exe';
+const ANDROID_APK_URL = 'https://github.com/mqteuss/screenlink/releases/latest/download/ScreenLink-Android.apk';
 const INVALID_ROOM_ENTRY_ERROR = 'Cole um código ou link de sala válido.';
 const CHAT_LIMIT = 160;
 const CHAT_CHANNEL_PAYLOAD_LIMIT = 64_000;
@@ -3772,6 +3773,7 @@ export default function RoomApp() {
       : remoteParticipantCount ? 'Conectando P2P' : 'P2P';
   const desktopApp = Boolean(window.screenLinkDesktop?.isDesktop);
   const showWindowsDownload = !desktopApp && !phone && /Windows/i.test(navigator.userAgent);
+  const showAndroidDownload = !desktopApp && !/iPhone|iPad|iPod/i.test(navigator.userAgent);
   const updateNoticeVisible = Boolean(desktopApp && desktopUpdate?.notice && dismissedUpdateVersion !== (desktopUpdate.version || desktopUpdate.status));
   const joinEntryError = !session && error === INVALID_ROOM_ENTRY_ERROR;
   const callErrorVisible = Boolean(error && mode !== 'error' && !joinEntryError);
@@ -4160,7 +4162,7 @@ export default function RoomApp() {
           <div className="section-heading"><h3>Na chamada</h3><small>{connectedParticipants.length} conectado{connectedParticipants.length === 1 ? '' : 's'}</small></div>
           <div className="unified-participant-list">{connectedParticipants.map(participant => <div key={participant.id}><Avatar avatar={participant.avatar} name={participant.name} speaking={speakingIds.has(participant.id)} size="small"/><span><strong>{participant.name}{participant.id === selfId && participant.name.trim().toLowerCase() !== 'você' ? ' · você' : ''}</strong><small>{participant.sharing ? 'Compartilhando tela' : participant.microphoneEnabled ? 'Microfone ativo' : participant.status}</small></span>{participant.id === leaderId && <Icon name="crown"/>}</div>)}</div>
         </section>}
-        {session && mobile && !screenShareSupported && <section className="panel-section mobile-screen-capability" role="status"><Icon name="screen"/><span><strong>Compartilhamento pelo celular</strong><small>Este navegador pode assistir à chamada, mas não consegue enviar a tela.</small></span></section>}
+        {session && mobile && !screenShareSupported && <section className="panel-section mobile-screen-capability" role="status"><Icon name="screen"/><span><strong>Compartilhamento pelo celular</strong><small>Este navegador pode assistir à chamada, mas não consegue enviar a tela. <a className="mobile-capability-link" href={ANDROID_APK_URL}>Baixar app Android</a></small></span></section>}
         {!compactJoinPanel && <section className="panel-section quality-section">
           <div className="section-heading"><h3>Qualidade do vídeo</h3><small>{automaticQuality ? `${activeResolution}p · ${activeFps} FPS` : 'Manual'}</small></div>
           <button className={`toggle-row ${automaticQuality ? 'is-active' : ''}`} type="button" role="switch" aria-checked={automaticQuality} onClick={() => changeAutomaticQuality(!automaticQuality)}><Icon name="settings"/><span className="toggle-row-copy"><strong>Resolução e fluidez automáticas</strong><small>{activeResolution}p · até {activeFps} FPS</small></span><MotionSwitch on={automaticQuality}/></button>
@@ -4243,15 +4245,26 @@ export default function RoomApp() {
       <h1><MotionText value={!session ? 'Inicie uma chamada' : mode === 'connecting' ? 'Entrando na chamada' : mode === 'error' ? 'Sala indisponível' : 'Chamada em andamento'} enabled={animationsEnabled}/></h1>
       {mode !== 'connected' && <p><MotionText value={!session ? 'Crie uma sala ou entre com um código. Quem estiver no computador também pode compartilhar a tela.' : mode === 'connecting' ? 'Reconectando à sala sem interromper quem já está aqui…' : error} enabled={animationsEnabled}/></p>}
       {!session && <div className="stage-entry-actions"><button className="primary-action" type="button" onClick={() => void createRoom()}><Icon name="users"/> Iniciar chamada</button>{mobile && <button className="secondary-action" type="button" onClick={() => { setControlsOpen(true); setChatOpen(false); }}><Icon name="link"/> Entrar com código</button>}</div>}
-      {!session && showWindowsDownload && <aside className="windows-download-promo" aria-label="Aplicativo ScreenLink para Windows">
-        <div className="windows-download-heading">
-          <span className="windows-download-symbol"><WindowsMark/></span>
-          <span><strong>ScreenLink para Windows</strong><small>Seletor nativo de telas · Áudio do sistema · Atualizações automáticas</small></span>
-        </div>
-        <a className="windows-download-button" href={WINDOWS_INSTALLER_URL} aria-label="Baixar ScreenLink para Windows em formato EXE">
-          <WindowsMark/><span><strong>Baixar .exe</strong><small>Windows x64</small></span><Icon name="download"/>
-        </a>
-      </aside>}
+      {!session && (showWindowsDownload || showAndroidDownload) && <div className="app-download-stack">
+        {showWindowsDownload && <aside className="windows-download-promo" aria-label="Aplicativo ScreenLink para Windows">
+          <div className="windows-download-heading">
+            <span className="windows-download-symbol"><WindowsMark/></span>
+            <span><strong>ScreenLink para Windows</strong><small>Seletor nativo de telas · Áudio do sistema · Atualizações automáticas</small></span>
+          </div>
+          <a className="windows-download-button" href={WINDOWS_INSTALLER_URL} aria-label="Baixar ScreenLink para Windows em formato EXE">
+            <WindowsMark/><span><strong>Baixar .exe</strong><small>Windows x64</small></span><Icon name="download"/>
+          </a>
+        </aside>}
+        {showAndroidDownload && <aside className="windows-download-promo android-download-promo" aria-label="Aplicativo ScreenLink para Android">
+          <div className="windows-download-heading">
+            <span className="windows-download-symbol"><AndroidMark/></span>
+            <span><strong>ScreenLink para Android</strong><small>Chamadas, chat e compartilhamento de tela no celular</small></span>
+          </div>
+          <a className="windows-download-button" href={ANDROID_APK_URL} aria-label="Baixar ScreenLink para Android em formato APK">
+            <AndroidMark/><span><strong>Baixar .apk</strong><small>Android 8+</small></span><Icon name="download"/>
+          </a>
+        </aside>}
+      </div>}
       {mode === 'error' && <button className="primary-action" type="button" onClick={leaveRoom}>Voltar</button>}
     </div>
   );

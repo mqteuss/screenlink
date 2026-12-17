@@ -777,10 +777,16 @@ strong, b { font-weight: var(--font-weight-semibold); }
 .secondary-action:active { transform: scale(0.98); }
 .secondary-action .icon { width: 16px; height: 16px; }
 
-/* Windows Desktop Download Promo (Calm Hairline Card) */
-.windows-download-promo {
+/* Windows & Android App Download Promos (Calm Hairline Cards) */
+.app-download-stack {
   width: min(460px, 100%);
-  margin: 24px auto 0;
+  margin: 22px auto 0;
+  display: grid;
+  gap: 10px;
+}
+.windows-download-promo {
+  width: 100%;
+  margin: 0;
   padding: 12px 14px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
@@ -790,6 +796,13 @@ strong, b { font-weight: var(--font-weight-semibold); }
   gap: 12px;
   text-align: left;
   background: var(--color-surface-secondary);
+}
+.android-mark { width: 16px; height: 16px; display: block; fill: currentColor; }
+.mobile-capability-link {
+  color: var(--color-text);
+  font-weight: var(--font-weight-semibold);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .windows-download-heading {
   min-width: 0;
@@ -2751,7 +2764,18 @@ input[type="range"]::-moz-range-thumb {
     overscroll-behavior: none;
   }
   .unified-room-app.is-phone-room .stage-room-pill { top: max(12px, env(safe-area-inset-top)); }
-  .unified-room-app.is-phone-room .windows-download-promo { display: none; }
+  .unified-room-app.is-phone-room .windows-download-promo:not(.android-download-promo) { display: none; }
+  .unified-room-app.is-phone-room .android-download-promo {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .unified-room-app.is-phone-room .android-download-promo .windows-download-heading small {
+    white-space: normal;
+  }
+  .unified-room-app.is-phone-room .android-download-promo .windows-download-button {
+    width: 100%;
+    justify-content: center;
+  }
   .unified-room-app.is-phone-room .host-call-dock > button::after,
   .unified-room-app.is-phone-room .host-call-dock > .dock-split-control > button::after { display: none; }
 
