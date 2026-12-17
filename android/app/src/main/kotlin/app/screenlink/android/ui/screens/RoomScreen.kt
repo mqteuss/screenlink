@@ -1,0 +1,1910 @@
+package app.screenlink.android.ui.screens
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ScreenShare
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.StopScreenShare
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.PhoneInTalk
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.screenlink.android.model.ChatDelivery
+import app.screenlink.android.model.ChatMessage
+import app.screenlink.android.model.RoomMode
+import app.screenlink.android.model.RoomParticipant
+import app.screenlink.android.model.RoomUiState
+import app.screenlink.android.model.VideoFps
+import app.screenlink.android.model.VideoResolution
+import app.screenlink.android.protocol.ScreenLinkProtocol
+import app.screenlink.android.ui.components.AnimatedActionPillButton
+import app.screenlink.android.ui.components.AnimatedRoomCodePill
+import app.screenlink.android.ui.components.AvatarBadge
+import app.screenlink.android.ui.components.ScreenLinkSlider
+import app.screenlink.android.ui.components.ScreenLinkSwitch
+import app.screenlink.android.ui.components.SegmentedOptionRow
+import app.screenlink.android.ui.components.WebRtcVideoView
+import app.screenlink.android.ui.theme.ScreenLinkColors
+import kotlinx.coroutines.delay
+import org.webrtc.EglBase
+import org.webrtc.VideoTrack
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+private data class ScreenTileItem(
+    val participant: RoomParticipant,
+    val videoTrack: VideoTrack,
+    val isLocal: Boolean
+)
+
+private val URL_REGEX = Regex("https?://[^\\s<>\"']+", RegexOption.IGNORE_CASE)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RoomScreen(
+    state: RoomUiState,
+    localScreenTrack: VideoTrack?,
+    remoteScreenTracks: Map<String, VideoTrack>,
+    eglBaseContext: EglBase.Context,
+    onToggleMicrophone: () -> Unit,
+    onToggleScreenShare: () -> Unit,
+    onToggleSpeakerphone: () -> Unit,
+    onTogglePlaybackMute: () -> Unit,
+    onSetOutputVolume: (Int) -> Unit,
+    onSetParticipantVolume: (peerId: String, percent: Int) -> Unit,
+    onSetScreenVolume: (peerId: String, percent: Int) -> Unit,
+    onUpdateVoiceProcessing: (echoCancellation: Boolean, noiseSuppression: Boolean, autoGainControl: Boolean) -> Unit,
+    onSetInterfaceSounds: (Boolean) -> Unit,
+    onTestInterfaceSound: () -> Unit,
+    onSetKeepScreenAwake: (Boolean) -> Unit,
+    onUpdateProfile: (name: String, avatar: String, status: String) -> Unit,
+    onCopyCode: (String) -> Unit,
+    onCopyLink: () -> Unit,
+    onShareInvite: () -> Unit,
+    onFocusScreen: (String?) -> Unit,
+    onToggleFullscreen: () -> Unit,
+    onSendChat: (String) -> Boolean,
+    onChatSheetVisibilityChanged: (Boolean) -> Unit,
+    onUpdateQuality: (
+        automaticQuality: Boolean,
+        resolution: VideoResolution,
+        fps: VideoFps,
+        adaptiveBitrate: Boolean,
+        manualBitrateMbps: Float
+    ) -> Unit,
+    onLeaveRoom: (closeForEveryone: Boolean) -> Unit,
+    onRetry: () -> Unit,
+    onClearError: () -> Unit
+) {
+    var chatOpen by rememberSaveable { mutableStateOf(false) }
+    var audioOpen by rememberSaveable { mutableStateOf(false) }
+    var controlsOpen by rememberSaveable { mutableStateOf(false) }
+    var profileOpen by rememberSaveable { mutableStateOf(false) }
+    var leaveDialogOpen by rememberSaveable { mutableStateOf(false) }
+    var fullscreenHudVisible by remember { mutableStateOf(true) }
+    var videoFillMode by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(state.isFullscreen, fullscreenHudVisible) {
+        if (state.isFullscreen && fullscreenHudVisible) {
+            delay(3_200L)
+            fullscreenHudVisible = false
+        }
+    }
+
+    LaunchedEffect(chatOpen) {
+        onChatSheetVisibilityChanged(chatOpen)
+    }
+
+    val screenTiles = remember(state.sharingParticipants, state.selfId, localScreenTrack, remoteScreenTracks) {
+        state.sharingParticipants.mapNotNull { participant ->
+            val isLocal = participant.id == state.selfId
+            val track = if (isLocal) localScreenTrack else remoteScreenTracks[participant.id]
+            track?.let { ScreenTileItem(participant, it, isLocal) }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (state.isFullscreen) Color.Black else ScreenLinkColors.SurfaceTertiary)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (state.isFullscreen) Modifier
+                    else Modifier
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                )
+        ) {
+            if (!state.isFullscreen) {
+                RoomTopBar(
+                    state = state,
+                    onCopyCode = onCopyCode,
+                    onShareInvite = onShareInvite,
+                    onOpenControls = { controlsOpen = true }
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clickable(enabled = state.isFullscreen) {
+                        fullscreenHudVisible = !fullscreenHudVisible
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                when (state.mode) {
+                    RoomMode.CONNECTING -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(24.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = ScreenLinkColors.PrimarySolid,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(32.dp)
+                            )
+                            Text(
+                                text = "Entrando na chamada…",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = ScreenLinkColors.TextPrimary
+                            )
+                            if (state.statusNotice.isNotBlank()) {
+                                Text(
+                                    text = state.statusNotice,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = ScreenLinkColors.TextSecondary,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+
+                    RoomMode.ERROR -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.padding(24.dp)
+                        ) {
+                            Text(
+                                text = "Sala indisponível",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = ScreenLinkColors.TextPrimary
+                            )
+                            Text(
+                                text = state.errorMessage.ifBlank { "A conexão com a sala foi encerrada." },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = ScreenLinkColors.TextSecondary,
+                                textAlign = TextAlign.Center
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = { onLeaveRoom(false) },
+                                    shape = RoundedCornerShape(999.dp),
+                                    border = BorderStroke(1.dp, ScreenLinkColors.Border)
+                                ) {
+                                    Text("Voltar", color = ScreenLinkColors.TextPrimary)
+                                }
+                                Button(
+                                    onClick = onRetry,
+                                    shape = RoundedCornerShape(999.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ScreenLinkColors.PrimarySolid,
+                                        contentColor = ScreenLinkColors.PrimarySolidText
+                                    )
+                                ) {
+                                    Text("Tentar novamente", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+
+                    RoomMode.CONNECTED, RoomMode.LANDING -> {
+                        if (screenTiles.isNotEmpty()) {
+                            val focused = state.focusedScreenPeerId?.let { id ->
+                                screenTiles.firstOrNull { it.participant.id == id }
+                            } ?: if (screenTiles.size == 1) screenTiles.first() else null
+
+                            if (focused != null) {
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    WebRtcVideoView(
+                                        videoTrack = focused.videoTrack,
+                                        eglBaseContext = eglBaseContext,
+                                        scaleFill = videoFillMode,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = !state.isFullscreen || fullscreenHudVisible,
+                                        enter = fadeIn(tween(180)),
+                                        exit = fadeOut(tween(150)),
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .then(if (state.isFullscreen) Modifier.statusBarsPadding() else Modifier)
+                                            .padding(12.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(Color(0xB3131313))
+                                                    .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (focused.isLocal) "Sua tela" else "Tela de ${focused.participant.name}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = ScreenLinkColors.TextPrimary
+                                                )
+                                            }
+                                            if (screenTiles.size > 1) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(Color(0xB3131313))
+                                                        .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                                                        .clickable { onFocusScreen(null) }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        Icon(Icons.Rounded.GridView, null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                                        Text("Todas", style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = !state.isFullscreen || fullscreenHudVisible,
+                                        enter = fadeIn(tween(180)),
+                                        exit = fadeOut(tween(150)),
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .then(if (state.isFullscreen) Modifier.statusBarsPadding() else Modifier)
+                                            .padding(12.dp)
+                                    ) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(Color(0xB3131313))
+                                                    .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                                                    .clickable { videoFillMode = !videoFillMode }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (videoFillMode) "Ajustar" else "Preencher",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color.White
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xB3131313))
+                                                    .border(1.dp, ScreenLinkColors.Border, CircleShape)
+                                                    .clickable {
+                                                        fullscreenHudVisible = true
+                                                        onToggleFullscreen()
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (state.isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                                                    contentDescription = if (state.isFullscreen) "Sair da tela cheia" else "Tela cheia",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(1),
+                                    contentPadding = PaddingValues(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    items(screenTiles, key = { it.participant.id }) { tile ->
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .aspectRatio(16f / 9f)
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(Color.Black)
+                                                .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(14.dp))
+                                                .clickable { onFocusScreen(tile.participant.id) }
+                                        ) {
+                                            WebRtcVideoView(
+                                                videoTrack = tile.videoTrack,
+                                                eglBaseContext = eglBaseContext,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomStart)
+                                                    .padding(10.dp)
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(Color(0xB3131313))
+                                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (tile.isLocal) "Sua tela" else "Tela de ${tile.participant.name}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color.White
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            EmptyStageContent(
+                                state = state,
+                                onToggleScreenShare = onToggleScreenShare,
+                                onCopyCode = onCopyCode
+                            )
+                        }
+                    }
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.errorMessage.isNotBlank() && state.mode != RoomMode.ERROR,
+                    enter = fadeIn(tween(180)) + expandVertically(tween(180)),
+                    exit = fadeOut(tween(140)) + shrinkVertically(tween(140)),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(ScreenLinkColors.SurfaceElevated)
+                            .border(1.dp, ScreenLinkColors.AccentRed.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .clickable { onClearError() }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = state.errorMessage,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ScreenLinkColors.TextPrimary,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                }
+            }
+
+            if (!state.isFullscreen) {
+                CallDock(
+                    state = state,
+                    audioOpen = audioOpen,
+                    controlsOpen = controlsOpen,
+                    chatOpen = chatOpen,
+                    onTogglePlaybackMute = onTogglePlaybackMute,
+                    onToggleMicrophone = onToggleMicrophone,
+                    onToggleScreenShare = onToggleScreenShare,
+                    onOpenChat = { chatOpen = true },
+                    onOpenAudio = { audioOpen = true },
+                    onOpenControls = { controlsOpen = true },
+                    onHangupClick = { leaveDialogOpen = true }
+                )
+            }
+        }
+
+        if (state.isFullscreen) {
+            AnimatedVisibility(
+                visible = fullscreenHudVisible,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(150)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 12.dp)
+            ) {
+                CallDock(
+                    state = state,
+                    audioOpen = audioOpen,
+                    controlsOpen = controlsOpen,
+                    chatOpen = chatOpen,
+                    onTogglePlaybackMute = onTogglePlaybackMute,
+                    onToggleMicrophone = onToggleMicrophone,
+                    onToggleScreenShare = onToggleScreenShare,
+                    onOpenChat = {
+                        onToggleFullscreen()
+                        chatOpen = true
+                    },
+                    onOpenAudio = {
+                        onToggleFullscreen()
+                        audioOpen = true
+                    },
+                    onOpenControls = {
+                        onToggleFullscreen()
+                        controlsOpen = true
+                    },
+                    onHangupClick = { leaveDialogOpen = true }
+                )
+            }
+        }
+    }
+
+    if (chatOpen) {
+        ChatBottomSheet(
+            messages = state.chatMessages,
+            selfId = state.selfId,
+            roomCode = state.joinCode,
+            canSend = state.selfId.isNotBlank() && state.mode != RoomMode.ERROR,
+            onSend = onSendChat,
+            onDismiss = { chatOpen = false }
+        )
+    }
+
+    if (audioOpen) {
+        AudioBottomSheet(
+            state = state,
+            onToggleSpeakerphone = onToggleSpeakerphone,
+            onSetOutputVolume = onSetOutputVolume,
+            onSetParticipantVolume = onSetParticipantVolume,
+            onSetScreenVolume = onSetScreenVolume,
+            onUpdateVoiceProcessing = onUpdateVoiceProcessing,
+            onSetInterfaceSounds = onSetInterfaceSounds,
+            onTestInterfaceSound = onTestInterfaceSound,
+            onDismiss = { audioOpen = false }
+        )
+    }
+
+    if (controlsOpen) {
+        ControlsBottomSheet(
+            state = state,
+            onCopyCode = onCopyCode,
+            onCopyLink = onCopyLink,
+            onShareInvite = onShareInvite,
+            onUpdateQuality = onUpdateQuality,
+            onSetKeepScreenAwake = onSetKeepScreenAwake,
+            onEditProfile = {
+                controlsOpen = false
+                profileOpen = true
+            },
+            onDismiss = { controlsOpen = false }
+        )
+    }
+
+    if (profileOpen) {
+        ProfileSheet(
+            profile = state.profile,
+            showAdvancedServer = false,
+            onDismiss = { profileOpen = false },
+            onSave = { name, avatar, status, _ ->
+                onUpdateProfile(name, avatar, status)
+                profileOpen = false
+            }
+        )
+    }
+
+    if (leaveDialogOpen) {
+        LeaveRoomSheet(
+            isOwner = state.isOwner,
+            onLeave = {
+                leaveDialogOpen = false
+                onLeaveRoom(false)
+            },
+            onCloseForAll = {
+                leaveDialogOpen = false
+                onLeaveRoom(true)
+            },
+            onDismiss = { leaveDialogOpen = false }
+        )
+    }
+}
+
+@Composable
+private fun RoomTopBar(
+    state: RoomUiState,
+    onCopyCode: (String) -> Unit,
+    onShareInvite: () -> Unit,
+    onOpenControls: () -> Unit
+) {
+    val statusDotColor by animateColorAsState(
+        targetValue = when {
+            state.mode != RoomMode.CONNECTED || !state.signalingConnected -> ScreenLinkColors.AccentOrange
+            state.connectedPeerCount == 0 && state.remoteParticipants.isNotEmpty() -> ScreenLinkColors.TextSecondary
+            (state.telemetry.rttMs ?: 0) > 220 || (state.telemetry.packetLoss ?: 0.0) >= 0.05 -> ScreenLinkColors.AccentOrange
+            else -> ScreenLinkColors.PrimarySolid
+        },
+        animationSpec = tween(220),
+        label = "statusDot"
+    )
+    val statusLabel = when {
+        state.mode != RoomMode.CONNECTED -> "Conectando"
+        !state.signalingConnected -> "Reconectando"
+        state.telemetry.rttMs != null -> "${state.telemetry.rttMs} ms"
+        state.connectedPeerCount > 0 -> "Conectado"
+        state.remoteParticipants.isNotEmpty() -> "Conectando…"
+        else -> "Ao vivo"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(ScreenLinkColors.SurfaceSecondary)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        AnimatedRoomCodePill(
+            joinCode = state.joinCode,
+            copied = state.copiedFeedback == "code",
+            onClick = { if (state.joinCode.isNotBlank()) onCopyCode(state.joinCode) }
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ScreenLinkColors.Surface)
+                    .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(999.dp))
+                    .clickable { onOpenControls() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor)
+                )
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ScreenLinkColors.TextSecondary
+                )
+            }
+
+            IconButton(
+                onClick = onShareInvite,
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(ScreenLinkColors.SoftSurface)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Share,
+                    contentDescription = "Compartilhar convite",
+                    tint = ScreenLinkColors.TextPrimary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyStageContent(
+    state: RoomUiState,
+    onToggleScreenShare: () -> Unit,
+    onCopyCode: (String) -> Unit
+) {
+    val count = state.connectedParticipants.size
+    val shareInteraction = remember { MutableInteractionSource() }
+    val sharePressed by shareInteraction.collectIsPressedAsState()
+    val shareScale by animateFloatAsState(
+        targetValue = if (sharePressed) 0.97f else 1f,
+        animationSpec = tween(120, easing = FastOutSlowInEasing),
+        label = "shareCtaScale"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        if (state.connectedParticipants.isNotEmpty()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                for (participant in state.connectedParticipants.take(4)) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AvatarBadge(
+                            avatarId = participant.avatar,
+                            name = participant.name,
+                            size = 62.dp,
+                            isLeader = participant.id == state.leaderId,
+                            isActive = participant.microphoneEnabled || participant.sharing
+                        )
+                        Text(
+                            text = participant.name,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ScreenLinkColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "Chamada em andamento",
+                style = MaterialTheme.typography.titleLarge,
+                color = ScreenLinkColors.TextPrimary
+            )
+            Text(
+                text = if (count == 1) "Só você na sala" else "$count pessoas na chamada",
+                style = MaterialTheme.typography.bodyMedium,
+                color = ScreenLinkColors.TextSecondary
+            )
+        }
+
+        Button(
+            onClick = onToggleScreenShare,
+            enabled = !state.screenSharePending,
+            interactionSource = shareInteraction,
+            modifier = Modifier.graphicsLayer {
+                scaleX = shareScale
+                scaleY = shareScale
+            },
+            shape = RoundedCornerShape(999.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = ScreenLinkColors.PrimarySolid,
+                contentColor = ScreenLinkColors.PrimarySolidText
+            ),
+            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp)
+        ) {
+            Icon(Icons.AutoMirrored.Rounded.ScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (state.screenSharePending) "Preparando…" else "Compartilhar tela",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+
+        if (state.joinCode.isNotBlank() && state.remoteParticipants.isEmpty()) {
+            Text(
+                text = "Toque no código ${state.joinCode} acima para convidar alguém",
+                style = MaterialTheme.typography.bodyMedium,
+                color = ScreenLinkColors.TextTertiary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.clickable { onCopyCode(state.joinCode) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CallDock(
+    state: RoomUiState,
+    audioOpen: Boolean,
+    controlsOpen: Boolean,
+    chatOpen: Boolean,
+    onTogglePlaybackMute: () -> Unit,
+    onToggleMicrophone: () -> Unit,
+    onToggleScreenShare: () -> Unit,
+    onOpenChat: () -> Unit,
+    onOpenAudio: () -> Unit,
+    onOpenControls: () -> Unit,
+    onHangupClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(ScreenLinkColors.SurfaceElevated)
+                .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                .padding(horizontal = 7.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            DockIconButton(
+                icon = if (state.playbackMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                label = if (state.playbackMuted) "Ouvir chamada" else "Silenciar chamada",
+                active = !state.playbackMuted,
+                onClick = onTogglePlaybackMute
+            )
+            DockIconButton(
+                icon = if (state.microphoneEnabled) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                label = if (state.microphoneEnabled) "Silenciar microfone" else "Ativar microfone",
+                active = state.microphoneEnabled,
+                onClick = onToggleMicrophone
+            )
+            DockIconButton(
+                icon = if (state.sharingScreen) Icons.AutoMirrored.Rounded.StopScreenShare else Icons.AutoMirrored.Rounded.ScreenShare,
+                label = if (state.sharingScreen) "Parar compartilhamento" else "Compartilhar tela",
+                active = state.sharingScreen,
+                enabled = !state.screenSharePending,
+                onClick = onToggleScreenShare
+            )
+            Box {
+                DockIconButton(
+                    icon = Icons.Rounded.ChatBubbleOutline,
+                    label = "Chat",
+                    active = chatOpen,
+                    onClick = onOpenChat
+                )
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.unreadMessages > 0,
+                    enter = fadeIn(tween(180)) + scaleIn(tween(200, easing = FastOutSlowInEasing), initialScale = 0.6f),
+                    exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.6f),
+                    modifier = Modifier.align(Alignment.TopEnd)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(ScreenLinkColors.PrimarySolid)
+                            .border(1.5.dp, ScreenLinkColors.SurfaceElevated, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (state.unreadMessages >= 99) "99" else state.unreadMessages.toString(),
+                            color = ScreenLinkColors.PrimarySolidText,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+            DockIconButton(
+                icon = Icons.Rounded.GraphicEq,
+                label = "Ajustes de áudio",
+                active = audioOpen,
+                onClick = onOpenAudio
+            )
+            DockIconButton(
+                icon = Icons.Rounded.MoreHoriz,
+                label = "Controles da sala",
+                active = controlsOpen,
+                onClick = onOpenControls
+            )
+            DockIconButton(
+                icon = Icons.Rounded.CallEnd,
+                label = "Sair da chamada",
+                active = false,
+                danger = true,
+                onClick = onHangupClick
+            )
+        }
+    }
+}
+
+@Composable
+private fun DockIconButton(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    danger: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.92f else 1f,
+        animationSpec = tween(110, easing = FastOutSlowInEasing),
+        label = "dockScale"
+    )
+    val bg by animateColorAsState(
+        targetValue = when {
+            danger -> ScreenLinkColors.AccentRed
+            active -> ScreenLinkColors.PrimarySolid
+            else -> ScreenLinkColors.SoftSurface
+        },
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        label = "dockBg"
+    )
+    val tint by animateColorAsState(
+        targetValue = when {
+            !enabled -> ScreenLinkColors.TextDisabled
+            danger -> Color.White
+            active -> ScreenLinkColors.PrimarySolidText
+            else -> ScreenLinkColors.TextPrimary
+        },
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        label = "dockTint"
+    )
+
+    Box(
+        modifier = Modifier
+            .size(42.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .background(bg)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        AnimatedContent(
+            targetState = icon,
+            transitionSpec = {
+                (fadeIn(tween(150)) + scaleIn(tween(160), initialScale = 0.78f)) togetherWith
+                    (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.78f))
+            },
+            label = "dockIconSwap"
+        ) { currentIcon ->
+            Icon(
+                imageVector = currentIcon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(19.dp)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AudioBottomSheet(
+    state: RoomUiState,
+    onToggleSpeakerphone: () -> Unit,
+    onSetOutputVolume: (Int) -> Unit,
+    onSetParticipantVolume: (peerId: String, percent: Int) -> Unit,
+    onSetScreenVolume: (peerId: String, percent: Int) -> Unit,
+    onUpdateVoiceProcessing: (echoCancellation: Boolean, noiseSuppression: Boolean, autoGainControl: Boolean) -> Unit,
+    onSetInterfaceSounds: (Boolean) -> Unit,
+    onTestInterfaceSound: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val audio = state.audioSettings
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = ScreenLinkColors.SurfaceElevated,
+        contentColor = ScreenLinkColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Áudio", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = state.audioRouteLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ScreenLinkColors.TextSecondary
+                )
+            }
+
+            // Output route toggle
+            SettingsSwitchCard(
+                title = "Viva-voz",
+                subtitle = if (state.speakerphoneEnabled) "Saída pelo alto-falante" else "Saída por ${state.audioRouteLabel.lowercase()}",
+                leadingIcon = if (state.speakerphoneEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.PhoneInTalk,
+                checked = state.speakerphoneEnabled,
+                onCheckedChange = { onToggleSpeakerphone() }
+            )
+
+            // Master Output Volume + Interface Sounds
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ScreenLinkColors.SurfaceSecondary)
+                    .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Volumes", style = MaterialTheme.typography.titleMedium)
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("Volume da chamada", style = MaterialTheme.typography.labelLarge)
+                            Text("Áudio geral recebido", style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
+                        }
+                        Text(
+                            text = "${audio.outputVolume}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ScreenLinkColors.TextPrimary
+                        )
+                    }
+                    ScreenLinkSlider(
+                        value = audio.outputVolume.toFloat(),
+                        onValueChange = { onSetOutputVolume(it.roundToInt()) },
+                        valueRange = 0f..100f,
+                        step = 1f
+                    )
+                }
+
+                HorizontalDivider(color = ScreenLinkColors.BorderSubtle)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Sons da interface", style = MaterialTheme.typography.labelLarge)
+                        Text("Avisos sonoros da chamada", style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ScreenLinkColors.SoftSurface)
+                                .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(8.dp))
+                                .clickable { onTestInterfaceSound() }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = "Testar",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ScreenLinkColors.TextPrimary
+                            )
+                        }
+                        ScreenLinkSwitch(
+                            checked = audio.interfaceSoundsEnabled,
+                            onCheckedChange = onSetInterfaceSounds
+                        )
+                    }
+                }
+            }
+
+            // Per-participant Voice Volumes
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ScreenLinkColors.SurfaceSecondary)
+                    .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Voz dos participantes", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = if (state.remoteParticipants.isEmpty()) "Só você"
+                        else "${state.remoteParticipants.size} pessoa${if (state.remoteParticipants.size == 1) "" else "s"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ScreenLinkColors.TextTertiary
+                    )
+                }
+
+                if (state.remoteParticipants.isEmpty()) {
+                    Text(
+                        text = "Os controles de volume aparecem quando outra pessoa entrar.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ScreenLinkColors.TextTertiary
+                    )
+                } else {
+                    for (participant in state.remoteParticipants) {
+                        val vol = state.participantVolumes[participant.id] ?: 100
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                AvatarBadge(
+                                    avatarId = participant.avatar,
+                                    name = participant.name,
+                                    size = 30.dp,
+                                    isActive = participant.microphoneEnabled
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = participant.name,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (participant.microphoneEnabled) "Microfone ativo" else "Microfone silenciado",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ScreenLinkColors.TextTertiary
+                                    )
+                                }
+                                Text(
+                                    text = "$vol%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ScreenLinkColors.TextPrimary
+                                )
+                            }
+                            ScreenLinkSlider(
+                                value = vol.toFloat(),
+                                onValueChange = { onSetParticipantVolume(participant.id, it.roundToInt()) },
+                                valueRange = 0f..100f,
+                                step = 1f
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Per-screen Audio Volumes
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ScreenLinkColors.SurfaceSecondary)
+                    .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Áudio das telas", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = if (state.remoteSharingParticipants.isEmpty()) "Sem telas"
+                        else "${state.remoteSharingParticipants.size} tela${if (state.remoteSharingParticipants.size == 1) "" else "s"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ScreenLinkColors.TextTertiary
+                    )
+                }
+
+                if (state.remoteSharingParticipants.isEmpty()) {
+                    Text(
+                        text = "Os controles aparecem quando alguém compartilhar uma tela.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ScreenLinkColors.TextTertiary
+                    )
+                } else {
+                    for (participant in state.remoteSharingParticipants) {
+                        val vol = state.screenVolumes[participant.id] ?: 100
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                AvatarBadge(
+                                    avatarId = participant.avatar,
+                                    name = participant.name,
+                                    size = 30.dp
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = participant.name,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Som do compartilhamento",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ScreenLinkColors.TextTertiary
+                                    )
+                                }
+                                Text(
+                                    text = "$vol%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ScreenLinkColors.TextPrimary
+                                )
+                            }
+                            ScreenLinkSlider(
+                                value = vol.toFloat(),
+                                onValueChange = { onSetScreenVolume(participant.id, it.roundToInt()) },
+                                valueRange = 0f..100f,
+                                step = 1f
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Voice Processing (exact parity with PC)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ScreenLinkColors.SurfaceSecondary)
+                    .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Tratamento de voz", style = MaterialTheme.typography.titleMedium)
+                    Text("Microfone", style = MaterialTheme.typography.labelSmall, color = ScreenLinkColors.TextTertiary)
+                }
+
+                SettingsSwitchRow(
+                    title = "Isolamento de voz",
+                    subtitle = "Reduz ruídos ao redor",
+                    checked = audio.noiseSuppression,
+                    onCheckedChange = { enabled ->
+                        onUpdateVoiceProcessing(audio.echoCancellation, enabled, audio.autoGainControl)
+                    }
+                )
+                HorizontalDivider(color = ScreenLinkColors.BorderSubtle)
+                SettingsSwitchRow(
+                    title = "Controle de eco",
+                    subtitle = "Evita retorno nos alto-falantes",
+                    checked = audio.echoCancellation,
+                    onCheckedChange = { enabled ->
+                        onUpdateVoiceProcessing(enabled, audio.noiseSuppression, audio.autoGainControl)
+                    }
+                )
+                HorizontalDivider(color = ScreenLinkColors.BorderSubtle)
+                SettingsSwitchRow(
+                    title = "Ganho automático",
+                    subtitle = "Equilibra o volume da sua voz",
+                    checked = audio.autoGainControl,
+                    onCheckedChange = { enabled ->
+                        onUpdateVoiceProcessing(audio.echoCancellation, audio.noiseSuppression, enabled)
+                    }
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatBottomSheet(
+    messages: List<ChatMessage>,
+    selfId: String,
+    roomCode: String,
+    canSend: Boolean,
+    onSend: (String) -> Boolean,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var draft by rememberSaveable { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = ScreenLinkColors.SurfaceSecondary,
+        contentColor = ScreenLinkColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(520.dp)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 16.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Chat", style = MaterialTheme.typography.titleLarge)
+                if (roomCode.isNotBlank()) {
+                    Text(
+                        text = "Sala $roomCode",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ScreenLinkColors.TextSecondary
+                    )
+                }
+            }
+            HorizontalDivider(color = ScreenLinkColors.BorderSubtle)
+
+            if (messages.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Nenhuma mensagem ainda.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ScreenLinkColors.TextTertiary
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(messages, key = { it.id }) { msg ->
+                        if (msg.system) {
+                            Text(
+                                text = msg.text,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ScreenLinkColors.TextTertiary,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                            )
+                        } else {
+                            val own = msg.senderId == selfId
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = if (own) Arrangement.End else Arrangement.Start
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (own) ScreenLinkColors.SurfaceElevated else ScreenLinkColors.Surface)
+                                        .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(14.dp))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    if (!own) {
+                                        Text(
+                                            text = msg.senderName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = ScreenLinkColors.TextPrimary
+                                        )
+                                    }
+                                    ChatLinkedText(text = msg.text)
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.align(Alignment.End)
+                                    ) {
+                                        Text(
+                                            text = timeFormatter.format(Date(msg.sentAt)),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ScreenLinkColors.TextTertiary
+                                        )
+                                        if (own && msg.delivery != null) {
+                                            val icon = when (msg.delivery) {
+                                                ChatDelivery.PENDING -> Icons.Rounded.Schedule
+                                                ChatDelivery.DELIVERED -> Icons.Rounded.DoneAll
+                                                else -> Icons.Rounded.Check
+                                            }
+                                            Icon(
+                                                imageVector = icon,
+                                                contentDescription = null,
+                                                tint = if (msg.delivery == ChatDelivery.DELIVERED) ScreenLinkColors.PrimarySolid else ScreenLinkColors.TextTertiary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it.take(1_000) },
+                    modifier = Modifier.weight(1f),
+                    enabled = canSend,
+                    placeholder = { Text("Escrever mensagem…", color = ScreenLinkColors.TextTertiary) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(999.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ScreenLinkColors.BorderStrong,
+                        unfocusedBorderColor = ScreenLinkColors.Border,
+                        focusedContainerColor = ScreenLinkColors.SurfaceTertiary,
+                        unfocusedContainerColor = ScreenLinkColors.SurfaceTertiary,
+                        cursorColor = ScreenLinkColors.PrimarySolid
+                    )
+                )
+                val sendEnabled = canSend && draft.isNotBlank()
+                val sendBg by animateColorAsState(
+                    targetValue = if (sendEnabled) ScreenLinkColors.PrimarySolid else ScreenLinkColors.SoftSurface,
+                    animationSpec = tween(160),
+                    label = "sendBg"
+                )
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(sendBg)
+                        .clickable(enabled = sendEnabled) {
+                            if (onSend(draft)) draft = ""
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = "Enviar",
+                        tint = if (sendEnabled) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.TextDisabled,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatLinkedText(text: String) {
+    val annotated = remember(text) {
+        buildAnnotatedString {
+            append(text)
+            for (match in URL_REGEX.findAll(text)) {
+                addLink(
+                    LinkAnnotation.Url(
+                        url = match.value,
+                        styles = TextLinkStyles(
+                            style = SpanStyle(
+                                color = Color(0xFF7DC4FF),
+                                textDecoration = TextDecoration.Underline
+                            )
+                        )
+                    ),
+                    start = match.range.first,
+                    end = match.range.last + 1
+                )
+            }
+        }
+    }
+    Text(
+        text = annotated,
+        style = MaterialTheme.typography.bodyLarge,
+        color = ScreenLinkColors.TextPrimary
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ControlsBottomSheet(
+    state: RoomUiState,
+    onCopyCode: (String) -> Unit,
+    onCopyLink: () -> Unit,
+    onShareInvite: () -> Unit,
+    onUpdateQuality: (
+        automaticQuality: Boolean,
+        resolution: VideoResolution,
+        fps: VideoFps,
+        adaptiveBitrate: Boolean,
+        manualBitrateMbps: Float
+    ) -> Unit,
+    onSetKeepScreenAwake: (Boolean) -> Unit,
+    onEditProfile: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val settings = state.screenSettings
+    val activeRes = settings.effectiveResolution
+    val activeFps = settings.effectiveFps
+    val effectiveBitrate = if (settings.adaptiveBitrate) {
+        ScreenLinkProtocol.adaptiveTargetBitrateMbps(
+            activeRes,
+            activeFps,
+            max(1, state.connectedPeerCount),
+            state.telemetry.networkLevel
+        )
+    } else {
+        settings.manualBitrateMbps.toDouble()
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = ScreenLinkColors.SurfaceElevated,
+        contentColor = ScreenLinkColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Text("Controles da sala", style = MaterialTheme.typography.titleLarge)
+
+            // Invite section with fluid animated copy feedback
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AnimatedActionPillButton(
+                        icon = Icons.Rounded.ContentCopy,
+                        label = state.joinCode.ifBlank { "Código" },
+                        activeLabel = "Copiado",
+                        active = state.copiedFeedback == "code",
+                        onClick = { if (state.joinCode.isNotBlank()) onCopyCode(state.joinCode) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    AnimatedActionPillButton(
+                        icon = Icons.Rounded.Link,
+                        label = "Copiar link",
+                        activeLabel = "Link copiado",
+                        active = state.copiedFeedback == "link",
+                        onClick = onCopyLink,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                AnimatedActionPillButton(
+                    icon = Icons.Rounded.Share,
+                    activeIcon = Icons.Rounded.Share,
+                    label = "Enviar convite",
+                    activeLabel = "Enviar convite",
+                    active = false,
+                    filled = true,
+                    onClick = onShareInvite,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            // Video quality section
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Qualidade do vídeo", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "${activeRes.label} · ${activeFps.value} FPS",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ScreenLinkColors.TextSecondary
+                    )
+                }
+
+                SettingsSwitchCard(
+                    title = "Resolução e fluidez automáticas",
+                    subtitle = "720p · até 30 FPS",
+                    checked = settings.automaticQuality,
+                    onCheckedChange = { enabled ->
+                        onUpdateQuality(
+                            enabled,
+                            if (enabled) VideoResolution.P720 else settings.resolution,
+                            if (enabled) VideoFps.FPS30 else settings.fps,
+                            settings.adaptiveBitrate,
+                            settings.manualBitrateMbps
+                        )
+                    }
+                )
+
+                SegmentedOptionRow(
+                    options = VideoResolution.entries.map { it to it.label },
+                    selected = settings.resolution,
+                    enabled = !settings.automaticQuality,
+                    onSelect = { res ->
+                        onUpdateQuality(false, res, settings.fps, settings.adaptiveBitrate, settings.manualBitrateMbps)
+                    }
+                )
+
+                SegmentedOptionRow(
+                    options = VideoFps.entries.map { it to "${it.value} FPS" },
+                    selected = settings.fps,
+                    enabled = !settings.automaticQuality,
+                    onSelect = { fps ->
+                        onUpdateQuality(false, settings.resolution, fps, settings.adaptiveBitrate, settings.manualBitrateMbps)
+                    }
+                )
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ScreenLinkColors.SurfaceSecondary)
+                        .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SettingsSwitchRow(
+                        title = "Bitrate adaptativo",
+                        subtitle = "Até ${String.format(Locale.forLanguageTag("pt-BR"), "%.1f", effectiveBitrate)} Mb/s",
+                        checked = settings.adaptiveBitrate,
+                        onCheckedChange = { adaptive ->
+                            onUpdateQuality(settings.automaticQuality, settings.resolution, settings.fps, adaptive, settings.manualBitrateMbps)
+                        }
+                    )
+
+                    AnimatedVisibility(
+                        visible = !settings.adaptiveBitrate,
+                        enter = fadeIn(tween(180)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                        exit = fadeOut(tween(140)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing))
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            HorizontalDivider(color = ScreenLinkColors.BorderSubtle, modifier = Modifier.padding(bottom = 6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text("Limite manual", style = MaterialTheme.typography.labelLarge)
+                                    Text("0,5 a 20 Mb/s", style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
+                                }
+                                Text(
+                                    text = "${String.format(Locale.forLanguageTag("pt-BR"), "%.1f", settings.manualBitrateMbps)} Mb/s",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ScreenLinkColors.TextPrimary
+                                )
+                            }
+                            ScreenLinkSlider(
+                                value = settings.manualBitrateMbps,
+                                onValueChange = { value ->
+                                    onUpdateQuality(settings.automaticQuality, settings.resolution, settings.fps, false, value)
+                                },
+                                valueRange = 0.5f..20f,
+                                step = 0.5f
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Device & Profile section
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Este dispositivo", style = MaterialTheme.typography.titleMedium)
+
+                SettingsSwitchCard(
+                    title = "Manter tela ativa",
+                    subtitle = "Evita que o celular bloqueie durante a chamada",
+                    checked = state.audioSettings.keepScreenAwake,
+                    onCheckedChange = onSetKeepScreenAwake
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ScreenLinkColors.SurfaceSecondary)
+                        .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(14.dp))
+                        .clickable { onEditProfile() }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AvatarBadge(
+                        avatarId = state.profile.avatar,
+                        name = state.profile.name,
+                        size = 32.dp
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(state.profile.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Editar nome, avatar e status", style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = ScreenLinkColors.TextTertiary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            // Participants roster
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Na chamada (${state.connectedParticipants.size})",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                for (participant in state.connectedParticipants) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(ScreenLinkColors.SurfaceSecondary)
+                            .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AvatarBadge(
+                            avatarId = participant.avatar,
+                            name = participant.name,
+                            size = 34.dp,
+                            isLeader = participant.id == state.leaderId,
+                            isActive = participant.sharing
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = participant.name + if (participant.id == state.selfId) " · você" else "",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = when {
+                                    participant.sharing -> "Compartilhando tela"
+                                    participant.microphoneEnabled -> "Microfone ativo"
+                                    else -> participant.status
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (participant.sharing) ScreenLinkColors.TextPrimary else ScreenLinkColors.TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsSwitchCard(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    leadingIcon: ImageVector? = null
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(ScreenLinkColors.SurfaceSecondary)
+            .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(14.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = ScreenLinkColors.TextPrimary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.labelLarge)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
+        }
+        ScreenLinkSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { onCheckedChange(!checked) },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.labelLarge)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
+        }
+        ScreenLinkSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LeaveRoomSheet(
+    isOwner: Boolean,
+    onLeave: () -> Unit,
+    onCloseForAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = ScreenLinkColors.SurfaceElevated,
+        contentColor = ScreenLinkColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("Sair da chamada", style = MaterialTheme.typography.titleLarge)
+            Button(
+                onClick = onLeave,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ScreenLinkColors.SoftSurface,
+                    contentColor = ScreenLinkColors.TextPrimary
+                )
+            ) {
+                Text("Sair da chamada", fontWeight = FontWeight.Medium)
+            }
+            if (isOwner) {
+                Button(
+                    onClick = onCloseForAll,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ScreenLinkColors.AccentRed,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Encerrar sala para todos", fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}

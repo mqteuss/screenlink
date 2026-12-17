@@ -1,0 +1,112 @@
+package app.screenlink.android.data
+
+import android.content.Context
+import app.screenlink.android.model.AudioSettings
+import app.screenlink.android.model.OwnedRoomSession
+import app.screenlink.android.model.RoomInvite
+import app.screenlink.android.model.RoomProfile
+import app.screenlink.android.protocol.ScreenLinkProtocol
+
+class ProfilePreferences(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun loadProfile(): RoomProfile = RoomProfile(
+        name = ScreenLinkProtocol.normalizeName(prefs.getString(KEY_NAME, "Você") ?: "Você"),
+        avatar = ScreenLinkProtocol.normalizeAvatar(prefs.getString(KEY_AVATAR, "orbit") ?: "orbit"),
+        status = ScreenLinkProtocol.normalizeStatus(prefs.getString(KEY_STATUS, "Disponível") ?: "Disponível"),
+        device = "mobile"
+    )
+
+    fun saveProfile(profile: RoomProfile) {
+        prefs.edit()
+            .putString(KEY_NAME, ScreenLinkProtocol.normalizeName(profile.name))
+            .putString(KEY_AVATAR, ScreenLinkProtocol.normalizeAvatar(profile.avatar))
+            .putString(KEY_STATUS, ScreenLinkProtocol.normalizeStatus(profile.status))
+            .apply()
+    }
+
+    fun loadServerOrigin(): String =
+        ScreenLinkProtocol.normalizeServerOrigin(
+            prefs.getString(KEY_SERVER_ORIGIN, ScreenLinkProtocol.DEFAULT_SERVER_ORIGIN)
+                ?: ScreenLinkProtocol.DEFAULT_SERVER_ORIGIN
+        )
+
+    fun saveServerOrigin(origin: String) {
+        prefs.edit()
+            .putString(KEY_SERVER_ORIGIN, ScreenLinkProtocol.normalizeServerOrigin(origin))
+            .apply()
+    }
+
+    fun loadOwnedSession(): OwnedRoomSession? {
+        val roomId = prefs.getString(KEY_OWNER_ROOM_ID, null)?.takeIf { it.isNotBlank() } ?: return null
+        val token = prefs.getString(KEY_OWNER_TOKEN, null)?.takeIf { it.isNotBlank() } ?: return null
+        val ownerKey = prefs.getString(KEY_OWNER_KEY, null)?.takeIf { it.isNotBlank() } ?: return null
+        val participantId = prefs.getString(KEY_OWNER_PARTICIPANT_ID, null)?.takeIf { it.isNotBlank() }
+        val maxParticipants = prefs.getInt(KEY_OWNER_MAX_PARTICIPANTS, 8).coerceIn(2, 8)
+        return OwnedRoomSession(
+            invite = RoomInvite(roomId = roomId, token = token),
+            ownerKey = ownerKey,
+            participantId = participantId,
+            maxParticipants = maxParticipants
+        )
+    }
+
+    fun saveOwnedSession(session: OwnedRoomSession) {
+        prefs.edit()
+            .putString(KEY_OWNER_ROOM_ID, session.invite.roomId)
+            .putString(KEY_OWNER_TOKEN, session.invite.token)
+            .putString(KEY_OWNER_KEY, session.ownerKey)
+            .putString(KEY_OWNER_PARTICIPANT_ID, session.participantId)
+            .putInt(KEY_OWNER_MAX_PARTICIPANTS, session.maxParticipants)
+            .apply()
+    }
+
+    fun clearOwnedSession() {
+        prefs.edit()
+            .remove(KEY_OWNER_ROOM_ID)
+            .remove(KEY_OWNER_TOKEN)
+            .remove(KEY_OWNER_KEY)
+            .remove(KEY_OWNER_PARTICIPANT_ID)
+            .remove(KEY_OWNER_MAX_PARTICIPANTS)
+            .apply()
+    }
+
+    fun loadAudioSettings(): AudioSettings = AudioSettings(
+        outputVolume = prefs.getInt(KEY_AUDIO_OUTPUT_VOL, 100).coerceIn(0, 100),
+        echoCancellation = prefs.getBoolean(KEY_AUDIO_ECHO, true),
+        noiseSuppression = prefs.getBoolean(KEY_AUDIO_NOISE, true),
+        autoGainControl = prefs.getBoolean(KEY_AUDIO_AGC, true),
+        interfaceSoundsEnabled = prefs.getBoolean(KEY_INTERFACE_SOUNDS, true),
+        keepScreenAwake = prefs.getBoolean(KEY_KEEP_AWAKE, true)
+    )
+
+    fun saveAudioSettings(settings: AudioSettings) {
+        prefs.edit()
+            .putInt(KEY_AUDIO_OUTPUT_VOL, settings.outputVolume.coerceIn(0, 100))
+            .putBoolean(KEY_AUDIO_ECHO, settings.echoCancellation)
+            .putBoolean(KEY_AUDIO_NOISE, settings.noiseSuppression)
+            .putBoolean(KEY_AUDIO_AGC, settings.autoGainControl)
+            .putBoolean(KEY_INTERFACE_SOUNDS, settings.interfaceSoundsEnabled)
+            .putBoolean(KEY_KEEP_AWAKE, settings.keepScreenAwake)
+            .apply()
+    }
+
+    private companion object {
+        const val PREFS_NAME = "screenlink_android_prefs"
+        const val KEY_NAME = "profile_name"
+        const val KEY_AVATAR = "profile_avatar"
+        const val KEY_STATUS = "profile_status"
+        const val KEY_SERVER_ORIGIN = "server_origin"
+        const val KEY_OWNER_ROOM_ID = "owner_room_id"
+        const val KEY_OWNER_TOKEN = "owner_token"
+        const val KEY_OWNER_KEY = "owner_key"
+        const val KEY_OWNER_PARTICIPANT_ID = "owner_participant_id"
+        const val KEY_OWNER_MAX_PARTICIPANTS = "owner_max_participants"
+        const val KEY_AUDIO_OUTPUT_VOL = "audio_output_volume"
+        const val KEY_AUDIO_ECHO = "audio_echo_cancellation"
+        const val KEY_AUDIO_NOISE = "audio_noise_suppression"
+        const val KEY_AUDIO_AGC = "audio_auto_gain"
+        const val KEY_INTERFACE_SOUNDS = "audio_interface_sounds"
+        const val KEY_KEEP_AWAKE = "keep_screen_awake"
+    }
+}
