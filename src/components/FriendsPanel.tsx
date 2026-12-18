@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { Avatar } from './Avatar';
 import { Icon } from './Icons';
 import {
   normalizeUsername,
@@ -6,26 +7,6 @@ import {
   type FriendsSnapshot,
   type IncomingRoomInvite
 } from '../supabaseClient';
-
-const AVATAR_GRADIENTS: Record<string, [string, string]> = {
-  orbit: ['#8EE6ED', '#387F99'],
-  nova: ['#FFCF91', '#9C5E7E'],
-  pixel: ['#A9D18E', '#397266'],
-  lumen: ['#DBB5FF', '#6656AC'],
-  byte: ['#FFD0D0', '#A55367'],
-  echo: ['#BFD0FF', '#91A9EF']
-};
-
-function MiniAvatar({ avatar, name, online }: { avatar: string; name: string; online?: boolean }) {
-  const [start, end] = AVATAR_GRADIENTS[avatar] ?? AVATAR_GRADIENTS.orbit;
-  const initial = (name.trim()[0] || 'S').toUpperCase();
-  return (
-    <span className="sl-friend-avatar" style={{ background: `linear-gradient(135deg, ${start}, ${end})` }}>
-      <span>{initial}</span>
-      {typeof online === 'boolean' && <i className={`sl-online-dot ${online ? 'is-online' : ''}`} aria-hidden="true" />}
-    </span>
-  );
-}
 
 export function FriendsPanel({
   signedIn,
@@ -36,6 +17,7 @@ export function FriendsPanel({
   authBusy,
   authError,
   authNotice,
+  embedded = false,
   onSignIn,
   onSignUp,
   onSignOut,
@@ -54,6 +36,7 @@ export function FriendsPanel({
   authBusy: boolean;
   authError: string;
   authNotice: string;
+  embedded?: boolean;
   onSignIn: (email: string, password: string) => Promise<void>;
   onSignUp: (email: string, password: string, username: string) => Promise<void>;
   onSignOut: () => Promise<void>;
@@ -92,13 +75,21 @@ export function FriendsPanel({
     if (result.ok) setFriendQuery('');
   };
 
+  const onlineFriends = snapshot.friends.filter(friend => friend.online);
+  const offlineFriends = snapshot.friends.filter(friend => !friend.online);
+
   if (!signedIn) {
     return (
-      <section className="panel-section sl-friends-section">
-        <div className="section-heading">
-          <h3>Amigos</h3>
-          <small>Convide com 1 clique</small>
-        </div>
+      <section className={`sl-friends-section ${embedded ? 'is-embedded' : 'panel-section'}`}>
+        {!embedded && (
+          <div className="section-heading">
+            <h3>Amigos</h3>
+            <small>Convide com 1 clique</small>
+          </div>
+        )}
+        <p className="sl-friends-intro">
+          Entre ou crie uma conta para adicionar amigos por <code>@usuario</code> e iniciar chamadas com um clique.
+        </p>
         <div className="sl-auth-tabs" role="tablist">
           <button
             type="button"
@@ -167,12 +158,53 @@ export function FriendsPanel({
     );
   }
 
-  return (
-    <section className="panel-section sl-friends-section">
-      <div className="section-heading">
-        <h3>Amigos</h3>
-        <small>{snapshot.friends.filter(f => f.online).length} online</small>
+  const renderFriendRow = (friend: FriendsSnapshot['friends'][number]) => {
+    const invited = invitedFriendIds.has(friend.profile.id);
+    return (
+      <div className="sl-friend-row" key={friend.friendshipId}>
+        <Avatar
+          avatar={friend.profile.avatar}
+          name={friend.profile.display_name}
+          online={friend.online}
+          size="small"
+        />
+        <div className="sl-friend-meta">
+          <strong>{friend.profile.display_name}</strong>
+          <small>
+            @{friend.profile.username} · {friend.online ? 'Online' : 'Offline'}
+          </small>
+        </div>
+        <div className="sl-friend-actions">
+          <button
+            type="button"
+            className={`sl-btn-primary-xs ${invited ? 'is-invited' : ''}`}
+            disabled={invited}
+            onClick={() => void onInviteFriend(friend.profile.id)}
+          >
+            {invited ? 'Enviado' : inRoom ? 'Convidar' : 'Chamar'}
+          </button>
+          <button
+            type="button"
+            className="sl-btn-ghost-xs"
+            title="Remover amigo"
+            aria-label={`Remover ${friend.profile.display_name}`}
+            onClick={() => void onRemoveFriendship(friend.friendshipId)}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
       </div>
+    );
+  };
+
+  return (
+    <section className={`sl-friends-section ${embedded ? 'is-embedded' : 'panel-section'}`}>
+      {!embedded && (
+        <div className="section-heading">
+          <h3>Amigos</h3>
+          <small>{onlineFriends.length} online</small>
+        </div>
+      )}
 
       {cloudProfile && (
         <div className="sl-account-bar">
@@ -220,7 +252,7 @@ export function FriendsPanel({
           <span className="sl-friend-group-label">Pedidos recebidos ({snapshot.incomingRequests.length})</span>
           {snapshot.incomingRequests.map(req => (
             <div className="sl-friend-row" key={req.friendshipId}>
-              <MiniAvatar avatar={req.profile.avatar} name={req.profile.display_name} />
+              <Avatar avatar={req.profile.avatar} name={req.profile.display_name} size="small" />
               <div className="sl-friend-meta">
                 <strong>{req.profile.display_name}</strong>
                 <small>@{req.profile.username}</small>
@@ -247,52 +279,37 @@ export function FriendsPanel({
         </div>
       )}
 
-      <div className="sl-friend-group">
-        {snapshot.friends.length === 0 ? (
-          <p className="sl-friends-empty">
-            Adicione alguém pelo @usuario acima para chamar sem precisar enviar código ou link.
-          </p>
-        ) : (
-          snapshot.friends.map(friend => {
-            const invited = invitedFriendIds.has(friend.profile.id);
-            return (
-              <div className="sl-friend-row" key={friend.friendshipId}>
-                <MiniAvatar avatar={friend.profile.avatar} name={friend.profile.display_name} online={friend.online} />
-                <div className="sl-friend-meta">
-                  <strong>{friend.profile.display_name}</strong>
-                  <small>@{friend.profile.username} · {friend.online ? 'Online' : 'Offline'}</small>
-                </div>
-                <div className="sl-friend-actions">
-                  <button
-                    type="button"
-                    className={`sl-btn-primary-xs ${invited ? 'is-invited' : ''}`}
-                    disabled={invited}
-                    onClick={() => void onInviteFriend(friend.profile.id)}
-                  >
-                    {invited ? 'Enviado' : inRoom ? 'Convidar' : 'Chamar'}
-                  </button>
-                  <button
-                    type="button"
-                    className="sl-btn-ghost-xs"
-                    title="Remover amigo"
-                    aria-label={`Remover ${friend.profile.display_name}`}
-                    onClick={() => void onRemoveFriendship(friend.friendshipId)}
-                  >
-                    <Icon name="close" />
-                  </button>
-                </div>
-              </div>
-            );
-          })
-        )}
-      </div>
+      {snapshot.friends.length === 0 ? (
+        <div className="sl-friends-empty-card">
+          <span className="chat-empty-icon" aria-hidden="true">
+            <Icon name="userPlus" />
+          </span>
+          <strong>Nenhum amigo adicionado</strong>
+          <small>Digite o @usuario acima para chamar sem precisar enviar código ou link.</small>
+        </div>
+      ) : (
+        <>
+          {onlineFriends.length > 0 && (
+            <div className="sl-friend-group">
+              <span className="sl-friend-group-label">Online · {onlineFriends.length}</span>
+              {onlineFriends.map(renderFriendRow)}
+            </div>
+          )}
+          {offlineFriends.length > 0 && (
+            <div className="sl-friend-group">
+              <span className="sl-friend-group-label">Offline · {offlineFriends.length}</span>
+              {offlineFriends.map(renderFriendRow)}
+            </div>
+          )}
+        </>
+      )}
 
       {snapshot.outgoingRequests.length > 0 && (
         <div className="sl-friend-group">
-          <span className="sl-friend-group-label">Pedidos enviados</span>
+          <span className="sl-friend-group-label">Pedidos enviados ({snapshot.outgoingRequests.length})</span>
           {snapshot.outgoingRequests.map(req => (
             <div className="sl-friend-row" key={req.friendshipId}>
-              <MiniAvatar avatar={req.profile.avatar} name={req.profile.display_name} />
+              <Avatar avatar={req.profile.avatar} name={req.profile.display_name} size="small" />
               <div className="sl-friend-meta">
                 <strong>{req.profile.display_name}</strong>
                 <small>@{req.profile.username} · Pendente</small>
@@ -325,7 +342,7 @@ export function IncomingInviteBanner({
   const handle = invite.senderProfile?.username ? `@${invite.senderProfile.username}` : '';
   return (
     <aside className="sl-invite-toast" role="alert" aria-live="assertive">
-      <MiniAvatar avatar={invite.senderProfile?.avatar || 'orbit'} name={name} online />
+      <Avatar avatar={invite.senderProfile?.avatar || 'orbit'} name={name} online size="small" />
       <div className="sl-invite-toast-copy">
         <strong>{name} {handle && <small>{handle}</small>}</strong>
         <span>Convidou você para uma chamada</span>

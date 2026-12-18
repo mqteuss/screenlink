@@ -2,9 +2,14 @@ import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, u
 import { playInterfaceSound as playCallSound, setInterfaceSoundOutputDevice, unlockInterfaceSounds, type InterfaceSoundName } from './callSounds';
 import type { NoiseSuppressorPipeline } from './audioNoiseSuppression';
 import { createPrivateRoom, parseInvite, signalUrl, type IceServerConfig, type Invite, type RoomParticipant, type RoomProfile, type SessionDescription } from './protocol';
-import { loadStoredProfile, prepareAvatar, profileStorageKind, saveStoredProfile, type DesktopDisplaySource, type DesktopUpdateState } from './profileStore';
-import { AndroidMark, BrandMark, Icon, MotionIcon, WindowsMark } from './components/Icons';
+import { loadStoredProfile, prepareAvatar, saveStoredProfile, type DesktopDisplaySource, type DesktopUpdateState } from './profileStore';
+import { BrandMark, Icon, MotionIcon } from './components/Icons';
+import { AVATARS, Avatar, normalizeAvatar } from './components/Avatar';
 import { FriendsPanel, IncomingInviteBanner } from './components/FriendsPanel';
+import { LobbyStage } from './components/LobbyStage';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import { TopBar, type DrawerTab } from './components/TopBar';
+import { InlineDeviceSelector, MotionSwitch, MotionText, motionMilliseconds, reducedInterfaceMotion } from './components/UiControls';
 import {
   acceptFriendRequest,
   ensureOwnProfile,
@@ -125,7 +130,8 @@ const ONBOARDING_KEY = 'screenlink-onboarding-v1';
 const CHAT_APPEARANCE_KEY = 'screenlink-chat-appearance-v2';
 const CHAT_OWN_IDS_PREFIX = 'screenlink-chat-own:';
 const PEER_KEY_PREFIX = 'screenlink-room-peer:';
-const COMPACT_LAYOUT_QUERY = '(max-width: 1240px)';
+const COMPACT_LAYOUT_QUERY = '(max-width: 900px)';
+const WIDE_DESKTOP_QUERY = '(min-width: 1200px)';
 const PHONE_LAYOUT_QUERY = '(max-width: 760px), (pointer: coarse) and (max-width: 980px)';
 const MOBILE_DEVICE_QUERY = '(pointer: coarse) and (max-width: 980px)';
 const WINDOWS_INSTALLER_URL = 'https://github.com/mqteuss/screenlink/releases/latest/download/ScreenLink-Setup-x64.exe';
@@ -216,56 +222,6 @@ function loadMotionPreference() {
   return !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-const AVATARS = [
-  { id: 'orbit', label: 'Órbita', colors: ['#8ee6ed', '#387f99'], face: 'robot' },
-  { id: 'nova', label: 'Nova', colors: ['#ffcf91', '#9c5e7e'], face: 'fox' },
-  { id: 'pixel', label: 'Pixel', colors: ['#a9d18e', '#397266'], face: 'frog' },
-  { id: 'lumen', label: 'Lumen', colors: ['#dbb5ff', '#6656ac'], face: 'cat' },
-  { id: 'byte', label: 'Byte', colors: ['#ffd0d0', '#a55367'], face: 'bear' },
-  { id: 'echo', label: 'Echo', colors: ['#bfd0ff', '#91a9ef'], face: 'owl' }
-] as const;
-
-const MotionText = memo(function MotionText({ value, enabled }: { value: string; enabled: boolean }) {
-  const [displayed, setDisplayed] = useState(value);
-  const displayedRef = useRef(value);
-  const [phase, setPhase] = useState('');
-  const elementRef = useRef<HTMLSpanElement>(null);
-
-  useEffect(() => {
-    if (value === displayedRef.current) return undefined;
-    if (!enabled || reducedInterfaceMotion()) {
-      displayedRef.current = value;
-      setDisplayed(value);
-      setPhase('');
-      return undefined;
-    }
-
-    let frame: number | null = null;
-    setPhase('is-exit');
-    const timer = window.setTimeout(() => {
-      displayedRef.current = value;
-      setDisplayed(value);
-      setPhase('is-enter-start');
-      frame = window.requestAnimationFrame(() => {
-        if (elementRef.current) void elementRef.current.offsetHeight;
-        setPhase('');
-      });
-    }, motionMilliseconds('--text-swap-dur', 150));
-
-    return () => {
-      window.clearTimeout(timer);
-      if (frame !== null) window.cancelAnimationFrame(frame);
-    };
-  }, [enabled, value]);
-
-  return <span ref={elementRef} className={`t-text-swap ${phase}`}>{displayed}</span>;
-});
-
-const MotionSwitch = memo(function MotionSwitch({ on, compact = false }: { on: boolean; compact?: boolean }) {
-  if (compact) return <i className="t-toggle" data-on={on ? 'true' : 'false'}><b className="t-toggle-thumb" /></i>;
-  return <span className="toggle-row-switch t-toggle" data-on={on ? 'true' : 'false'}><i className="t-toggle-thumb" /></span>;
-});
-
 const ChatDeliveryIndicator = memo(function ChatDeliveryIndicator({ delivery, onRetry }: { delivery: ChatDelivery; onRetry: () => void }) {
   if (delivery === 'failed') {
     return (
@@ -314,86 +270,6 @@ const ChatMessageItem = memo(function ChatMessageItem({
       </div>
     </article>
   );
-});
-
-function SegmentedSelector<T extends number>({ label, suffix, options, value, disabled = false, fullWidth = false, onChange }: { label: string; suffix: string; options: T[]; value: T; disabled?: boolean; fullWidth?: boolean; onChange: (value: T) => void }) {
-  const activeIndex = Math.max(0, options.indexOf(value));
-  return <fieldset className={`profile-fieldset ${fullWidth ? 'is-full-width' : ''}`}><legend><span>{label}</span>{suffix && <small>{suffix}</small>}</legend><div className="segmented-control" style={{ '--active-index': activeIndex, '--option-count': options.length } as React.CSSProperties}>{options.map(option => <button key={option} className={option === value ? 'is-active' : ''} type="button" disabled={disabled} onClick={() => onChange(option)}>{option}{label === 'Resolução' ? 'p' : ''}</button>)}</div></fieldset>;
-}
-
-const Avatar = memo(function Avatar({ avatar, name, speaking = false, leader = false, size = 'normal' }: { avatar: string; name: string; speaking?: boolean; leader?: boolean; size?: 'small' | 'normal' | 'large' }) {
-  const gradientId = `avatar-bg-${useId().replace(/:/g, '')}`;
-  if (/^data:image\/(?:jpeg|png|webp);base64,/i.test(avatar)) {
-    return <span className={`preset-avatar avatar-${size} custom-avatar ${speaking ? 'is-speaking' : ''}`} title={name}><img src={avatar} alt="" draggable={false}/>{leader && <span className="avatar-crown" aria-label="Líder da sala"><Icon name="crown"/></span>}</span>;
-  }
-  const preset = AVATARS.find(item => item.id === avatar) ?? AVATARS[0];
-  return (
-    <span className={`preset-avatar avatar-${size} ${speaking ? 'is-speaking' : ''}`} style={{ '--avatar-a': preset.colors[0], '--avatar-b': preset.colors[1] } as React.CSSProperties} title={name}>
-      <svg viewBox="0 0 64 64" aria-hidden="true">
-        <circle cx="32" cy="32" r="31" fill={`url(#${gradientId})`} opacity=".98"/>
-        <defs><linearGradient id={gradientId} x1="10" y1="8" x2="54" y2="58"><stop stopColor="var(--avatar-a)"/><stop offset="1" stopColor="var(--avatar-b)"/></linearGradient></defs>
-        {preset.face === 'robot' && <><rect x="14" y="16" width="36" height="34" rx="13" fill="rgba(5,25,32,.78)"/><circle cx="25" cy="32" r="4" fill="var(--avatar-a)"/><circle cx="39" cy="32" r="4" fill="var(--avatar-a)"/><path d="M25 41c4 3 10 3 14 0" fill="none" stroke="#fff" strokeWidth="2.4" strokeLinecap="round"/></>}
-        {preset.face === 'fox' && <><path d="M13 17 25 22h14l12-5-5 31H18l-5-31Z" fill="rgba(85,36,35,.76)"/><path d="m22 32 10 14 10-14" fill="#fff0d5"/><circle cx="24" cy="30" r="3"/><circle cx="40" cy="30" r="3"/></>}
-        {preset.face === 'frog' && <><circle cx="21" cy="23" r="9" fill="#d9f3b8"/><circle cx="43" cy="23" r="9" fill="#d9f3b8"/><ellipse cx="32" cy="36" rx="21" ry="17" fill="#7db779"/><circle cx="21" cy="23" r="3"/><circle cx="43" cy="23" r="3"/><path d="M24 41c5 3 11 3 16 0" fill="none" stroke="#173c35" strokeWidth="2.5" strokeLinecap="round"/></>}
-        {preset.face === 'cat' && <><path d="m14 23 5-13 10 9h6l10-9 5 13-4 29H18l-4-29Z" fill="rgba(45,32,81,.76)"/><path d="M23 31h5M36 31h5M28 42c3 2 5 2 8 0" fill="none" stroke="#fff" strokeWidth="2.6" strokeLinecap="round"/></>}
-        {preset.face === 'bear' && <><circle cx="18" cy="20" r="8" fill="#784b52"/><circle cx="46" cy="20" r="8" fill="#784b52"/><circle cx="32" cy="34" r="20" fill="#a96f70"/><circle cx="25" cy="31" r="3"/><circle cx="39" cy="31" r="3"/><ellipse cx="32" cy="40" rx="7" ry="5" fill="#eed0bc"/></>}
-        {preset.face === 'owl' && <g><path d="M15.2 17.1c4.9-4.9 11.1-5.1 16.8-1 5.7-4.1 11.9-3.9 16.8 1 4.8 4.8 5.3 15.3 1.6 22.5C47.2 46 41.4 50 32 50s-15.2-4-18.4-10.4c-3.7-7.2-3.2-17.7 1.6-22.5Z" fill="#4d5f8f"/><circle cx="24.2" cy="29.3" r="10.1" fill="#f5f7ff"/><circle cx="24.2" cy="29.3" r="3.15" fill="#05070b"/><circle cx="39.8" cy="29.3" r="10.1" fill="#f5f7ff"/><circle cx="39.8" cy="29.3" r="3.15" fill="#05070b"/><path d="m28.4 39.2 7.2-.05-3.55 5.25Z" fill="#f3c86f"/></g>}
-      </svg>
-      {leader && <span className="avatar-crown" aria-label="Líder da sala"><Icon name="crown"/></span>}
-    </span>
-  );
-});
-
-function normalizeAvatar(value: unknown) {
-  const avatar = String(value || '');
-  if (AVATARS.some(item => item.id === avatar)) return avatar;
-  if (/^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+$/i.test(avatar) && avatar.length <= 32_000) return avatar;
-  return 'orbit';
-}
-
-const RoomDevicePicker = memo(function RoomDevicePicker({ label, input = false, devices, value, onChange }: { label: string; input?: boolean; devices: MediaDeviceInfo[]; value: string; onChange: (deviceId: string) => void }) {
-  const kind = input ? 'audioinput' : 'audiooutput';
-  const [open, setOpen] = useState(false);
-  const pickerRef = useRef<HTMLDivElement>(null);
-  const closeTimerRef = useRef<number | null>(null);
-  const available = devices.filter(device => device.kind === kind);
-  const selected = available.find(device => device.deviceId === value);
-  const openPicker = () => {
-    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
-    setOpen(true);
-  };
-  const scheduleClose = () => {
-    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
-    closeTimerRef.current = window.setTimeout(() => setOpen(false), 240);
-  };
-  const handlePointerEnter = (event: React.PointerEvent) => {
-    if (event.pointerType === 'mouse') openPicker();
-  };
-  const handlePointerLeave = (event: React.PointerEvent) => {
-    if (event.pointerType === 'mouse') scheduleClose();
-  };
-  const togglePicker = () => {
-    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
-    setOpen(current => !current);
-  };
-  useEffect(() => {
-    if (!open) return;
-    const closeOnOutsideClick = (event: PointerEvent) => {
-      if (!pickerRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener('pointerdown', closeOnOutsideClick);
-    return () => document.removeEventListener('pointerdown', closeOnOutsideClick);
-  }, [open]);
-  useEffect(() => () => { if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current); }, []);
-  return <div ref={pickerRef} className={`room-device-picker ${open ? 'is-open' : ''}`} onPointerEnter={handlePointerEnter} onPointerLeave={handlePointerLeave}>
-    <button type="button" className="room-device-trigger" onClick={togglePicker} aria-expanded={open}>
-      <Icon name={kind === 'audioinput' ? 'microphone' : 'volume'}/><span><strong>{label}</strong><small>{selected?.label || 'Padrão do sistema'}</small></span><Icon name="chevron"/>
-    </button>
-    {open && <div className="room-device-options" aria-label={label} onPointerEnter={handlePointerEnter} onPointerLeave={handlePointerLeave}>
-      <header className="room-device-options-header"><button type="button" onClick={() => setOpen(false)} aria-label="Voltar para configurações de áudio"><Icon name="chevron"/></button><strong>{label}</strong></header>
-      <div className="room-device-options-list" role="listbox" aria-label={label}>{[{ deviceId: '', label: 'Padrão do sistema' }, ...available].map((device, index) => <button key={`${device.deviceId || 'default'}-${index}`} type="button" role="option" aria-selected={device.deviceId === value} onClick={() => { onChange(device.deviceId); setOpen(false); }}><Icon name={kind === 'audioinput' ? 'microphone' : 'volume'}/><span>{device.label || `${label} ${index + 1}`}</span>{device.deviceId === value && <b>✓</b>}</button>)}</div>
-    </div>}
-  </div>;
 });
 
 function normalizeName(value: string) {
@@ -512,17 +388,6 @@ function bottomSheetBackdrop(element: HTMLElement) {
   const modalBackdrop = element.closest<HTMLElement>('.modal-backdrop');
   if (modalBackdrop) return modalBackdrop;
   return element.closest<HTMLElement>('.unified-room-app')?.querySelector<HTMLElement>('.mobile-overlay-backdrop') ?? null;
-}
-
-function motionMilliseconds(property: string, fallback: number) {
-  const raw = window.getComputedStyle(document.documentElement).getPropertyValue(property).trim();
-  const value = Number.parseFloat(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return raw.endsWith('s') && !raw.endsWith('ms') ? value * 1000 : value;
-}
-
-function reducedInterfaceMotion() {
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 function useMotionPresence(open: boolean, closeDurationProperty: string, closeFallback: number, animated: boolean) {
@@ -854,6 +719,10 @@ function isMobileDevice() {
 
 function usesCompactLayout() {
   return window.matchMedia(COMPACT_LAYOUT_QUERY).matches;
+}
+
+function usesWideDesktop() {
+  return window.matchMedia(WIDE_DESKTOP_QUERY).matches;
 }
 
 function usesPhoneLayout() {
@@ -1194,7 +1063,14 @@ export default function RoomApp() {
   const [playbackEnabled, setPlaybackEnabled] = useState(true);
   const playbackEnabledRef = useRef(true);
   const [speakingIds, setSpeakingIds] = useState<Set<string>>(() => new Set());
-  const [chatOpen, setChatOpen] = useState(() => Boolean(initialInvite || initialOwner) && !usesCompactLayout());
+  const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(() => {
+    if (usesCompactLayout()) return null;
+    if (initialInvite || initialOwner) return usesWideDesktop() ? 'chat' : null;
+    return usesWideDesktop() ? 'friends' : null;
+  });
+  const chatOpen = drawerTab === 'chat';
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('profile');
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatMessagesRef = useRef<ChatMessage[]>([]);
   const seenMessageIdsRef = useRef(new Set<string>());
@@ -1208,10 +1084,8 @@ export default function RoomApp() {
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
   const [chatAppearance, setChatAppearance] = useState<ChatAppearance>(loadChatAppearance);
-  const [profileOpen, setProfileOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [qrCode, setQrCode] = useState('');
-  const [controlsOpen, setControlsOpen] = useState(false);
   const [copied, setCopied] = useState<'code' | 'link' | ''>('');
   const [shareOrigin, setShareOrigin] = useState(window.location.origin);
   const [turnAvailable, setTurnAvailable] = useState(false);
@@ -1302,8 +1176,6 @@ export default function RoomApp() {
   const endingCallRef = useRef(false);
   const dockRef = useRef<HTMLDivElement>(null);
   const mobileSheetRef = useRef<HTMLDivElement>(null);
-  const profileBarRef = useRef<HTMLButtonElement>(null);
-  const profilePopoverRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLElement>(null);
   const roomAppRef = useRef<HTMLDivElement>(null);
   const chatLogRef = useRef<HTMLDivElement>(null);
@@ -1564,47 +1436,15 @@ export default function RoomApp() {
   }, [chatOpen, phone]);
 
   useEffect(() => {
-    if (!mobile) setControlsOpen(false);
-  }, [mobile]);
+    if (!session && (drawerTab === 'chat' || drawerTab === 'room')) {
+      setDrawerTab(usesWideDesktop() ? 'friends' : null);
+    }
+  }, [drawerTab, session]);
 
   useEffect(() => {
-    let cancelled = false;
-    const revisionAtLoad = profileEditRevisionRef.current;
-    void loadStoredProfile().then(stored => {
-      if (cancelled || !stored || profileEditRevisionRef.current !== revisionAtLoad) return;
-      const restored = {
-        ...profileRef.current,
-        name: normalizeName(stored.name),
-        avatar: normalizeAvatar(stored.avatar),
-        status: normalizeStatus(stored.status)
-      };
-      profileRef.current = restored;
-      profileNameDraftRef.current = restored.name;
-      profileStatusDraftRef.current = restored.status;
-      setProfile(restored);
-      setProfileNameDraft(restored.name);
-      setProfileStatusDraft(restored.status);
-    }).catch(() => undefined).finally(() => {
-      if (!cancelled) setProfileStorageReady(true);
-    });
-    return () => { cancelled = true; };
-  }, []);
-
-  useEffect(() => {
-    if (!profileStorageReady) return;
-    setProfileSaveState('saving');
-    const timer = window.setTimeout(() => {
-      void saveStoredProfile({ name: profile.name, avatar: profile.avatar, status: profile.status })
-        .then(() => setProfileSaveState('saved'))
-        .catch(() => setProfileSaveState('error'));
-    }, 350);
-    return () => window.clearTimeout(timer);
-  }, [profile, profileStorageReady]);
-
-  useEffect(() => {
-    if (!audioMenuOpen || !navigator.mediaDevices?.enumerateDevices) return;
+    if ((!audioMenuOpen && !settingsOpen) || !navigator.mediaDevices?.enumerateDevices) return;
     void navigator.mediaDevices.enumerateDevices().then(setAudioDevices).catch(() => setAudioDevices([]));
-  }, [audioMenuOpen, microphoneEnabled]);
+  }, [audioMenuOpen, microphoneEnabled, settingsOpen]);
 
   useEffect(() => {
     if (!audioMenuOpen && !screenMenuOpen && !moreMenuOpen && !leaveMenuOpen) return;
@@ -1670,39 +1510,59 @@ export default function RoomApp() {
   }, [qrOpen, session?.invite.roomId, session?.invite.token, shareOrigin]);
 
   useEffect(() => {
-    if (!profileOpen) return;
-    const dismiss = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!profilePopoverRef.current?.contains(target) && !profileBarRef.current?.contains(target)) {
-        if (phone) dismissMobileOverlayRef.current();
-        else {
-          commitProfileName();
-          commitProfileStatus();
-          setProfileOpen(false);
-        }
-      }
-    };
-    document.addEventListener('pointerdown', dismiss);
-    return () => document.removeEventListener('pointerdown', dismiss);
-  }, [phone, profileOpen]);
+    let cancelled = false;
+    const revisionAtLoad = profileEditRevisionRef.current;
+    void loadStoredProfile().then(stored => {
+      if (cancelled || !stored || profileEditRevisionRef.current !== revisionAtLoad) return;
+      const restored = {
+        ...profileRef.current,
+        name: normalizeName(stored.name),
+        avatar: normalizeAvatar(stored.avatar),
+        status: normalizeStatus(stored.status)
+      };
+      profileRef.current = restored;
+      profileNameDraftRef.current = restored.name;
+      profileStatusDraftRef.current = restored.status;
+      setProfile(restored);
+      setProfileNameDraft(restored.name);
+      setProfileStatusDraft(restored.status);
+    }).catch(() => undefined).finally(() => {
+      if (!cancelled) setProfileStorageReady(true);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!profileStorageReady) return;
+    setProfileSaveState('saving');
+    const timer = window.setTimeout(() => {
+      void saveStoredProfile({ name: profile.name, avatar: profile.avatar, status: profile.status })
+        .then(() => setProfileSaveState('saved'))
+        .catch(() => setProfileSaveState('error'));
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [profile, profileStorageReady]);
 
   useEffect(() => {
     const dismissOverlays = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === ',' && !event.altKey) {
+        event.preventDefault();
+        setSettingsOpen(open => !open);
+        return;
+      }
       if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (phone && (qrOpen || profileOpen || emojiOpen || chatSettingsOpen || audioMenuOpen || screenMenuOpen || moreMenuOpen || leaveMenuOpen || controlsOpen)) {
+      if (settingsOpen) {
+        commitProfileName();
+        commitProfileStatus();
+        setSettingsOpen(false);
+        return;
+      }
+      if (phone && (qrOpen || emojiOpen || chatSettingsOpen || audioMenuOpen || screenMenuOpen || moreMenuOpen || leaveMenuOpen || drawerTab !== null)) {
         dismissMobileOverlayRef.current();
         return;
       }
       if (qrOpen) {
         setQrOpen(false);
-        return;
-      }
-      if (profileOpen) {
-        setProfileOpen(false);
-        profileNameDraftRef.current = profileRef.current.name;
-        profileStatusDraftRef.current = profileRef.current.status;
-        setProfileNameDraft(profileRef.current.name);
-        setProfileStatusDraft(profileRef.current.status);
         return;
       }
       if (emojiOpen) {
@@ -1720,19 +1580,15 @@ export default function RoomApp() {
         setLeaveMenuOpen(false);
         return;
       }
-      if (controlsOpen) {
-        setControlsOpen(false);
-        return;
-      }
       if (pseudoFullscreen) {
         setPseudoFullscreen(false);
         return;
       }
-      if (chatOpen) setChatOpen(false);
+      if (drawerTab !== null && mobile) setDrawerTab(null);
     };
     document.addEventListener('keydown', dismissOverlays);
     return () => document.removeEventListener('keydown', dismissOverlays);
-  }, [audioMenuOpen, chatOpen, chatSettingsOpen, controlsOpen, emojiOpen, leaveMenuOpen, moreMenuOpen, phone, profileOpen, pseudoFullscreen, qrOpen, screenMenuOpen]);
+  }, [audioMenuOpen, chatSettingsOpen, drawerTab, emojiOpen, leaveMenuOpen, mobile, moreMenuOpen, phone, pseudoFullscreen, qrOpen, screenMenuOpen, settingsOpen]);
 
   const scrollChatToLatest = useCallback((smooth = false) => {
     const log = chatLogRef.current;
@@ -3222,8 +3078,8 @@ export default function RoomApp() {
     history.replaceState(null, '', `${location.pathname}#${new URLSearchParams({ room: invite.roomId, key: invite.roomToken })}`);
     setSession(nextSession);
     setMode('connecting');
-    setControlsOpen(false);
-    setChatOpen(!usesCompactLayout());
+    setSettingsOpen(false);
+    setDrawerTab(usesWideDesktop() ? 'chat' : null);
     void acquireMicrophone();
   }
 
@@ -3312,7 +3168,7 @@ export default function RoomApp() {
     history.replaceState(null, '', location.pathname);
     setSession(next);
     setMode('connecting');
-    setChatOpen(!usesCompactLayout());
+    setDrawerTab(usesWideDesktop() ? 'chat' : null);
     void acquireMicrophone();
   }
 
@@ -3341,8 +3197,8 @@ export default function RoomApp() {
     sessionRef.current = nextSession;
     setSession(nextSession);
     setMode('connecting');
-    setControlsOpen(false);
-    setChatOpen(!usesCompactLayout());
+    setSettingsOpen(false);
+    setDrawerTab(usesWideDesktop() ? 'chat' : null);
     void acquireMicrophone();
   }
 
@@ -3403,9 +3259,9 @@ export default function RoomApp() {
     sessionRef.current = null;
     setSession(null);
     setMode('landing');
-    setChatOpen(false);
+    setSettingsOpen(false);
+    setDrawerTab(usesWideDesktop() ? 'friends' : null);
     setLeaveMenuOpen(false);
-    setControlsOpen(false);
     setQrOpen(false);
     history.replaceState(null, '', location.pathname);
     window.setTimeout(() => { endingCallRef.current = false; }, 400);
@@ -3762,7 +3618,7 @@ export default function RoomApp() {
     }
     if (phone && moreMenuOpen) skipOverlayHistoryBackRef.current = true;
     setMoreMenuOpen(false);
-    if (phone) setChatOpen(false);
+    if (phone) setDrawerTab(null);
     const enteredNative = await requestElementFullscreen(stageRef.current);
     if (enteredNative) {
       setIsFullscreen(Boolean(getNativeFullscreenElement()));
@@ -3927,18 +3783,40 @@ export default function RoomApp() {
     setEmojiOpen(true);
   }, [emojiOpen, phone]);
 
-  function toggleChatSidebar() {
-    if (chatOpen) setProfileOpen(false);
-    else if (effectiveFullscreen) void exitFullscreen();
+  const openSettings = useCallback((tab: SettingsTab = 'profile') => {
     setAudioMenuOpen(false);
     setScreenMenuOpen(false);
     setMoreMenuOpen(false);
     setLeaveMenuOpen(false);
-    setControlsOpen(false);
+    setChatSettingsOpen(false);
+    setEmojiOpen(false);
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    commitProfileName();
+    commitProfileStatus();
+    setSettingsOpen(false);
+  }, []);
+
+  const toggleDrawer = useCallback((tab: DrawerTab) => {
+    if (effectiveFullscreen) void exitFullscreen();
+    setAudioMenuOpen(false);
+    setScreenMenuOpen(false);
+    setMoreMenuOpen(false);
+    setLeaveMenuOpen(false);
     setEmojiOpen(false);
     setChatSettingsOpen(false);
-    if (!chatOpen) chatStickToBottomRef.current = true;
-    setChatOpen(!chatOpen);
+    setDrawerTab(current => {
+      const next = current === tab ? null : tab;
+      if (next === 'chat') chatStickToBottomRef.current = true;
+      return next;
+    });
+  }, [effectiveFullscreen, exitFullscreen]);
+
+  function toggleChatSidebar() {
+    toggleDrawer('chat');
   }
 
   const finishOnboarding = useCallback(() => {
@@ -3947,7 +3825,7 @@ export default function RoomApp() {
   }, []);
 
   function reopenOnboarding() {
-    setControlsOpen(false);
+    setSettingsOpen(false);
     setOnboardingStep(0);
     setOnboardingOpen(true);
   }
@@ -4059,11 +3937,18 @@ export default function RoomApp() {
   const connectionRetryAvailable = Boolean(session && /servidor|sincronizar|conexão será refeita/i.test(callErrorTextRef.current));
   const savedOwnerSession = useMemo(() => (session ? null : loadOwnerSession()), [session, mode]);
   const activeChat = chatOpen;
+  const drawerSheetOpen = phone && (drawerTab === 'room' || drawerTab === 'friends');
   const activeResolution = automaticQuality ? 720 : resolution;
   const activeFps = automaticQuality ? 30 : fps;
   const effectiveBitrateMbps = adaptiveBitrate ? adaptiveTargetBitrateMbps(activeResolution, activeFps, Math.max(1, connectedPeerCount), adaptiveNetworkLevel) : bitrateMbps;
   const screenShareSupported = typeof navigator.mediaDevices?.getDisplayMedia === 'function';
-  const compactJoinPanel = phone && !session;
+  const onlineFriendsCount = useMemo(
+    () => friendsSnapshot.friends.filter(friend => friend.online).length,
+    [friendsSnapshot.friends]
+  );
+  const hasDesktopUpdateBadge = Boolean(
+    desktopApp && (desktopUpdate?.status === 'available' || desktopUpdate?.status === 'downloaded')
+  );
   const chatCanSend = Boolean(session && selfId && mode !== 'error');
   const chatPlaceholder = !session
     ? 'Entre em uma chamada para conversar'
@@ -4074,12 +3959,12 @@ export default function RoomApp() {
         : mode === 'connecting'
           ? 'Reconectando — mensagens na fila…'
           : 'Escrever mensagem…';
-  const audioMenuPresence = useMotionPresence(!mobile && audioMenuOpen, '--dropdown-close-dur', 150, animationsEnabled);
-  const screenMenuPresence = useMotionPresence(!mobile && screenMenuOpen, '--dropdown-close-dur', 150, animationsEnabled);
-  const moreMenuPresence = useMotionPresence(!mobile && moreMenuOpen, '--dropdown-close-dur', 150, animationsEnabled);
-  const leaveMenuPresence = useMotionPresence(!mobile && leaveMenuOpen, '--dropdown-close-dur', 150, animationsEnabled);
+  const audioMenuPresence = useMotionPresence(!phone && audioMenuOpen, '--dropdown-close-dur', 150, animationsEnabled);
+  const screenMenuPresence = useMotionPresence(!phone && screenMenuOpen, '--dropdown-close-dur', 150, animationsEnabled);
+  const moreMenuPresence = useMotionPresence(!phone && moreMenuOpen, '--dropdown-close-dur', 150, animationsEnabled);
+  const leaveMenuPresence = useMotionPresence(!phone && leaveMenuOpen, '--dropdown-close-dur', 150, animationsEnabled);
   const chatSettingsPresence = useMotionPresence(!phone && chatSettingsOpen, '--dropdown-close-dur', 150, animationsEnabled);
-  const profilePresence = useMotionPresence(!phone && profileOpen, '--dropdown-close-dur', 150, animationsEnabled);
+  const settingsPresence = useMotionPresence(settingsOpen, '--modal-close-dur', 150, animationsEnabled);
   const qrPresence = useMotionPresence(!phone && qrOpen, '--modal-close-dur', 150, animationsEnabled);
   const desktopDisplayPickerPresence = useMotionPresence(desktopDisplayPickerOpen, '--modal-close-dur', 150, animationsEnabled);
   const onboardingPresence = useMotionPresence(onboardingOpen, '--modal-close-dur', 150, animationsEnabled);
@@ -4096,48 +3981,38 @@ export default function RoomApp() {
     setMoreMenuOpen(false);
     setLeaveMenuOpen(false);
   }, []);
-  const closeProfileSheet = () => {
-    commitProfileName();
-    commitProfileStatus();
-    setProfileOpen(false);
-  };
   const dockSheetOpen = phone && (audioMenuOpen || screenMenuOpen || moreMenuOpen || leaveMenuOpen);
   const mobileOverlayKey = !phone
     ? ''
     : qrOpen
       ? 'qr'
-      : profileOpen
-        ? 'profile'
-        : chatSettingsOpen
-          ? 'chat-settings'
-          : emojiOpen
-            ? 'emoji'
-            : dockSheetOpen
-              ? 'dock'
-              : controlsOpen
-                ? 'controls'
-                : activeChat
-                  ? 'chat'
-                  : pseudoFullscreen
-                    ? 'fullscreen'
-                    : '';
+      : chatSettingsOpen
+        ? 'chat-settings'
+        : emojiOpen
+          ? 'emoji'
+          : dockSheetOpen
+            ? 'dock'
+            : drawerSheetOpen
+              ? 'drawer'
+              : activeChat
+                ? 'chat'
+                : pseudoFullscreen
+                  ? 'fullscreen'
+                  : '';
   const mobilePresentationOpen = phone && Boolean(mobileOverlayKey);
   const [dockSheetGesture, dismissDockSheet] = useBottomSheetGesture(dockSheetOpen, closeDockSheets);
-  const [controlsSheetGesture, dismissControlsSheet] = useBottomSheetGesture(phone && controlsOpen, () => setControlsOpen(false));
-  const [profileSheetGesture, dismissProfileSheet] = useBottomSheetGesture(phone && profileOpen, closeProfileSheet);
+  const [drawerSheetGesture, dismissDrawerSheet] = useBottomSheetGesture(drawerSheetOpen, () => setDrawerTab(null));
   const [chatSettingsSheetGesture, dismissChatSettingsSheet] = useBottomSheetGesture(phone && chatSettingsOpen, () => setChatSettingsOpen(false));
   const [emojiSheetGesture, dismissEmojiSheet] = useBottomSheetGesture(phone && emojiOpen, () => setEmojiOpen(false));
   const [qrSheetGesture, dismissQrSheet] = useBottomSheetGesture(phone && qrOpen, () => setQrOpen(false));
   dismissMobileOverlayRef.current = () => {
     if (mobileOverlayKey === 'qr') dismissQrSheet();
-    else if (mobileOverlayKey === 'profile') dismissProfileSheet();
     else if (mobileOverlayKey === 'chat-settings') dismissChatSettingsSheet();
     else if (mobileOverlayKey === 'emoji') dismissEmojiSheet();
     else if (mobileOverlayKey === 'dock') dismissDockSheet();
-    else if (mobileOverlayKey === 'controls') dismissControlsSheet();
+    else if (mobileOverlayKey === 'drawer') dismissDrawerSheet();
     else if (mobileOverlayKey === 'chat') {
-      setChatOpen(false);
-      setProfileOpen(false);
+      setDrawerTab(null);
       setChatSettingsOpen(false);
       setEmojiOpen(false);
     } else if (mobileOverlayKey === 'fullscreen') {
@@ -4205,11 +4080,10 @@ export default function RoomApp() {
     if (!phone || !mobileOverlayKey || mobileOverlayKey === 'chat' || mobileOverlayKey === 'fullscreen') return undefined;
     const sheetSelector = {
       qr: '.qr-modal',
-      profile: '.profile-popover',
       'chat-settings': '.chat-settings-popover',
       emoji: '.emoji-picker',
       dock: '.dock-popover',
-      controls: '.control-panel'
+      drawer: '.app-drawer'
     }[mobileOverlayKey];
     const sheet = sheetSelector
       ? document.querySelector<HTMLElement>(`${sheetSelector}[data-mobile-sheet="true"]`)
@@ -4273,24 +4147,149 @@ export default function RoomApp() {
     };
   }, [mobileOverlayKey, phone]);
 
+  const chatSettingsPopover = (
+    <section
+      ref={chatSettingsPopoverRef}
+      className={`chat-settings-popover ${phone ? '' : `t-dropdown ${chatSettingsPresence.className}`}`}
+      data-origin="top-right"
+      role={phone ? 'dialog' : undefined}
+      aria-modal={phone || undefined}
+      aria-label="Aparência do chat"
+      {...chatSettingsSheetGesture}
+    >
+      <header>
+        <strong>Aparência do chat</strong>
+        <small>Só neste dispositivo</small>
+        {phone && (
+          <button
+            className="mobile-sheet-close"
+            type="button"
+            onClick={() => dismissChatSettingsSheet()}
+            aria-label="Fechar aparência do chat"
+          >
+            <Icon name="close" />
+          </button>
+        )}
+      </header>
+      <label>
+        <span>
+          <strong>Seu balão</strong>
+          <small>Destaque das suas mensagens</small>
+        </span>
+        <input
+          type="color"
+          value={chatAppearance.ownBubble}
+          aria-label="Cor do seu balão"
+          onChange={event => {
+            const ownBubble = event.currentTarget.value;
+            setChatAppearance(current => ({ ...current, ownBubble }));
+          }}
+        />
+      </label>
+      <label>
+        <span>
+          <strong>Outros balões</strong>
+          <small>Mensagens dos participantes</small>
+        </span>
+        <input
+          type="color"
+          value={chatAppearance.otherBubble}
+          aria-label="Cor dos outros balões"
+          onChange={event => {
+            const otherBubble = event.currentTarget.value;
+            setChatAppearance(current => ({ ...current, otherBubble }));
+          }}
+        />
+      </label>
+      <label>
+        <span>
+          <strong>Nomes</strong>
+          <small>Branco por padrão</small>
+        </span>
+        <input
+          type="color"
+          value={chatAppearance.nameColor}
+          aria-label="Cor dos nomes"
+          onChange={event => {
+            const nameColor = event.currentTarget.value;
+            setChatAppearance(current => ({ ...current, nameColor }));
+          }}
+        />
+      </label>
+      <button className="chat-settings-reset" type="button" onClick={() => setChatAppearance(DEFAULT_CHAT_APPEARANCE)}>
+        Restaurar padrão
+      </button>
+    </section>
+  );
+
   const chatPanel = (
-    <div className={`chat-panel unified-chat-panel ${emojiOpen ? 'is-emoji-open' : ''}`} style={{ '--chat-own-bubble': chatAppearance.ownBubble, '--chat-other-bubble': chatAppearance.otherBubble, '--chat-name-color': chatAppearance.nameColor } as React.CSSProperties}>
-      <div className="chat-log" ref={chatLogRef} role="log" aria-live="polite" aria-relevant="additions text" aria-label="Mensagens da chamada" tabIndex={0} onScroll={event => {
-        const log = event.currentTarget;
-        const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 48;
-        chatStickToBottomRef.current = atBottom;
-        if (atBottom) setNewMessagesBelow(0);
-      }}>
-        {chatMessages.length ? chatMessages.map(message => (
-          <ChatMessageItem
-            key={message.id}
-            message={message}
-            own={!message.system && isOwnChatMessage(message)}
-            onRetry={retryChatMessage}
-          />
-        )) : <div className="chat-empty"><span className="chat-empty-icon" aria-hidden="true"><Icon name="chat"/></span><strong>Nenhuma mensagem ainda</strong><small>As mensagens da chamada aparecem aqui.</small></div>}
+    <div
+      className={`chat-panel unified-chat-panel ${emojiOpen ? 'is-emoji-open' : ''}`}
+      style={{
+        '--chat-own-bubble': chatAppearance.ownBubble,
+        '--chat-other-bubble': chatAppearance.otherBubble,
+        '--chat-name-color': chatAppearance.nameColor
+      } as React.CSSProperties}
+    >
+      <div className="drawer-chat-subbar">
+        <span className="drawer-chat-room-label">Sala {roomLabel}</span>
+        <div className="unified-chat-settings-anchor" ref={chatSettingsRef}>
+          <button
+            className={`drawer-subbar-btn ${chatSettingsOpen ? 'is-open' : ''}`}
+            type="button"
+            aria-label="Personalizar aparência do chat"
+            aria-expanded={chatSettingsOpen}
+            onClick={() => {
+              if (chatSettingsOpen) dismissChatSettingsSheet();
+              else setChatSettingsOpen(true);
+            }}
+          >
+            <Icon name="palette" />
+            <span>Aparência</span>
+          </button>
+          {!phone && chatSettingsPresence.present && chatSettingsPopover}
+        </div>
       </div>
-      {newMessagesBelow > 0 && <button className="chat-jump-latest" type="button" onClick={() => scrollChatToLatest(true)}>{newMessagesBelow === 1 ? 'Nova mensagem' : `${newMessagesBelow} novas mensagens`} <span aria-hidden="true">↓</span></button>}
+      <div
+        className="chat-log"
+        ref={chatLogRef}
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions text"
+        aria-label="Mensagens da chamada"
+        tabIndex={0}
+        onScroll={event => {
+          const log = event.currentTarget;
+          const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= 48;
+          chatStickToBottomRef.current = atBottom;
+          if (atBottom) setNewMessagesBelow(0);
+        }}
+      >
+        {chatMessages.length ? (
+          chatMessages.map(message => (
+            <ChatMessageItem
+              key={message.id}
+              message={message}
+              own={!message.system && isOwnChatMessage(message)}
+              onRetry={retryChatMessage}
+            />
+          ))
+        ) : (
+          <div className="chat-empty">
+            <span className="chat-empty-icon" aria-hidden="true">
+              <Icon name="chat" />
+            </span>
+            <strong>Nenhuma mensagem ainda</strong>
+            <small>As mensagens da chamada aparecem aqui.</small>
+          </div>
+        )}
+      </div>
+      {newMessagesBelow > 0 && (
+        <button className="chat-jump-latest" type="button" onClick={() => scrollChatToLatest(true)}>
+          {newMessagesBelow === 1 ? 'Nova mensagem' : `${newMessagesBelow} novas mensagens`}{' '}
+          <span aria-hidden="true">↓</span>
+        </button>
+      )}
       <ChatComposer
         ref={chatComposerRef}
         canSend={chatCanSend}
@@ -4315,37 +4314,151 @@ export default function RoomApp() {
     </div>
   );
 
-  const audioPopover = (mobile ? audioMenuOpen : audioMenuPresence.present) ? (
-    <section className={`dock-popover audio-popover unified-audio-popover ${mobile ? '' : `t-dropdown ${audioMenuPresence.className}`}`} data-origin="bottom-center" role={phone ? 'dialog' : undefined} aria-modal={phone || undefined} aria-labelledby="audio-sheet-title" {...dockSheetGesture}>
-      <header><strong id="audio-sheet-title">Áudio</strong><small>Dispositivos e voz</small><button className="mobile-sheet-close" type="button" onClick={() => dismissDockSheet()} aria-label="Fechar configurações de áudio"><Icon name="close"/></button></header>
-      <div className="room-device-stack">
-        <RoomDevicePicker input label="Dispositivo de entrada" value={audioSettings.inputDeviceId} devices={audioDevices} onChange={changeInputDevice}/>
-        <RoomDevicePicker label="Dispositivo de saída" value={audioSettings.outputDeviceId} devices={audioDevices} onChange={changeOutputDevice}/>
-      </div>
+  const audioPopover = (phone ? audioMenuOpen : audioMenuPresence.present) ? (
+    <section
+      className={`dock-popover audio-popover ${phone ? '' : `t-dropdown ${audioMenuPresence.className}`}`}
+      data-origin="bottom-center"
+      role={phone ? 'dialog' : undefined}
+      aria-modal={phone || undefined}
+      aria-labelledby="audio-sheet-title"
+      {...dockSheetGesture}
+    >
+      <header>
+        <strong id="audio-sheet-title">Áudio</strong>
+        <small>Dispositivos e voz</small>
+        <button
+          className="mobile-sheet-close"
+          type="button"
+          onClick={() => dismissDockSheet()}
+          aria-label="Fechar configurações de áudio"
+        >
+          <Icon name="close" />
+        </button>
+      </header>
       <div className="audio-popover-scroll">
+        <div className="inline-device-stack">
+          <InlineDeviceSelector
+            input
+            label="Microfone"
+            value={audioSettings.inputDeviceId}
+            devices={audioDevices}
+            onChange={changeInputDevice}
+          />
+          <InlineDeviceSelector
+            label="Alto-falantes"
+            value={audioSettings.outputDeviceId}
+            devices={audioDevices}
+            onChange={changeOutputDevice}
+          />
+        </div>
         <section className="audio-menu-section">
-          <header><strong>Volumes</strong><small>Local</small></header>
-          <div className="volume-control"><label htmlFor="room-input-volume"><strong>Volume de entrada</strong><small>Ganho do microfone</small></label><input id="room-input-volume" type="range" min="0" max="150" value={audioSettings.inputVolume} onChange={event => changeInputVolume(Number(event.target.value))}/><output>{audioSettings.inputVolume}%</output></div>
-          <div className="volume-control"><label htmlFor="room-output-volume"><strong>Volume de saída</strong><small>Áudio da chamada</small></label><input id="room-output-volume" type="range" min="0" max="100" value={audioSettings.outputVolume} onChange={event => changeOutputVolume(Number(event.target.value))}/><output>{audioSettings.outputVolume}%</output></div>
-          <div className="interface-sound-controls">
-            <button className="voice-setting interface-sound-setting" type="button" role="switch" aria-checked={interfaceSoundsEnabled} onClick={toggleInterfaceSounds}><span><strong>Sons da interface</strong><small>Avisos sonoros da chamada</small></span><MotionSwitch on={interfaceSoundsEnabled} compact/></button>
-            <button className="interface-sound-test" type="button" onClick={() => void testInterfaceSound()}>Testar</button>
+          <header>
+            <strong>Volumes</strong>
+            <small>Local</small>
+          </header>
+          <div className="volume-control">
+            <label htmlFor="room-input-volume">
+              <strong>Volume de entrada</strong>
+              <small>Ganho do microfone</small>
+            </label>
+            <input
+              id="room-input-volume"
+              type="range"
+              min="0"
+              max="150"
+              value={audioSettings.inputVolume}
+              onChange={event => changeInputVolume(Number(event.target.value))}
+            />
+            <output>{audioSettings.inputVolume}%</output>
           </div>
-          {interfaceSoundFeedback && <p className="interface-sound-feedback" role="status">{interfaceSoundFeedback}</p>}
+          <div className="volume-control">
+            <label htmlFor="room-output-volume">
+              <strong>Volume de saída</strong>
+              <small>Áudio da chamada</small>
+            </label>
+            <input
+              id="room-output-volume"
+              type="range"
+              min="0"
+              max="100"
+              value={audioSettings.outputVolume}
+              onChange={event => changeOutputVolume(Number(event.target.value))}
+            />
+            <output>{audioSettings.outputVolume}%</output>
+          </div>
+          <div className="interface-sound-controls">
+            <button
+              className="voice-setting interface-sound-setting"
+              type="button"
+              role="switch"
+              aria-checked={interfaceSoundsEnabled}
+              onClick={toggleInterfaceSounds}
+            >
+              <span>
+                <strong>Sons da interface</strong>
+                <small>Avisos sonoros da chamada</small>
+              </span>
+              <MotionSwitch on={interfaceSoundsEnabled} compact />
+            </button>
+            <button className="interface-sound-test" type="button" onClick={() => void testInterfaceSound()}>
+              Testar
+            </button>
+          </div>
+          {interfaceSoundFeedback && (
+            <p className="interface-sound-feedback" role="status">
+              {interfaceSoundFeedback}
+            </p>
+          )}
         </section>
         <section className="audio-menu-section participant-volume-section">
-          <header><strong>Voz dos participantes</strong><small><MotionText value={remoteParticipants.length ? `${remoteParticipants.length} pessoa${remoteParticipants.length === 1 ? '' : 's'}` : 'Só você'} enabled={animationsEnabled}/></small></header>
-          {remoteParticipants.length ? <div className="screen-volume-list participant-volume-list">{remoteParticipants.map(participant => (
-            <div className="screen-volume-row participant-volume-row" key={participant.id}>
-              <Avatar avatar={participant.avatar} name={participant.name} speaking={speakingIds.has(participant.id)} size="small"/>
-              <label htmlFor={`participant-volume-${participant.id}`}><strong>{participant.name}</strong><small>{participant.microphoneEnabled ? 'Microfone ativo' : 'Microfone silenciado'}</small></label>
-              <input id={`participant-volume-${participant.id}`} aria-label={`Volume de voz de ${participant.name}`} type="range" min="0" max="100" value={participantVolumes[participant.id] ?? 100} onChange={event => changeParticipantVolume(participant.id, Number(event.target.value))}/>
-              <output>{participantVolumes[participant.id] ?? 100}%</output>
+          <header>
+            <strong>Voz dos participantes</strong>
+            <small>
+              <MotionText
+                value={remoteParticipants.length ? `${remoteParticipants.length} pessoa${remoteParticipants.length === 1 ? '' : 's'}` : 'Só você'}
+                enabled={animationsEnabled}
+              />
+            </small>
+          </header>
+          {remoteParticipants.length ? (
+            <div className="screen-volume-list participant-volume-list">
+              {remoteParticipants.map(participant => (
+                <div className="screen-volume-row participant-volume-row" key={participant.id}>
+                  <Avatar
+                    avatar={participant.avatar}
+                    name={participant.name}
+                    speaking={speakingIds.has(participant.id)}
+                    size="small"
+                  />
+                  <label htmlFor={`participant-volume-${participant.id}`}>
+                    <strong>{participant.name}</strong>
+                    <small>{participant.microphoneEnabled ? 'Microfone ativo' : 'Microfone silenciado'}</small>
+                  </label>
+                  <input
+                    id={`participant-volume-${participant.id}`}
+                    aria-label={`Volume de voz de ${participant.name}`}
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={participantVolumes[participant.id] ?? 100}
+                    onChange={event => changeParticipantVolume(participant.id, Number(event.target.value))}
+                  />
+                  <output>{participantVolumes[participant.id] ?? 100}%</output>
+                </div>
+              ))}
             </div>
-          ))}</div> : <p className="screen-audio-empty"><Icon name="volumeOff"/>Os controles aparecem quando outra pessoa entrar.</p>}
+          ) : (
+            <p className="screen-audio-empty">
+              <Icon name="volumeOff" />
+              Os controles aparecem quando outra pessoa entrar.
+            </p>
+          )}
         </section>
         <section className="audio-menu-section">
-          <header><strong>Tratamento de voz</strong><small>Microfone</small></header>
+          <header>
+            <strong>Tratamento de voz</strong>
+            <small>Microfone</small>
+          </header>
           <div className="voice-settings">
             {VOICE_SETTING_KEYS.map(key => {
               const details = VOICE_SETTING_DETAILS[key];
@@ -4361,157 +4474,627 @@ export default function RoomApp() {
                     : microphoneEnabled
                       ? `${audioSettings[key] ? 'Ativado' : 'Desativado'} na captura · sem confirmação do driver`
                       : details.description;
-              return <button key={key} className={`voice-setting ${applying ? 'is-applying' : ''}`} type="button" role="switch" aria-checked={audioSettings[key]} aria-busy={applying} disabled={unsupported || voiceSettingPending !== null} onClick={() => void changeVoiceSetting(key)}><span><strong>{details.label}</strong><small>{status}</small></span><MotionSwitch on={audioSettings[key]} compact/></button>;
+              return (
+                <button
+                  key={key}
+                  className={`voice-setting ${applying ? 'is-applying' : ''}`}
+                  type="button"
+                  role="switch"
+                  aria-checked={audioSettings[key]}
+                  aria-busy={applying}
+                  disabled={unsupported || voiceSettingPending !== null}
+                  onClick={() => void changeVoiceSetting(key)}
+                >
+                  <span>
+                    <strong>{details.label}</strong>
+                    <small>{status}</small>
+                  </span>
+                  <MotionSwitch on={audioSettings[key]} compact />
+                </button>
+              );
             })}
           </div>
-          {voiceSettingFeedback && <p className="voice-processing-feedback" role="status">{voiceSettingFeedback}</p>}
+          {voiceSettingFeedback && (
+            <p className="voice-processing-feedback" role="status">
+              {voiceSettingFeedback}
+            </p>
+          )}
         </section>
       </div>
     </section>
   ) : null;
 
-  const screenPopover = (mobile ? screenMenuOpen : screenMenuPresence.present) ? (
-    <section className={`dock-popover more-popover screen-popover unified-screen-popover ${mobile ? '' : `t-dropdown ${screenMenuPresence.className}`}`} data-origin="bottom-center" role={phone ? 'dialog' : undefined} aria-modal={phone || undefined} aria-labelledby="screen-sheet-title" {...dockSheetGesture}>
-      <header><strong id="screen-sheet-title">Compartilhamento</strong><small><MotionText value={sharing ? 'Ativo' : 'Pronto'} enabled={animationsEnabled}/></small><button className="mobile-sheet-close" type="button" onClick={() => dismissDockSheet()} aria-label="Fechar configurações do compartilhamento"><Icon name="close"/></button></header>
-      <button type="button" onClick={() => { void toggleScreenShare(); dismissDockSheet(); }} disabled={screenSharePending || (!sharing && !screenShareSupported)}><Icon name="screen"/><span><strong>{screenSharePending ? 'Abrindo seletor…' : sharing ? 'Parar compartilhamento' : 'Compartilhar tela'}</strong><small>{sharing ? 'A chamada continuará ativa' : screenShareSupported ? 'Escolha uma tela, janela ou aba' : 'Não disponível neste navegador'}</small></span></button>
+  const screenPopover = (phone ? screenMenuOpen : screenMenuPresence.present) ? (
+    <section
+      className={`dock-popover more-popover screen-popover ${phone ? '' : `t-dropdown ${screenMenuPresence.className}`}`}
+      data-origin="bottom-center"
+      role={phone ? 'dialog' : undefined}
+      aria-modal={phone || undefined}
+      aria-labelledby="screen-sheet-title"
+      {...dockSheetGesture}
+    >
+      <header>
+        <strong id="screen-sheet-title">Compartilhamento</strong>
+        <small>
+          <MotionText value={sharing ? 'Ativo' : `${activeResolution}p · ${activeFps} FPS`} enabled={animationsEnabled} />
+        </small>
+        <button
+          className="mobile-sheet-close"
+          type="button"
+          onClick={() => dismissDockSheet()}
+          aria-label="Fechar configurações do compartilhamento"
+        >
+          <Icon name="close" />
+        </button>
+      </header>
+      <button
+        type="button"
+        onClick={() => {
+          void toggleScreenShare();
+          dismissDockSheet();
+        }}
+        disabled={screenSharePending || (!sharing && !screenShareSupported)}
+      >
+        <Icon name="screen" />
+        <span>
+          <strong>
+            {screenSharePending ? 'Abrindo seletor…' : sharing ? 'Parar compartilhamento' : 'Compartilhar tela'}
+          </strong>
+          <small>
+            {sharing
+              ? 'A chamada continuará ativa'
+              : screenShareSupported
+                ? 'Escolha uma tela, janela ou aba'
+                : 'Não disponível neste navegador'}
+          </small>
+        </span>
+      </button>
       <div className="screen-popover-scroll">
         <section className="screen-menu-section">
-          <header><strong>Áudio recebido</strong><small>{remoteSharingParticipants.length ? `${remoteSharingParticipants.length} tela${remoteSharingParticipants.length === 1 ? '' : 's'}` : 'Sem telas'}</small></header>
-          {remoteSharingParticipants.length ? <div className="screen-volume-list">{remoteSharingParticipants.map(participant => (
-            <div className="screen-volume-row" key={participant.id}>
-              <Avatar avatar={participant.avatar} name={participant.name} size="small"/>
-              <label htmlFor={`screen-volume-${participant.id}`}><strong>{participant.name}</strong><small>Som do compartilhamento</small></label>
-              <input id={`screen-volume-${participant.id}`} aria-label={`Volume da tela de ${participant.name}`} type="range" min="0" max="100" value={screenVolumes[participant.id] ?? 100} onChange={event => changeScreenVolume(participant.id, Number(event.target.value))}/>
-              <output>{screenVolumes[participant.id] ?? 100}%</output>
+          <header>
+            <strong>Áudio recebido</strong>
+            <small>
+              {remoteSharingParticipants.length
+                ? `${remoteSharingParticipants.length} tela${remoteSharingParticipants.length === 1 ? '' : 's'}`
+                : 'Sem telas'}
+            </small>
+          </header>
+          {remoteSharingParticipants.length ? (
+            <div className="screen-volume-list">
+              {remoteSharingParticipants.map(participant => (
+                <div className="screen-volume-row" key={participant.id}>
+                  <Avatar avatar={participant.avatar} name={participant.name} size="small" />
+                  <label htmlFor={`screen-volume-${participant.id}`}>
+                    <strong>{participant.name}</strong>
+                    <small>Som do compartilhamento</small>
+                  </label>
+                  <input
+                    id={`screen-volume-${participant.id}`}
+                    aria-label={`Volume da tela de ${participant.name}`}
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={screenVolumes[participant.id] ?? 100}
+                    onChange={event => changeScreenVolume(participant.id, Number(event.target.value))}
+                  />
+                  <output>{screenVolumes[participant.id] ?? 100}%</output>
+                </div>
+              ))}
             </div>
-          ))}</div> : <p className="screen-audio-empty"><Icon name="volumeOff"/>Os controles aparecem quando alguém compartilhar uma tela.</p>}
+          ) : (
+            <p className="screen-audio-empty">
+              <Icon name="volumeOff" />
+              Os controles aparecem quando alguém compartilhar uma tela.
+            </p>
+          )}
         </section>
-        {screenShareSupported && <section className="screen-menu-section bitrate-menu-section">
-          <header><strong>Bitrate de envio</strong><small>Até {formatBitrate(effectiveBitrateMbps)}</small></header>
-          <button className={`compact-toggle ${adaptiveBitrate ? 'is-active' : ''}`} type="button" role="switch" aria-checked={adaptiveBitrate} onClick={() => changeAdaptiveBitrate(!adaptiveBitrate)}><span><strong>Bitrate adaptativo</strong><small>Reage à rede e divide o upload entre os pares</small></span><MotionSwitch on={adaptiveBitrate} compact/></button>
-          <div className={`bitrate-control ${adaptiveBitrate ? 'is-disabled' : ''}`}><label htmlFor="popover-bitrate"><strong>Limite manual</strong><small>0,5 a 20 Mb/s</small></label><input id="popover-bitrate" aria-label="Bitrate manual do compartilhamento" type="range" min={MIN_BITRATE_MBPS} max={MAX_BITRATE_MBPS} step="0.5" value={bitrateMbps} disabled={adaptiveBitrate} onChange={event => changeBitrate(Number(event.target.value))}/><output>{formatBitrate(bitrateMbps)}</output></div>
-        </section>}
+        {screenShareSupported && (
+          <section className="screen-menu-section bitrate-menu-section">
+            <header>
+              <strong>Bitrate de envio</strong>
+              <small>Até {formatBitrate(effectiveBitrateMbps)}</small>
+            </header>
+            <button
+              className={`compact-toggle ${adaptiveBitrate ? 'is-active' : ''}`}
+              type="button"
+              role="switch"
+              aria-checked={adaptiveBitrate}
+              onClick={() => changeAdaptiveBitrate(!adaptiveBitrate)}
+            >
+              <span>
+                <strong>Bitrate adaptativo</strong>
+                <small>Reage à rede e divide o upload entre os pares</small>
+              </span>
+              <MotionSwitch on={adaptiveBitrate} compact />
+            </button>
+            <div className={`bitrate-control ${adaptiveBitrate ? 'is-disabled' : ''}`}>
+              <label htmlFor="popover-bitrate">
+                <strong>Limite manual</strong>
+                <small>0,5 a 20 Mb/s</small>
+              </label>
+              <input
+                id="popover-bitrate"
+                aria-label="Bitrate manual do compartilhamento"
+                type="range"
+                min={MIN_BITRATE_MBPS}
+                max={MAX_BITRATE_MBPS}
+                step="0.5"
+                value={bitrateMbps}
+                disabled={adaptiveBitrate}
+                onChange={event => changeBitrate(Number(event.target.value))}
+              />
+              <output>{formatBitrate(bitrateMbps)}</output>
+            </div>
+            <button
+              type="button"
+              className="popover-settings-link"
+              onClick={() => openSettings('video')}
+            >
+              <Icon name="settings" />
+              <span>Resolução ({activeResolution}p) e FPS ({activeFps})</span>
+              <Icon name="chevron" />
+            </button>
+          </section>
+        )}
       </div>
     </section>
   ) : null;
 
-  const morePopover = (mobile ? moreMenuOpen : moreMenuPresence.present) ? (
-    <section className={`dock-popover more-popover viewing-popover ${mobile ? '' : `t-dropdown ${moreMenuPresence.className}`}`} data-origin="bottom-center" role={phone ? 'dialog' : undefined} aria-modal={phone || undefined} aria-labelledby="more-sheet-title" {...dockSheetGesture}>
-      <header><strong id="more-sheet-title">Mais opções</strong><small>Este dispositivo</small><button className="mobile-sheet-close" type="button" onClick={() => dismissDockSheet()} aria-label="Fechar mais opções"><Icon name="close"/></button></header>
-      {phone && <button type="button" onClick={() => { if (effectiveFullscreen) void exitFullscreen(); setMoreMenuOpen(false); setControlsOpen(true); setChatOpen(false); setProfileOpen(false); }}><Icon name="settings"/><span><strong>Controles da sala</strong><small>Convite, participantes e qualidade</small></span><Icon name="chevron"/></button>}
-      {mobile && <button type="button" onClick={() => { setMoreMenuOpen(false); setScreenMenuOpen(true); }}><Icon name="screen"/><span><strong>Compartilhamentos</strong><small>{remoteSharingParticipants.length ? `Ajustar áudio de ${remoteSharingParticipants.length} tela${remoteSharingParticipants.length === 1 ? '' : 's'}` : screenShareSupported ? 'Tela, áudio e bitrate' : 'Áudio das telas recebidas'}</small></span><Icon name="chevron"/></button>}
-      <button type="button" onClick={() => void toggleFullscreen()}><Icon name={effectiveFullscreen ? 'compress' : 'expand'}/><span><strong>{effectiveFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}</strong><small>{effectiveFullscreen ? 'Voltar para a visualização normal' : 'Amplia a área compartilhada'}</small></span></button>
-      <button type="button" onClick={() => void togglePictureInPicture()} disabled={!sharingParticipants.length}><Icon name="pip"/><span><strong>Miniplayer</strong><small>{sharingParticipants.length ? 'Mantém uma tela sobre as outras janelas' : 'Disponível quando alguém compartilhar'}</small></span></button>
-      <button className={keepAwake ? 'is-selected' : ''} type="button" onClick={toggleKeepAwake} disabled={!('wakeLock' in navigator)}><Icon name="wake"/><span><strong>Manter tela ativa</strong><small>{'wakeLock' in navigator ? 'Evita que este dispositivo adormeça na chamada' : 'Não disponível neste navegador'}</small></span><i>{keepAwake ? wakeLockActive ? 'Ativo' : 'Aguardando' : 'Desligado'}</i></button>
+  const morePopover = (phone ? moreMenuOpen : moreMenuPresence.present) ? (
+    <section
+      className={`dock-popover more-popover viewing-popover ${phone ? '' : `t-dropdown ${moreMenuPresence.className}`}`}
+      data-origin="bottom-center"
+      role={phone ? 'dialog' : undefined}
+      aria-modal={phone || undefined}
+      aria-labelledby="more-sheet-title"
+      {...dockSheetGesture}
+    >
+      <header>
+        <strong id="more-sheet-title">Mais opções</strong>
+        <small>Este dispositivo</small>
+        <button
+          className="mobile-sheet-close"
+          type="button"
+          onClick={() => dismissDockSheet()}
+          aria-label="Fechar mais opções"
+        >
+          <Icon name="close" />
+        </button>
+      </header>
+      {phone && (
+        <button
+          type="button"
+          onClick={() => {
+            if (effectiveFullscreen) void exitFullscreen();
+            setMoreMenuOpen(false);
+            setDrawerTab('room');
+          }}
+        >
+          <Icon name="users" />
+          <span>
+            <strong>Sala e amigos</strong>
+            <small>Convite, participantes e amigos</small>
+          </span>
+          <Icon name="chevron" />
+        </button>
+      )}
+      {phone && (
+        <button
+          type="button"
+          onClick={() => {
+            setMoreMenuOpen(false);
+            setScreenMenuOpen(true);
+          }}
+        >
+          <Icon name="screen" />
+          <span>
+            <strong>Compartilhamentos</strong>
+            <small>
+              {remoteSharingParticipants.length
+                ? `Ajustar áudio de ${remoteSharingParticipants.length} tela${remoteSharingParticipants.length === 1 ? '' : 's'}`
+                : screenShareSupported
+                  ? 'Tela, áudio e bitrate'
+                  : 'Áudio das telas recebidas'}
+            </small>
+          </span>
+          <Icon name="chevron" />
+        </button>
+      )}
+      <button type="button" onClick={() => void toggleFullscreen()}>
+        <Icon name={effectiveFullscreen ? 'compress' : 'expand'} />
+        <span>
+          <strong>{effectiveFullscreen ? 'Sair da tela cheia' : 'Tela cheia'}</strong>
+          <small>{effectiveFullscreen ? 'Voltar para a visualização normal' : 'Amplia a área compartilhada'}</small>
+        </span>
+      </button>
+      <button type="button" onClick={() => void togglePictureInPicture()} disabled={!sharingParticipants.length}>
+        <Icon name="pip" />
+        <span>
+          <strong>Miniplayer</strong>
+          <small>
+            {sharingParticipants.length
+              ? 'Mantém uma tela sobre as outras janelas'
+              : 'Disponível quando alguém compartilhar'}
+          </small>
+        </span>
+      </button>
+      <button
+        className={keepAwake ? 'is-selected' : ''}
+        type="button"
+        onClick={toggleKeepAwake}
+        disabled={!('wakeLock' in navigator)}
+      >
+        <Icon name="wake" />
+        <span>
+          <strong>Manter tela ativa</strong>
+          <small>
+            {'wakeLock' in navigator
+              ? 'Evita que este dispositivo adormeça na chamada'
+              : 'Não disponível neste navegador'}
+          </small>
+        </span>
+        <i>{keepAwake ? (wakeLockActive ? 'Ativo' : 'Aguardando') : 'Desligado'}</i>
+      </button>
+      <button type="button" onClick={() => openSettings('video')}>
+        <Icon name="settings" />
+        <span>
+          <strong>Configurações completas</strong>
+          <small>Qualidade, áudio, perfil e interface</small>
+        </span>
+        <Icon name="chevron" />
+      </button>
     </section>
   ) : null;
 
-  const exitPopover = (mobile ? leaveMenuOpen : leaveMenuPresence.present) ? (
-    <section className={`dock-popover audio-popover exit-popover ${mobile ? '' : `t-dropdown ${leaveMenuPresence.className}`}`} data-origin="bottom-right" role={phone ? 'dialog' : undefined} aria-modal={phone || undefined} aria-labelledby="exit-sheet-title" {...dockSheetGesture}>
-      <header><strong id="exit-sheet-title">Sair da chamada</strong><small>Ações da sala</small><button className="mobile-sheet-close" type="button" onClick={() => dismissDockSheet()} aria-label="Fechar opções para sair"><Icon name="close"/></button></header>
+  const exitPopover = (phone ? leaveMenuOpen : leaveMenuPresence.present) ? (
+    <section
+      className={`dock-popover audio-popover exit-popover ${phone ? '' : `t-dropdown ${leaveMenuPresence.className}`}`}
+      data-origin="bottom-right"
+      role={phone ? 'dialog' : undefined}
+      aria-modal={phone || undefined}
+      aria-labelledby="exit-sheet-title"
+      {...dockSheetGesture}
+    >
+      <header>
+        <strong id="exit-sheet-title">Sair da chamada</strong>
+        <small>Ações da sala</small>
+        <button
+          className="mobile-sheet-close"
+          type="button"
+          onClick={() => dismissDockSheet()}
+          aria-label="Fechar opções para sair"
+        >
+          <Icon name="close" />
+        </button>
+      </header>
       <div className="exit-options">
-        <button type="button" onClick={leaveRoom}><Icon name="hangup"/><span><strong>Sair da chamada</strong><small>A sala continua para quem permanecer</small></span></button>
-        {isOwner && <button className="is-danger" type="button" onClick={closeRoom}><Icon name="close"/><span><strong>Encerrar sala</strong><small>Desconecta todas as pessoas agora</small></span></button>}
+        <button type="button" onClick={leaveRoom}>
+          <Icon name="hangup" />
+          <span>
+            <strong>Sair da chamada</strong>
+            <small>A sala continua para quem permanecer</small>
+          </span>
+        </button>
+        {isOwner && (
+          <button className="is-danger" type="button" onClick={closeRoom}>
+            <Icon name="close" />
+            <span>
+              <strong>Encerrar sala</strong>
+              <small>Desconecta todas as pessoas agora</small>
+            </span>
+          </button>
+        )}
       </div>
     </section>
   ) : null;
 
-  const dockPopovers = <>{audioPopover}{screenPopover}{morePopover}{exitPopover}</>;
+  const dockPopovers = (
+    <>
+      {audioPopover}
+      {screenPopover}
+      {morePopover}
+      {exitPopover}
+    </>
+  );
 
-  const callPanel = (
-    <div className="panel-page unified-call-page">
-      {!session ? (
-        <section className="panel-section unified-join-section">
-          <div className="section-heading"><h3>Entrar em uma chamada</h3><small>Código ou link</small></div>
-          <form onSubmit={joinRoom} className={`unified-join-form t-input-wrap ${joinEntryError ? 'is-error' : ''}`}>
-            <div ref={joinInputShellRef} className={`t-input ${joinEntryError ? 'is-error' : ''}`}><Icon name="link"/><input aria-label="Código ou link da chamada" aria-describedby="join-room-error" aria-invalid={joinEntryError} value={joinValue} onChange={event => { setJoinValue(event.target.value); joinInputShellRef.current?.classList.remove('is-shaking'); if (error) setError(''); }} placeholder="Cole o código da sala" autoComplete="off" autoCapitalize="characters" enterKeyHint="go" spellCheck={false} maxLength={512}/><button type="submit" disabled={!joinValue.trim()}>Entrar</button></div>
-            <p id="join-room-error" className="t-error-msg" role="alert">{INVALID_ROOM_ENTRY_ERROR}</p>
-          </form>
-          {savedOwnerSession && <button className="unified-resume" type="button" onClick={() => { setSession(savedOwnerSession); setMode('connecting'); setChatOpen(!usesCompactLayout()); }}>Retomar sua última sala</button>}
-        </section>
-      ) : (
+  const roomDrawerContent = (
+    <div className="drawer-scroll-page">
+      {session && (
         <section className="panel-section unified-invite-section">
-          <div className="section-heading"><h3>Convite da chamada</h3><small>Sala {roomLabel}</small></div>
-          <button className="invite-code-display" type="button" onClick={() => void copyValue('code')} disabled={!session.joinCode} aria-label={session.joinCode ? 'Copiar código curto da sala' : 'Código curto sendo gerado'}><MotionText value={copied === 'code' ? 'Código copiado' : session.joinCode ? 'Código curto' : 'Gerando código'} enabled={animationsEnabled}/><strong>{roomLabel}</strong><Icon name="copy"/></button>
-          <div className="invite-actions"><button type="button" onClick={() => void copyValue('link')}><Icon name="link"/><MotionText value={copied === 'link' ? 'Link copiado' : 'Copiar link'} enabled={animationsEnabled}/></button><button type="button" onClick={() => setQrOpen(true)} disabled={!session.invite.token}><Icon name="qr"/>QR Code</button></div>
+          <div className="section-heading">
+            <h3>Convite da chamada</h3>
+            <small>Sala {roomLabel}</small>
+          </div>
+          <button
+            className="invite-code-display"
+            type="button"
+            onClick={() => void copyValue('code')}
+            disabled={!session.joinCode}
+            aria-label={session.joinCode ? 'Copiar código curto da sala' : 'Código curto sendo gerado'}
+          >
+            <MotionText
+              value={copied === 'code' ? 'Código copiado' : session.joinCode ? 'Código curto' : 'Gerando código'}
+              enabled={animationsEnabled}
+            />
+            <strong>{roomLabel}</strong>
+            <Icon name="copy" />
+          </button>
+          <div className="invite-actions">
+            <button type="button" onClick={() => void copyValue('link')}>
+              <Icon name="link" />
+              <MotionText value={copied === 'link' ? 'Link copiado' : 'Copiar link'} enabled={animationsEnabled} />
+            </button>
+            <button type="button" onClick={() => setQrOpen(true)} disabled={!session.invite.token}>
+              <Icon name="qr" />
+              QR Code
+            </button>
+          </div>
         </section>
       )}
-        {session && <section className="panel-section unified-participants-section">
-          <div className="section-heading"><h3>Na chamada</h3><small>{connectedParticipants.length} conectado{connectedParticipants.length === 1 ? '' : 's'}</small></div>
-          <div className="unified-participant-list">{connectedParticipants.map(participant => <div key={participant.id}><Avatar avatar={participant.avatar} name={participant.name} speaking={speakingIds.has(participant.id)} size="small"/><span><strong>{participant.name}{participant.id === selfId && participant.name.trim().toLowerCase() !== 'você' ? ' · você' : ''}</strong><small>{participant.sharing ? 'Compartilhando tela' : participant.microphoneEnabled ? 'Microfone ativo' : participant.status}</small></span>{participant.id === leaderId && <Icon name="crown"/>}</div>)}</div>
-        </section>}
-        <FriendsPanel
-          signedIn={Boolean(authUserId)}
-          cloudProfile={cloudProfile}
-          snapshot={friendsSnapshot}
-          inRoom={Boolean(session && mode === 'connected')}
-          invitedFriendIds={invitedFriendIds}
-          authBusy={authBusy}
-          authError={authError}
-          authNotice={authNotice}
-          onSignIn={handleAccountSignIn}
-          onSignUp={handleAccountSignUp}
-          onSignOut={handleAccountSignOut}
-          onSendFriendRequest={handleSendFriendRequest}
-          onAcceptRequest={handleAcceptFriendRequest}
-          onRemoveFriendship={handleRemoveFriendship}
-          onInviteFriend={handleInviteFriend}
-          onCopyUsername={handleCopyOwnUsername}
-          copiedUsername={copiedUsername}
-        />
-        {session && mobile && !screenShareSupported && <section className="panel-section mobile-screen-capability" role="status"><Icon name="screen"/><span><strong>Compartilhamento pelo celular</strong><small>Este navegador pode assistir à chamada, mas não consegue enviar a tela. <a className="mobile-capability-link" href={ANDROID_APK_URL}>Baixar app Android</a></small></span></section>}
-        {!compactJoinPanel && <section className="panel-section quality-section">
-          <div className="section-heading"><h3>Qualidade do vídeo</h3><small>{automaticQuality ? `${activeResolution}p · ${activeFps} FPS` : 'Manual'}</small></div>
-          <button className={`toggle-row ${automaticQuality ? 'is-active' : ''}`} type="button" role="switch" aria-checked={automaticQuality} onClick={() => changeAutomaticQuality(!automaticQuality)}><Icon name="settings"/><span className="toggle-row-copy"><strong>Resolução e fluidez automáticas</strong><small>{activeResolution}p · até {activeFps} FPS</small></span><MotionSwitch on={automaticQuality}/></button>
-          <div className="quality-controls">
-            <SegmentedSelector label="Resolução" suffix="" options={RESOLUTIONS} value={resolution} disabled={automaticQuality} onChange={value => { automaticQualityRef.current = false; setAutomaticQuality(false); void applyVideoProfile(value, fpsRef.current); }}/>
-            <SegmentedSelector label="Fluidez" suffix="" options={FRAME_RATES} value={fps} disabled={automaticQuality} onChange={value => { automaticQualityRef.current = false; setAutomaticQuality(false); void applyVideoProfile(resolutionRef.current, value); }}/>
-            {!session && <SegmentedSelector label="Participantes" suffix="" options={PARTICIPANT_LIMITS} value={maxParticipants} fullWidth onChange={setMaxParticipants}/>}
+
+      {session && (
+        <section className="panel-section unified-participants-section">
+          <div className="section-heading">
+            <h3>Na chamada</h3>
+            <small>
+              {connectedParticipants.length} conectado{connectedParticipants.length === 1 ? '' : 's'}
+            </small>
           </div>
-          <div className="sidebar-bitrate-settings">
-            <div className="subsection-heading"><strong>Transmissão</strong><small>Até {formatBitrate(effectiveBitrateMbps)}</small></div>
-            <button className={`toggle-row bitrate-toggle ${adaptiveBitrate ? 'is-active' : ''}`} type="button" role="switch" aria-checked={adaptiveBitrate} onClick={() => changeAdaptiveBitrate(!adaptiveBitrate)}><Icon name="link"/><span className="toggle-row-copy"><strong>Bitrate adaptativo</strong><small>Ajusta bitrate e FPS à rede</small></span><MotionSwitch on={adaptiveBitrate}/></button>
-            <div className={`bitrate-control sidebar-bitrate-control ${adaptiveBitrate ? 'is-disabled' : ''}`}><label htmlFor="sidebar-bitrate"><strong>Limite manual</strong><small>{adaptiveBitrate ? 'Requer modo manual' : '0,5 a 20 Mb/s'}</small></label><input id="sidebar-bitrate" aria-label="Limite manual de bitrate" type="range" min={MIN_BITRATE_MBPS} max={MAX_BITRATE_MBPS} step="0.5" value={bitrateMbps} disabled={adaptiveBitrate} onChange={event => changeBitrate(Number(event.target.value))}/><output>{formatBitrate(bitrateMbps)}</output></div>
+          <div className="unified-participant-list">
+            {connectedParticipants.map(participant => (
+              <div key={participant.id} className={speakingIds.has(participant.id) ? 'is-speaking' : ''}>
+                <Avatar
+                  avatar={participant.avatar}
+                  name={participant.name}
+                  speaking={speakingIds.has(participant.id)}
+                  leader={participant.id === leaderId}
+                  size="small"
+                />
+                <span>
+                  <strong>
+                    {participant.name}
+                    {participant.id === selfId && participant.name.trim().toLowerCase() !== 'você' ? ' · você' : ''}
+                  </strong>
+                  <small>
+                    {participant.sharing
+                      ? 'Compartilhando tela'
+                      : participant.microphoneEnabled
+                        ? 'Microfone ativo'
+                        : participant.status}
+                  </small>
+                </span>
+                <span className={`participant-mic-badge ${participant.microphoneEnabled ? 'is-live' : ''}`} aria-hidden="true">
+                  <Icon name={participant.sharing ? 'screen' : participant.microphoneEnabled ? 'microphone' : 'microphoneOff'} />
+                </span>
+              </div>
+            ))}
           </div>
-        </section>}
-        {!compactJoinPanel && <section className="panel-section interface-motion-section">
-          <div className="section-heading"><h3>Interface</h3><small>Este dispositivo</small></div>
-          <button className={`toggle-row ${animationsEnabled ? 'is-active' : ''}`} type="button" role="switch" aria-checked={animationsEnabled} onClick={() => setAnimationsEnabled(enabled => !enabled)}><Icon name="motion"/><span className="toggle-row-copy"><strong>Transições da interface</strong><small>{animationsEnabled ? 'Animações sutis ativas' : 'Movimento reduzido'}</small></span><MotionSwitch on={animationsEnabled}/></button>
-          <button className="interface-action-row" type="button" onClick={reopenOnboarding}><Icon name="guide"/><span><strong>Rever guia</strong><small>Chamadas, chat e compartilhamentos</small></span><Icon name="chevron"/></button>
-          {desktopApp && desktopUpdate && <div className="desktop-update-settings">
-            <div><Icon name={desktopUpdate.status === 'downloaded' ? 'check' : 'refresh'}/><span><strong>Atualizações do aplicativo</strong><small>Versão {desktopUpdate.currentVersion}{desktopUpdate.status === 'portable' ? ' · edição portátil' : ''}</small></span></div>
-            {desktopUpdate.status === 'downloaded'
-              ? <button type="button" onClick={() => void installDesktopUpdate()}>Reiniciar</button>
-              : desktopUpdate.status === 'available'
-                ? <button type="button" onClick={() => void downloadDesktopUpdate()}>Baixar {desktopUpdate.version}</button>
-                : desktopUpdate.status === 'portable'
-                  ? <button type="button" onClick={() => window.open('https://github.com/mqteuss/screenlink/releases/latest', '_blank', 'noopener,noreferrer')}>Abrir downloads</button>
-                  : desktopUpdate.status !== 'development' && desktopUpdate.status !== 'unsupported'
-                    ? <button type="button" onClick={() => void checkForDesktopUpdate()} disabled={desktopUpdate.status === 'checking' || desktopUpdate.status === 'downloading'}>{desktopUpdate.status === 'checking' ? 'Verificando…' : 'Buscar agora'}</button>
-                    : null}
-            {desktopUpdate.message && <p>{desktopUpdate.message}</p>}
-          </div>}
-        </section>}
+        </section>
+      )}
+
+      {session && mobile && !screenShareSupported && (
+        <section className="panel-section mobile-screen-capability" role="status">
+          <Icon name="screen" />
+          <span>
+            <strong>Compartilhamento pelo celular</strong>
+            <small>
+              Este navegador pode assistir à chamada, mas não consegue enviar a tela.{' '}
+              <a className="mobile-capability-link" href={ANDROID_APK_URL}>
+                Baixar app Android
+              </a>
+            </small>
+          </span>
+        </section>
+      )}
+
+      <section className="panel-section drawer-quick-footer">
+        <button className="interface-action-row" type="button" onClick={() => openSettings('video')}>
+          <Icon name="settings" />
+          <span>
+            <strong>Áudio, vídeo e qualidade</strong>
+            <small>
+              {activeResolution}p · {activeFps} FPS · {adaptiveBitrate ? 'Adaptativo' : formatBitrate(bitrateMbps)}
+            </small>
+          </span>
+          <Icon name="chevron" />
+        </button>
+      </section>
+    </div>
+  );
+
+  const friendsDrawerContent = (
+    <div className="drawer-scroll-page">
+      <FriendsPanel
+        embedded
+        signedIn={Boolean(authUserId)}
+        cloudProfile={cloudProfile}
+        snapshot={friendsSnapshot}
+        inRoom={Boolean(session && mode === 'connected')}
+        invitedFriendIds={invitedFriendIds}
+        authBusy={authBusy}
+        authError={authError}
+        authNotice={authNotice}
+        onSignIn={handleAccountSignIn}
+        onSignUp={handleAccountSignUp}
+        onSignOut={handleAccountSignOut}
+        onSendFriendRequest={handleSendFriendRequest}
+        onAcceptRequest={handleAcceptFriendRequest}
+        onRemoveFriendship={handleRemoveFriendship}
+        onInviteFriend={handleInviteFriend}
+        onCopyUsername={handleCopyOwnUsername}
+        copiedUsername={copiedUsername}
+      />
     </div>
   );
 
   const callDock = session && mode !== 'error' ? (
     <div className="host-call-dock unified-call-dock" ref={dockRef} aria-label="Controles da chamada">
-      <button className={playbackEnabled ? 'is-on' : ''} type="button" onClick={togglePlayback} aria-label={playbackEnabled ? 'Silenciar chamada' : 'Ouvir chamada'} data-label="Áudio"><MotionIcon active={playbackEnabled} activeIcon="volume" inactiveIcon="volumeOff"/></button>
-      <div className="dock-split-control">
-        <button className={microphoneEnabled ? 'is-on' : ''} type="button" onClick={() => void toggleMicrophone()} disabled={microphonePending} aria-busy={microphonePending} aria-label={microphonePending ? 'Abrindo microfone' : microphoneEnabled ? 'Silenciar microfone' : 'Ativar microfone'} data-label={microphonePending ? 'Abrindo…' : 'Microfone'}><MotionIcon active={microphoneEnabled} activeIcon="microphone" inactiveIcon="microphoneOff"/></button>
-        <button className={`dock-chevron ${audioMenuOpen ? 'is-on' : ''}`} type="button" onClick={() => { if (audioMenuOpen) dismissDockSheet(); else { setAudioMenuOpen(true); setScreenMenuOpen(false); setMoreMenuOpen(false); setLeaveMenuOpen(false); } }} aria-expanded={audioMenuOpen} aria-label="Configurações de áudio" data-label="Ajustes"><Icon name="chevronDown"/></button>
+      <button
+        className={playbackEnabled ? 'is-on' : ''}
+        type="button"
+        onClick={togglePlayback}
+        aria-label={playbackEnabled ? 'Silenciar chamada' : 'Ouvir chamada'}
+        data-label="Áudio"
+      >
+        <MotionIcon active={playbackEnabled} activeIcon="volume" inactiveIcon="volumeOff" />
+      </button>
+
+      <div className="dock-anchor">
+        <div className="dock-split-control">
+          <button
+            className={microphoneEnabled ? 'is-on' : ''}
+            type="button"
+            onClick={() => void toggleMicrophone()}
+            disabled={microphonePending}
+            aria-busy={microphonePending}
+            aria-label={microphonePending ? 'Abrindo microfone' : microphoneEnabled ? 'Silenciar microfone' : 'Ativar microfone'}
+            data-label={microphonePending ? 'Abrindo…' : 'Microfone'}
+          >
+            <MotionIcon active={microphoneEnabled} activeIcon="microphone" inactiveIcon="microphoneOff" />
+          </button>
+          <button
+            className={`dock-chevron ${audioMenuOpen ? 'is-on' : ''}`}
+            type="button"
+            onClick={() => {
+              if (audioMenuOpen) dismissDockSheet();
+              else {
+                setAudioMenuOpen(true);
+                setScreenMenuOpen(false);
+                setMoreMenuOpen(false);
+                setLeaveMenuOpen(false);
+              }
+            }}
+            aria-expanded={audioMenuOpen}
+            aria-label="Configurações de áudio"
+            data-label="Ajustes de áudio"
+          >
+            <Icon name="chevronDown" />
+          </button>
+        </div>
+        {!phone && audioPopover}
       </div>
-      {(!phone && (!mobile || screenShareSupported)) && <div className="dock-split-control screen-split-control">
-        <button className={`${sharing ? 'is-on' : ''} ${!sharing && !screenShareSupported ? 'is-unsupported' : ''}`} type="button" onClick={() => void toggleScreenShare()} disabled={screenSharePending || (!sharing && !screenShareSupported)} aria-label={screenSharePending ? 'Abrindo seletor de tela' : sharing ? 'Parar compartilhamento' : screenShareSupported ? 'Compartilhar tela' : 'Compartilhamento de tela indisponível neste navegador'} aria-pressed={sharing} aria-busy={screenSharePending} data-label={screenSharePending ? 'Abrindo…' : sharing ? 'Parar tela' : screenShareSupported ? 'Compartilhar' : 'Indisponível'} title={!sharing && !screenShareSupported ? 'Este navegador não permite compartilhar a tela' : undefined}><Icon name="screen"/></button>
-        <button className={`dock-chevron ${screenMenuOpen ? 'is-on' : ''}`} type="button" onClick={() => { if (screenMenuOpen) dismissDockSheet(); else { setScreenMenuOpen(true); setAudioMenuOpen(false); setMoreMenuOpen(false); setLeaveMenuOpen(false); } }} aria-expanded={screenMenuOpen} aria-label="Configurações da tela" data-label="Ajustes"><Icon name="chevronDown"/></button>
-      </div>}
-      <button className={`dock-chat-button ${activeChat ? 'is-on' : ''}`} type="button" onClick={toggleChatSidebar} aria-label={activeChat ? 'Fechar chat' : unreadMessages ? `Abrir chat, ${unreadMessages} mensagem${unreadMessages === 1 ? '' : 's'} não lida${unreadMessages === 1 ? '' : 's'}` : 'Abrir chat'} data-label="Chat"><Icon name="chat"/><span className="chat-unread-badge t-badge" data-open={unreadMessages > 0 ? 'true' : 'false'} aria-hidden="true"><span className="t-badge-dot">{unreadMessages === 99 ? '99+' : unreadMessages}</span></span></button>
-      <button className={moreMenuOpen ? 'is-on' : ''} type="button" onClick={() => { if (moreMenuOpen) dismissDockSheet(); else { setMoreMenuOpen(true); setAudioMenuOpen(false); setScreenMenuOpen(false); setLeaveMenuOpen(false); } }} aria-expanded={moreMenuOpen} aria-label="Mais opções" data-label="Mais"><Icon name="more"/></button>
-      {mobile && !phone && <button className={controlsOpen ? 'is-on mobile-controls-trigger' : 'mobile-controls-trigger'} type="button" onClick={() => { if (controlsOpen) dismissControlsSheet(); else { if (effectiveFullscreen) void exitFullscreen(); setControlsOpen(true); setChatOpen(false); setProfileOpen(false); setAudioMenuOpen(false); setScreenMenuOpen(false); setMoreMenuOpen(false); setLeaveMenuOpen(false); } }} aria-expanded={controlsOpen} aria-label="Abrir controles" data-label="Controles"><Icon name="settings"/></button>}
-      <span className="dock-divider"/>
-      <button className="hangup" type="button" onClick={() => { if (leaveMenuOpen) dismissDockSheet(); else { setLeaveMenuOpen(true); setAudioMenuOpen(false); setScreenMenuOpen(false); setMoreMenuOpen(false); } }} aria-expanded={leaveMenuOpen} aria-label="Opções para sair da chamada" data-label="Sair"><Icon name="hangup"/></button>
-      {!phone && dockPopovers}
+
+      {(!phone && (!mobile || screenShareSupported)) && (
+        <div className="dock-anchor">
+          <div className="dock-split-control screen-split-control">
+            <button
+              className={`${sharing ? 'is-on' : ''} ${!sharing && !screenShareSupported ? 'is-unsupported' : ''}`}
+              type="button"
+              onClick={() => void toggleScreenShare()}
+              disabled={screenSharePending || (!sharing && !screenShareSupported)}
+              aria-label={
+                screenSharePending
+                  ? 'Abrindo seletor de tela'
+                  : sharing
+                    ? 'Parar compartilhamento'
+                    : screenShareSupported
+                      ? 'Compartilhar tela'
+                      : 'Compartilhamento de tela indisponível neste navegador'
+              }
+              aria-pressed={sharing}
+              aria-busy={screenSharePending}
+              data-label={
+                screenSharePending
+                  ? 'Abrindo…'
+                  : sharing
+                    ? 'Parar tela'
+                    : screenShareSupported
+                      ? 'Compartilhar'
+                      : 'Indisponível'
+              }
+              title={!sharing && !screenShareSupported ? 'Este navegador não permite compartilhar a tela' : undefined}
+            >
+              <Icon name="screen" />
+            </button>
+            <button
+              className={`dock-chevron ${screenMenuOpen ? 'is-on' : ''}`}
+              type="button"
+              onClick={() => {
+                if (screenMenuOpen) dismissDockSheet();
+                else {
+                  setScreenMenuOpen(true);
+                  setAudioMenuOpen(false);
+                  setMoreMenuOpen(false);
+                  setLeaveMenuOpen(false);
+                }
+              }}
+              aria-expanded={screenMenuOpen}
+              aria-label="Configurações da tela"
+              data-label="Ajustes da tela"
+            >
+              <Icon name="chevronDown" />
+            </button>
+          </div>
+          {!phone && screenPopover}
+        </div>
+      )}
+
+      {(phone || effectiveFullscreen) && (
+        <button
+          className={`dock-chat-button ${activeChat ? 'is-on' : ''}`}
+          type="button"
+          onClick={toggleChatSidebar}
+          aria-label={
+            activeChat
+              ? 'Fechar chat'
+              : unreadMessages
+                ? `Abrir chat, ${unreadMessages} mensagem${unreadMessages === 1 ? '' : 's'} não lida${unreadMessages === 1 ? '' : 's'}`
+                : 'Abrir chat'
+          }
+          data-label="Chat"
+        >
+          <Icon name="chat" />
+          <span className="chat-unread-badge t-badge" data-open={unreadMessages > 0 ? 'true' : 'false'} aria-hidden="true">
+            <span className="t-badge-dot">{unreadMessages === 99 ? '99+' : unreadMessages}</span>
+          </span>
+        </button>
+      )}
+
+      <div className="dock-anchor">
+        <button
+          className={moreMenuOpen ? 'is-on' : ''}
+          type="button"
+          onClick={() => {
+            if (moreMenuOpen) dismissDockSheet();
+            else {
+              setMoreMenuOpen(true);
+              setAudioMenuOpen(false);
+              setScreenMenuOpen(false);
+              setLeaveMenuOpen(false);
+            }
+          }}
+          aria-expanded={moreMenuOpen}
+          aria-label="Mais opções"
+          data-label="Mais"
+        >
+          <Icon name="more" />
+        </button>
+        {!phone && morePopover}
+      </div>
+
+      <span className="dock-divider" />
+
+      <div className="dock-anchor is-end-anchor">
+        <button
+          className="hangup"
+          type="button"
+          onClick={() => {
+            if (leaveMenuOpen) dismissDockSheet();
+            else {
+              setLeaveMenuOpen(true);
+              setAudioMenuOpen(false);
+              setScreenMenuOpen(false);
+              setMoreMenuOpen(false);
+            }
+          }}
+          aria-expanded={leaveMenuOpen}
+          aria-label="Opções para sair da chamada"
+          data-label="Sair"
+        >
+          <Icon name="hangup" />
+        </button>
+        {!phone && exitPopover}
+      </div>
     </div>
   ) : null;
 
@@ -4520,101 +5103,270 @@ export default function RoomApp() {
     return stream && hasRenderableVideo(stream) ? [{ participant, stream, local: participant.id === selfId }] : [];
   });
   const focusedScreen = focusedScreenId ? screenTiles.find(tile => tile.participant.id === focusedScreenId) : undefined;
-  const stageContent = screenTiles.length ? (
-    focusedScreen && screenTiles.length > 1 ? (
-      <div className="unified-screen-focus-layout">
-        <div className="unified-screen-focus-main">
-          <ScreenTile tileId={focusedScreen.participant.id} stream={focusedScreen.stream} name={focusedScreen.participant.name} local={focusedScreen.local} focused focusable onFocus={setFocusedScreenId}/>
-        </div>
-        <aside className="unified-screen-strip" aria-label="Outras telas compartilhadas">
-          <header><span>Outras telas</span><button type="button" onClick={() => setFocusedScreenId(null)}><Icon name="grid"/>Ver todas</button></header>
-          {screenTiles.filter(tile => tile.participant.id !== focusedScreen.participant.id).map(tile => <ScreenTile key={tile.participant.id} tileId={tile.participant.id} stream={tile.stream} name={tile.participant.name} local={tile.local} thumbnail focusable onFocus={setFocusedScreenId}/>)}
-        </aside>
-      </div>
-    ) : <div className={`unified-screens-grid count-${screenTiles.length}`}>
-      {screenTiles.map(tile => <ScreenTile key={tile.participant.id} tileId={tile.participant.id} stream={tile.stream} name={tile.participant.name} local={tile.local} focusable={screenTiles.length > 1} onFocus={setFocusedScreenId}/>)}
-    </div>
-  ) : (
-    <div className="stage-empty unified-stage-empty">
-      {session && mode === 'connected' && connectedParticipants.length ? (
-        <div className="stage-identities">{connectedParticipants.map(participant => <div className="stage-identity" key={participant.id}><Avatar avatar={participant.avatar} name={participant.name} speaking={speakingIds.has(participant.id)} leader={participant.id === leaderId} size="large"/><strong>{participant.name}</strong><small>{participant.status}</small></div>)}</div>
-      ) : <div className="stage-brand-tile" aria-hidden="true"><BrandMark/></div>}
-      <h1><MotionText value={!session ? 'Inicie uma chamada' : mode === 'connecting' ? 'Entrando na chamada' : mode === 'error' ? 'Sala indisponível' : 'Chamada em andamento'} enabled={animationsEnabled}/></h1>
-      {mode !== 'connected' && <p><MotionText value={!session ? 'Crie uma sala ou entre com um código. Quem estiver no computador também pode compartilhar a tela.' : mode === 'connecting' ? 'Reconectando à sala sem interromper quem já está aqui…' : error} enabled={animationsEnabled}/></p>}
-      {!session && <div className="stage-entry-actions"><button className="primary-action" type="button" onClick={() => void createRoom()}><Icon name="users"/> Iniciar chamada</button>{mobile && <button className="secondary-action" type="button" onClick={() => { setControlsOpen(true); setChatOpen(false); }}><Icon name="link"/> Entrar com código</button>}</div>}
-      {!session && (showWindowsDownload || showAndroidDownload) && <div className="app-download-stack">
-        {showWindowsDownload && <aside className="windows-download-promo" aria-label="Aplicativo ScreenLink para Windows">
-          <div className="windows-download-heading">
-            <span className="windows-download-symbol"><WindowsMark/></span>
-            <span><strong>ScreenLink para Windows</strong><small>Seletor nativo de telas · Áudio do sistema · Atualizações automáticas</small></span>
-          </div>
-          <a className="windows-download-button" href={WINDOWS_INSTALLER_URL} aria-label="Baixar ScreenLink para Windows em formato EXE">
-            <WindowsMark/><span><strong>Baixar .exe</strong><small>Windows x64</small></span><Icon name="download"/>
-          </a>
-        </aside>}
-        {showAndroidDownload && <aside className="windows-download-promo android-download-promo" aria-label="Aplicativo ScreenLink para Android">
-          <div className="windows-download-heading">
-            <span className="windows-download-symbol"><AndroidMark/></span>
-            <span><strong>ScreenLink para Android</strong><small>Chamadas, chat e compartilhamento de tela no celular</small></span>
-          </div>
-          <a className="windows-download-button" href={ANDROID_APK_URL} aria-label="Baixar ScreenLink para Android em formato APK">
-            <AndroidMark/><span><strong>Baixar .apk</strong><small>Android 8+</small></span><Icon name="download"/>
-          </a>
-        </aside>}
-      </div>}
-      {mode === 'error' && <button className="primary-action" type="button" onClick={leaveRoom}>Voltar</button>}
-    </div>
-  );
 
-  const chatSettingsPopover = (
-    <section
-      ref={chatSettingsPopoverRef}
-      className={`chat-settings-popover ${phone ? '' : `t-dropdown ${chatSettingsPresence.className}`}`}
-      data-origin="top-right"
-      role={phone ? 'dialog' : undefined}
-      aria-modal={phone || undefined}
-      aria-label="Aparência do chat"
-      {...chatSettingsSheetGesture}
-    >
-      <header><strong>Aparência do chat</strong><small>Só neste dispositivo</small>{phone && <button className="mobile-sheet-close" type="button" onClick={() => dismissChatSettingsSheet()} aria-label="Fechar aparência do chat"><Icon name="close"/></button>}</header>
-      <label><span><strong>Seu balão</strong><small>Destaque das suas mensagens</small></span><input type="color" value={chatAppearance.ownBubble} aria-label="Cor do seu balão" onChange={event => { const ownBubble = event.currentTarget.value; setChatAppearance(current => ({ ...current, ownBubble })); }}/></label>
-      <label><span><strong>Outros balões</strong><small>Mensagens dos participantes</small></span><input type="color" value={chatAppearance.otherBubble} aria-label="Cor dos outros balões" onChange={event => { const otherBubble = event.currentTarget.value; setChatAppearance(current => ({ ...current, otherBubble })); }}/></label>
-      <label><span><strong>Nomes</strong><small>Branco por padrão</small></span><input type="color" value={chatAppearance.nameColor} aria-label="Cor dos nomes" onChange={event => { const nameColor = event.currentTarget.value; setChatAppearance(current => ({ ...current, nameColor })); }}/></label>
-      <button className="chat-settings-reset" type="button" onClick={() => setChatAppearance(DEFAULT_CHAT_APPEARANCE)}>Restaurar padrão</button>
-    </section>
+  const stageMainArea = !session ? (
+    <LobbyStage
+      joinValue={joinValue}
+      joinEntryError={joinEntryError}
+      invalidEntryMessage={INVALID_ROOM_ENTRY_ERROR}
+      joinInputShellRef={joinInputShellRef}
+      hasSavedOwnerSession={Boolean(savedOwnerSession)}
+      maxParticipants={maxParticipants}
+      activeResolution={activeResolution}
+      activeFps={activeFps}
+      adaptiveBitrate={adaptiveBitrate}
+      bitrateLabel={formatBitrate(effectiveBitrateMbps)}
+      showWindowsDownload={showWindowsDownload}
+      showAndroidDownload={showAndroidDownload}
+      windowsInstallerUrl={WINDOWS_INSTALLER_URL}
+      androidApkUrl={ANDROID_APK_URL}
+      phone={phone}
+      onJoinValueChange={value => {
+        setJoinValue(value);
+        joinInputShellRef.current?.classList.remove('is-shaking');
+        if (error) setError('');
+      }}
+      onJoinSubmit={joinRoom}
+      onCreateRoom={() => void createRoom()}
+      onResumeOwnerSession={() => {
+        if (!savedOwnerSession) return;
+        setSession(savedOwnerSession);
+        setMode('connecting');
+        setDrawerTab(usesWideDesktop() ? 'chat' : null);
+      }}
+      onOpenVideoSettings={() => openSettings('video')}
+      onOpenFriendsMobile={() => setDrawerTab('friends')}
+    />
+  ) : (
+    <div className={`stage-call-shell ${screenTiles.length ? 'has-screens' : ''}`}>
+      <div className="stage-body">
+        {screenTiles.length ? (
+          <>
+            <div className="stage-screens-wrap">
+              {focusedScreen && screenTiles.length > 1 ? (
+                <div className="unified-screen-focus-layout">
+                  <div className="unified-screen-focus-main">
+                    <ScreenTile
+                      tileId={focusedScreen.participant.id}
+                      stream={focusedScreen.stream}
+                      name={focusedScreen.participant.name}
+                      local={focusedScreen.local}
+                      focused
+                      focusable
+                      onFocus={setFocusedScreenId}
+                    />
+                  </div>
+                  <aside className="unified-screen-strip" aria-label="Outras telas compartilhadas">
+                    <header>
+                      <span>Outras telas</span>
+                      <button type="button" onClick={() => setFocusedScreenId(null)}>
+                        <Icon name="grid" />
+                        Ver todas
+                      </button>
+                    </header>
+                    {screenTiles
+                      .filter(tile => tile.participant.id !== focusedScreen.participant.id)
+                      .map(tile => (
+                        <ScreenTile
+                          key={tile.participant.id}
+                          tileId={tile.participant.id}
+                          stream={tile.stream}
+                          name={tile.participant.name}
+                          local={tile.local}
+                          thumbnail
+                          focusable
+                          onFocus={setFocusedScreenId}
+                        />
+                      ))}
+                  </aside>
+                </div>
+              ) : (
+                <div className={`unified-screens-grid count-${screenTiles.length}`}>
+                  {screenTiles.map(tile => (
+                    <ScreenTile
+                      key={tile.participant.id}
+                      tileId={tile.participant.id}
+                      stream={tile.stream}
+                      name={tile.participant.name}
+                      local={tile.local}
+                      focusable={screenTiles.length > 1}
+                      onFocus={setFocusedScreenId}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {!effectiveFullscreen && mode === 'connected' && (
+              <div className="participant-rail" aria-label="Participantes na chamada">
+                {connectedParticipants.map(participant => (
+                  <div key={participant.id} className={speakingIds.has(participant.id) ? 'is-speaking' : ''}>
+                    <Avatar
+                      avatar={participant.avatar}
+                      name={participant.name}
+                      speaking={speakingIds.has(participant.id)}
+                      leader={participant.id === leaderId}
+                      size="xs"
+                    />
+                    <span>
+                      <strong>{participant.name}</strong>
+                    </span>
+                    <span
+                      className={`rail-mic-dot ${participant.microphoneEnabled ? 'is-live' : ''}`}
+                      aria-hidden="true"
+                    >
+                      <Icon name={participant.microphoneEnabled ? 'microphone' : 'microphoneOff'} />
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        ) : mode === 'connected' && connectedParticipants.length ? (
+          <div className="stage-voice-stage">
+            <div className={`stage-voice-grid count-${Math.min(connectedParticipants.length, 4)}`}>
+              {connectedParticipants.map(participant => {
+                const isSelf = participant.id === selfId;
+                const isSpeaking = speakingIds.has(participant.id);
+                return (
+                  <article
+                    className={`stage-participant-card ${isSpeaking ? 'is-speaking' : ''}`}
+                    key={participant.id}
+                  >
+                    <Avatar
+                      avatar={participant.avatar}
+                      name={participant.name}
+                      speaking={isSpeaking}
+                      leader={participant.id === leaderId}
+                      size="large"
+                    />
+                    <div className="stage-participant-copy">
+                      <strong>
+                        {participant.name}
+                        {isSelf && participant.name.trim().toLowerCase() !== 'você' ? ' · você' : ''}
+                      </strong>
+                      <small>{participant.status}</small>
+                    </div>
+                    <span
+                      className={`stage-card-mic ${participant.microphoneEnabled ? 'is-live' : ''}`}
+                      title={participant.microphoneEnabled ? 'Microfone ativo' : 'Microfone silenciado'}
+                    >
+                      <Icon name={participant.microphoneEnabled ? 'microphone' : 'microphoneOff'} />
+                    </span>
+                  </article>
+                );
+              })}
+            </div>
+            {connectedParticipants.length === 1 && (
+              <div className="stage-alone-prompt">
+                <span>Aguardando outras pessoas entrarem na sala {roomLabel}</span>
+                <button
+                  type="button"
+                  className="secondary-action stage-alone-copy"
+                  onClick={() => void copyValue('link')}
+                >
+                  <MotionIcon active={copied === 'link'} activeIcon="check" inactiveIcon="link" />
+                  <MotionText value={copied === 'link' ? 'Link copiado' : 'Copiar link de convite'} enabled={animationsEnabled} />
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="stage-status-view">
+            <div className="stage-brand-tile" aria-hidden="true">
+              <BrandMark />
+            </div>
+            <h1>
+              <MotionText
+                value={mode === 'connecting' ? 'Entrando na chamada' : 'Sala indisponível'}
+                enabled={animationsEnabled}
+              />
+            </h1>
+            <p>
+              <MotionText
+                value={
+                  mode === 'connecting'
+                    ? 'Conectando à sala e preparando o áudio P2P…'
+                    : error || 'Não foi possível manter a conexão com esta sala.'
+                }
+                enabled={animationsEnabled}
+              />
+            </p>
+            {mode === 'error' && (
+              <button className="primary-action" type="button" onClick={leaveRoom}>
+                Voltar ao início
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {effectiveFullscreen && (
+        <button className="fullscreen-exit-button" type="button" onClick={() => void exitFullscreen()} aria-label="Sair da tela cheia">
+          <Icon name="compress" />
+          <span>Sair da tela cheia</span>
+        </button>
+      )}
+
+      {callDock && <div className="stage-dock-slot">{callDock}</div>}
+      {effectiveFullscreen && phone && dockSheetOpen && (
+        <div ref={mobileSheetRef} className="mobile-sheet-layer">
+          <button className="mobile-sheet-backdrop" type="button" tabIndex={-1} aria-label="Fechar painel" onClick={() => dismissDockSheet()} />
+          <div className="mobile-sheet-host">{dockPopovers}</div>
+        </div>
+      )}
+    </div>
   );
 
   const mobileDockSheetLayer = dockSheetOpen ? (
     <div ref={mobileSheetRef} className="mobile-sheet-layer">
-      <button className="mobile-sheet-backdrop" type="button" tabIndex={-1} aria-label="Fechar painel" onClick={() => dismissDockSheet()}/>
+      <button className="mobile-sheet-backdrop" type="button" tabIndex={-1} aria-label="Fechar painel" onClick={() => dismissDockSheet()} />
       <div className="mobile-sheet-host">{dockPopovers}</div>
     </div>
   ) : null;
 
+  const drawerVisible = drawerTab !== null;
+  const drawerHeadingTitle = drawerTab === 'chat' ? 'Chat' : drawerTab === 'room' ? 'Sala' : 'Amigos';
+
   return (
-    <div ref={roomAppRef} className={`app room-app unified-room-app ${desktopApp ? 'is-electron-shell' : ''} ${mobile ? 'viewer-mode is-mobile-room' : ''} ${phone ? 'is-phone-room' : ''} ${activeChat ? 'is-chat-open' : ''} ${chatInputFocused ? 'is-chat-input-focused' : ''} ${emojiOpen ? 'is-emoji-open' : ''} ${controlsOpen ? 'is-controls-open' : ''} ${mobilePresentationOpen ? 'has-mobile-overlay' : ''} ${animationsEnabled ? '' : 'animations-disabled'}`}>
-      {desktopApp && !phone && <div className="electron-drag-region" aria-hidden="true"/>}
-      <main className="host-main unified-room-main">
-          <aside className={`unified-chat-sidebar ${activeChat ? 'is-open' : 'is-closed'}`} aria-label="Navegação e chat da chamada">
-            <div className="unified-sidebar-brand"><div className="brand"><BrandMark/><strong>ScreenLink</strong></div></div>
-            <button className="unified-rail-chat" type="button" onClick={toggleChatSidebar} aria-label={unreadMessages ? `Abrir chat, ${unreadMessages} mensagem${unreadMessages === 1 ? '' : 's'} não lida${unreadMessages === 1 ? '' : 's'}` : 'Abrir chat'}><Icon name="chat"/><span className="chat-unread-badge t-badge" data-open={unreadMessages > 0 ? 'true' : 'false'} aria-hidden="true"><span className="t-badge-dot">{unreadMessages === 99 ? '99+' : unreadMessages}</span></span></button>
-            <header className="unified-sidebar-header">
-              <div className="unified-sidebar-title"><Icon name="chat"/><span><strong>Chat</strong><small>{session ? `Sala ${roomLabel}` : 'Local'}</small></span></div>
-              <div className="unified-sidebar-actions">
-                <div className="unified-chat-settings-anchor" ref={chatSettingsRef}>
-                  <button className={`chat-settings-trigger ${chatSettingsOpen ? 'is-open' : ''}`} type="button" aria-label="Personalizar aparência do chat" aria-expanded={chatSettingsOpen} onClick={() => { if (chatSettingsOpen) dismissChatSettingsSheet(); else setChatSettingsOpen(true); }}><Icon name="settings"/></button>
-                  {!phone && chatSettingsPresence.present && chatSettingsPopover}
-                </div>
-                <button className={`unified-sidebar-close ${mobile ? '' : 'is-desktop-collapse'}`} type="button" onClick={() => { setChatOpen(false); setProfileOpen(false); setChatSettingsOpen(false); }} aria-label={mobile ? 'Fechar chat' : 'Recolher barra lateral'} title={mobile ? undefined : 'Recolher barra lateral'}><Icon name={mobile ? 'close' : 'chevron'}/></button>
-              </div>
-            </header>
-            {chatPanel}
-            <button ref={profileBarRef} className="unified-profile-bar" type="button" onClick={() => { if (profileOpen) dismissProfileSheet(); else setProfileOpen(true); }} aria-expanded={profileOpen} aria-label={profileOpen ? 'Fechar perfil' : 'Abrir perfil'}>
-              <Avatar avatar={profile.avatar} name={profile.name} speaking={speakingIds.has(selfId)} leader={Boolean(selfId && selfId === leaderId)} size="small"/>
-              <span><strong>{profile.name}</strong><small>{profile.status}</small></span>
-              <Icon name="settings"/>
-            </button>
-          </aside>
+    <div
+      ref={roomAppRef}
+      className={`app room-app unified-room-app ${desktopApp ? 'is-electron-shell' : ''} ${mobile ? 'viewer-mode is-mobile-room' : ''} ${phone ? 'is-phone-room' : ''} ${drawerVisible ? 'is-drawer-open' : ''} ${activeChat ? 'is-chat-open' : ''} ${chatInputFocused ? 'is-chat-input-focused' : ''} ${emojiOpen ? 'is-emoji-open' : ''} ${drawerSheetOpen ? 'is-drawer-sheet-open' : ''} ${mobilePresentationOpen ? 'has-mobile-overlay' : ''} ${animationsEnabled ? '' : 'animations-disabled'}`}
+    >
+      <TopBar
+        inCall={Boolean(session)}
+        desktopApp={desktopApp}
+        phone={phone}
+        roomLabel={roomLabel}
+        hasJoinCode={Boolean(session?.joinCode)}
+        hasInviteToken={Boolean(session?.invite.token)}
+        copied={copied}
+        connectionQuality={connectionQuality}
+        connectionStatusLabel={connectionStatusLabel}
+        signalingConnected={signalingConnected}
+        mediaLatency={mediaLatency}
+        latencyLabel={latencyLabel}
+        packetLossLabel={packetLossLabel}
+        connectedPeerCount={connectedPeerCount}
+        turnAvailable={turnAvailable}
+        participantCount={connectedParticipants.length}
+        unreadMessages={unreadMessages}
+        incomingFriendRequests={friendsSnapshot.incomingRequests.length}
+        onlineFriendsCount={onlineFriendsCount}
+        drawerTab={drawerTab}
+        hasUpdateBadge={hasDesktopUpdateBadge}
+        profileName={profile.name}
+        profileAvatar={profile.avatar}
+        speaking={speakingIds.has(selfId)}
+        isLeader={Boolean(selfId && selfId === leaderId)}
+        animationsEnabled={animationsEnabled}
+        onCopy={kind => void copyValue(kind)}
+        onOpenQr={() => setQrOpen(true)}
+        onToggleDrawer={toggleDrawer}
+        onOpenSettings={openSettings}
+      />
+
+      <main className="host-main app-workspace">
         <section
           ref={stageRef}
           className={`share-stage unified-room-stage ${sharingParticipants.length ? 'has-screens' : ''} ${effectiveFullscreen ? 'is-fullscreen' : ''} ${effectiveFullscreen && !fullscreenControlsVisible ? 'is-hud-hidden' : ''}`}
@@ -4622,93 +5374,398 @@ export default function RoomApp() {
           onPointerMove={effectiveFullscreen ? handleStagePointerMove : undefined}
           onClick={effectiveFullscreen ? handleStageClick : undefined}
         >
-          {session && sharingParticipants.length === 0 && <button className={`stage-room-pill ${copied === 'code' ? 'is-copied' : ''}`} type="button" onClick={() => void copyValue('code')} disabled={!session.joinCode} aria-label={copied === 'code' ? `Código ${roomLabel} copiado` : `Copiar código da sala ${roomLabel}`} title="Copiar código da sala"><MotionIcon active={copied === 'code'} activeIcon="check" inactiveIcon="copy"/><span className="stage-room-pill-copy"><span className="stage-room-pill-default"><span>Sala</span><strong>{roomLabel}</strong></span><span className="stage-room-pill-copied" aria-hidden={copied !== 'code'}>Código copiado</span></span></button>}
-          {stageContent}
-          {!effectiveFullscreen && session && sharingParticipants.length > 0 && mode === 'connected' && (
-            <div className="participant-rail">{connectedParticipants.map(participant => <div key={participant.id} className={speakingIds.has(participant.id) ? 'is-speaking' : ''}><Avatar avatar={participant.avatar} name={participant.name} speaking={speakingIds.has(participant.id)} leader={participant.id === leaderId} size="small"/><span><strong>{participant.name}</strong><small>{participant.status}</small></span></div>)}</div>
-          )}
-          {effectiveFullscreen && (
-            <button className="fullscreen-exit-button" type="button" onClick={() => void exitFullscreen()} aria-label="Sair da tela cheia">
-              <Icon name="compress"/>
-              <span>Sair da tela cheia</span>
-            </button>
-          )}
-          {callDock}
-          {effectiveFullscreen && mobileDockSheetLayer}
+          {stageMainArea}
         </section>
-        <aside className={`control-panel unified-control-panel ${controlsOpen ? 'is-open' : ''} ${compactJoinPanel ? 'is-join-sheet' : ''}`} role={phone && controlsOpen ? 'dialog' : undefined} aria-modal={phone && controlsOpen || undefined} aria-hidden={mobile && !controlsOpen} {...controlsSheetGesture}>
-          <div className="panel-header"><div><h2>{compactJoinPanel ? 'Entrar em uma chamada' : 'Controles'}</h2></div>{!compactJoinPanel && <button className={`sidebar-connection-indicator room-status-${connectionQuality}`} type="button" aria-label={!session ? 'Pronto para iniciar uma chamada' : !signalingConnected ? 'Reconectando a sinalização; a mídia P2P existente foi preservada' : mediaLatency === null ? 'Conexão P2P aguardando medição' : `Conexão P2P com ${mediaLatency} milissegundos de latência e ${packetLossLabel} de perda`}><i/><MotionText value={session ? connectionStatusLabel : 'Pronto'} enabled={animationsEnabled}/><span className="connection-tooltip"><strong>{session ? !signalingConnected ? 'Reconectando sinalização' : mediaLatency === null ? 'Medindo conexão' : `${latencyLabel} ms · ${packetLossLabel} perda` : 'Sem chamada ativa'}</strong><small>{session ? !signalingConnected ? `${connectedPeerCount} par${connectedPeerCount === 1 ? '' : 'es'} P2P preservado${connectedPeerCount === 1 ? '' : 's'}` : `RTT e perda WebRTC · ${connectedPeerCount} par${connectedPeerCount === 1 ? '' : 'es'} · ${turnAvailable ? 'relay disponível' : 'conexão direta'}` : 'O status da rede aparecerá durante a chamada'}</small></span></button>}{mobile && <button className="mobile-panel-close" type="button" onClick={() => dismissControlsSheet()} aria-label={compactJoinPanel ? 'Fechar entrada por código' : 'Fechar controles'}><Icon name="close"/></button>}</div>
-          {mobile && !compactJoinPanel && <button className="mobile-control-profile" type="button" onClick={() => { setProfileOpen(true); setControlsOpen(false); }}><Avatar avatar={profile.avatar} name={profile.name} leader={Boolean(selfId && selfId === leaderId)} size="small"/><span><strong>{profile.name}</strong><small>{profile.status}</small></span><Icon name="settings"/></button>}
-          <div className="panel-view">{callPanel}</div>
+
+        <aside
+          className={`app-drawer ${drawerVisible ? 'is-open' : 'is-closed'} ${drawerTab ? `tab-${drawerTab}` : ''}`}
+          role={phone && drawerVisible ? 'dialog' : undefined}
+          aria-modal={(phone && drawerVisible) || undefined}
+          aria-label={drawerHeadingTitle}
+          aria-hidden={!drawerVisible}
+          {...(drawerSheetOpen ? drawerSheetGesture : {})}
+        >
+          <header className="app-drawer-header">
+            {session ? (
+              <div className="drawer-tab-bar" role="tablist" aria-label="Abas do painel lateral">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === 'chat'}
+                  className={drawerTab === 'chat' ? 'is-active' : ''}
+                  onClick={() => {
+                    chatStickToBottomRef.current = true;
+                    setDrawerTab('chat');
+                  }}
+                >
+                  <span>Chat</span>
+                  {unreadMessages > 0 && drawerTab !== 'chat' && (
+                    <span className="drawer-tab-badge">{unreadMessages > 99 ? '99+' : unreadMessages}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === 'room'}
+                  className={drawerTab === 'room' ? 'is-active' : ''}
+                  onClick={() => setDrawerTab('room')}
+                >
+                  <span>Sala</span>
+                  <span className="drawer-tab-count">{connectedParticipants.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === 'friends'}
+                  className={drawerTab === 'friends' ? 'is-active' : ''}
+                  onClick={() => setDrawerTab('friends')}
+                >
+                  <span>Amigos</span>
+                  {friendsSnapshot.incomingRequests.length > 0 && (
+                    <span className="drawer-tab-badge is-alert">{friendsSnapshot.incomingRequests.length}</span>
+                  )}
+                </button>
+              </div>
+            ) : (
+              <div className="drawer-single-title">
+                <strong>Amigos</strong>
+                <small>{authUserId ? `${onlineFriendsCount} online` : 'Convide em 1 clique'}</small>
+              </div>
+            )}
+            <button
+              className="drawer-close-btn"
+              type="button"
+              onClick={() => {
+                if (drawerSheetOpen) dismissDrawerSheet();
+                else {
+                  setDrawerTab(null);
+                  setChatSettingsOpen(false);
+                  setEmojiOpen(false);
+                }
+              }}
+              aria-label="Recolher painel lateral"
+              title="Recolher painel"
+            >
+              <Icon name="close" />
+            </button>
+          </header>
+
+          <div className="app-drawer-content">
+            {drawerTab === 'chat' && chatPanel}
+            {drawerTab === 'room' && roomDrawerContent}
+            {drawerTab === 'friends' && friendsDrawerContent}
+          </div>
         </aside>
       </main>
-      {phone && (controlsOpen || profileOpen || chatSettingsOpen) && (
-        <button className="mobile-overlay-backdrop" type="button" tabIndex={-1} aria-label="Fechar painel" onClick={() => { if (profileOpen) dismissProfileSheet(); else if (chatSettingsOpen) dismissChatSettingsSheet(); else dismissControlsSheet(); }}/>
+
+      {phone && (drawerSheetOpen || chatSettingsOpen) && (
+        <button
+          className="mobile-overlay-backdrop"
+          type="button"
+          tabIndex={-1}
+          aria-label="Fechar painel"
+          onClick={() => {
+            if (chatSettingsOpen) dismissChatSettingsSheet();
+            else dismissDrawerSheet();
+          }}
+        />
       )}
       {phone && chatSettingsOpen && chatSettingsPopover}
       {!effectiveFullscreen && mobileDockSheetLayer}
-      {(phone ? profileOpen : profilePresence.present) && (
-        <div ref={profilePopoverRef} className={`room-popover profile-popover unified-profile-popover ${phone ? '' : `t-dropdown ${profilePresence.className}`}`} data-origin="bottom-left" role={phone ? 'dialog' : undefined} aria-modal={phone || undefined} aria-labelledby="profile-sheet-title" {...profileSheetGesture}>
-          <header><div><span className="eyebrow">Perfil</span><h3 id="profile-sheet-title">Como você aparece</h3></div><button type="button" onClick={() => dismissProfileSheet()} aria-label="Fechar perfil"><Icon name="close"/></button></header>
-          <label htmlFor="profile-name">Nome</label><input id="profile-name" value={profileNameDraft} onChange={event => { profileEditRevisionRef.current += 1; profileNameDraftRef.current = event.target.value; setProfileNameDraft(event.target.value); }} onBlur={commitProfileName} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); if (event.key === 'Escape') { profileNameDraftRef.current = profileRef.current.name; setProfileNameDraft(profileRef.current.name); event.currentTarget.blur(); } }} maxLength={28}/>
-          <label htmlFor="profile-status">Mensagem de status</label><input id="profile-status" value={profileStatusDraft} onChange={event => { profileEditRevisionRef.current += 1; profileStatusDraftRef.current = event.target.value; setProfileStatusDraft(event.target.value); }} onBlur={commitProfileStatus} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); if (event.key === 'Escape') { profileStatusDraftRef.current = profileRef.current.status; setProfileStatusDraft(profileRef.current.status); event.currentTarget.blur(); } }} maxLength={64} placeholder="Disponível"/>
-          <div className="profile-photo-heading"><label>Foto</label><small>{profileSaveState === 'saving' ? 'Salvando…' : profileSaveState === 'saved' ? profileStorageKind() === 'sqlite' ? 'Salvo localmente' : 'Salvo neste navegador' : profileSaveState === 'error' ? 'Erro ao salvar' : 'Armazenamento local'}</small></div>
-          <div className="profile-photo-actions"><Avatar avatar={profile.avatar} name={profile.name} size="normal"/><label className="profile-photo-upload">{avatarUploading ? 'Preparando…' : 'Escolher foto'}<input type="file" accept="image/*" onChange={event => void uploadAvatar(event)} disabled={avatarUploading}/></label>{profile.avatar.startsWith('data:image/') && <button type="button" onClick={removeCustomAvatar}>Remover</button>}</div>
-          <label>Avatares do app</label><div className="avatar-picker">{AVATARS.map(avatar => <button className={profile.avatar === avatar.id ? 'selected' : ''} type="button" key={avatar.id} onClick={() => updateProfile({ avatar: avatar.id })}><Avatar avatar={avatar.id} name={avatar.label}/><span>{avatar.label}</span></button>)}</div>
+
+      {settingsPresence.present && (
+        <SettingsModal
+          open={settingsOpen}
+          className={settingsPresence.className}
+          activeTab={settingsTab}
+          onTabChange={setSettingsTab}
+          onClose={closeSettings}
+          profileAvatar={profile.avatar}
+          profileName={profile.name}
+          profileNameDraft={profileNameDraft}
+          profileStatusDraft={profileStatusDraft}
+          profileSaveState={profileSaveState}
+          avatarUploading={avatarUploading}
+          onProfileNameChange={value => {
+            profileEditRevisionRef.current += 1;
+            profileNameDraftRef.current = value;
+            setProfileNameDraft(value);
+          }}
+          onProfileNameCommit={commitProfileName}
+          onProfileNameReset={() => {
+            profileNameDraftRef.current = profileRef.current.name;
+            setProfileNameDraft(profileRef.current.name);
+          }}
+          onProfileStatusChange={value => {
+            profileEditRevisionRef.current += 1;
+            profileStatusDraftRef.current = value;
+            setProfileStatusDraft(value);
+          }}
+          onProfileStatusCommit={commitProfileStatus}
+          onProfileStatusReset={() => {
+            profileStatusDraftRef.current = profileRef.current.status;
+            setProfileStatusDraft(profileRef.current.status);
+          }}
+          onUploadAvatar={event => void uploadAvatar(event)}
+          onRemoveCustomAvatar={removeCustomAvatar}
+          onSelectPresetAvatar={avatarId => updateProfile({ avatar: avatarId })}
+          signedIn={Boolean(authUserId)}
+          cloudProfile={cloudProfile}
+          authBusy={authBusy}
+          authError={authError}
+          authNotice={authNotice}
+          copiedUsername={copiedUsername}
+          onSignIn={handleAccountSignIn}
+          onSignUp={handleAccountSignUp}
+          onSignOut={handleAccountSignOut}
+          onCopyUsername={handleCopyOwnUsername}
+          audioDevices={audioDevices}
+          inputDeviceId={audioSettings.inputDeviceId}
+          outputDeviceId={audioSettings.outputDeviceId}
+          inputVolume={audioSettings.inputVolume}
+          outputVolume={audioSettings.outputVolume}
+          onChangeInputDevice={changeInputDevice}
+          onChangeOutputDevice={changeOutputDevice}
+          onChangeInputVolume={changeInputVolume}
+          onChangeOutputVolume={changeOutputVolume}
+          interfaceSoundsEnabled={interfaceSoundsEnabled}
+          interfaceSoundFeedback={interfaceSoundFeedback}
+          onToggleInterfaceSounds={toggleInterfaceSounds}
+          onTestInterfaceSound={() => void testInterfaceSound()}
+          voiceSettingKeys={VOICE_SETTING_KEYS}
+          voiceSettingDetails={VOICE_SETTING_DETAILS}
+          voiceSettings={audioSettings}
+          voiceSettingSupport={voiceSettingSupport}
+          voiceSettingPending={voiceSettingPending}
+          verifiedVoiceSettings={verifiedVoiceSettings}
+          voiceSettingFeedback={voiceSettingFeedback}
+          microphoneEnabled={microphoneEnabled}
+          onChangeVoiceSetting={key => void changeVoiceSetting(key)}
+          inSession={Boolean(session)}
+          automaticQuality={automaticQuality}
+          activeResolution={activeResolution}
+          activeFps={activeFps}
+          resolution={resolution}
+          fps={fps}
+          resolutions={RESOLUTIONS}
+          frameRates={FRAME_RATES}
+          maxParticipants={maxParticipants}
+          participantLimits={PARTICIPANT_LIMITS}
+          adaptiveBitrate={adaptiveBitrate}
+          bitrateMbps={bitrateMbps}
+          effectiveBitrateLabel={formatBitrate(effectiveBitrateMbps)}
+          manualBitrateLabel={formatBitrate(bitrateMbps)}
+          onChangeAutomaticQuality={changeAutomaticQuality}
+          onChangeResolution={value => {
+            automaticQualityRef.current = false;
+            setAutomaticQuality(false);
+            void applyVideoProfile(value, fpsRef.current);
+          }}
+          onChangeFps={value => {
+            automaticQualityRef.current = false;
+            setAutomaticQuality(false);
+            void applyVideoProfile(resolutionRef.current, value);
+          }}
+          onChangeMaxParticipants={setMaxParticipants}
+          onChangeAdaptiveBitrate={changeAdaptiveBitrate}
+          onChangeBitrate={changeBitrate}
+          animationsEnabled={animationsEnabled}
+          onToggleAnimations={() => setAnimationsEnabled(enabled => !enabled)}
+          chatAppearance={chatAppearance}
+          onChangeChatAppearance={next => setChatAppearance(current => ({ ...current, ...next }))}
+          onResetChatAppearance={() => setChatAppearance(DEFAULT_CHAT_APPEARANCE)}
+          onReopenOnboarding={reopenOnboarding}
+          desktopApp={desktopApp}
+          desktopUpdate={desktopUpdate}
+          onCheckForDesktopUpdate={() => void checkForDesktopUpdate()}
+          onDownloadDesktopUpdate={() => void downloadDesktopUpdate()}
+          onInstallDesktopUpdate={() => void installDesktopUpdate()}
+        />
+      )}
+
+      {desktopDisplayPickerPresence.present && (
+        <div
+          className={`desktop-display-picker-backdrop motion-overlay ${desktopDisplayPickerPresence.className}`}
+          role="presentation"
+          onPointerDown={event => {
+            if (event.target === event.currentTarget) void cancelDesktopDisplayPicker();
+          }}
+        >
+          <section
+            ref={desktopDisplayDialogRef}
+            className={`desktop-display-picker t-modal ${desktopDisplayPickerPresence.className}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="desktop-display-picker-title"
+            aria-describedby="desktop-display-picker-description"
+          >
+            <header className="desktop-display-picker-header">
+              <span className="desktop-display-picker-icon" aria-hidden="true">
+                <Icon name="screen" />
+              </span>
+              <div className="desktop-display-picker-heading">
+                <h2 id="desktop-display-picker-title">Compartilhar tela</h2>
+                <p id="desktop-display-picker-description">Escolha uma tela ou janela.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void cancelDesktopDisplayPicker()}
+                aria-label="Cancelar compartilhamento"
+              >
+                <Icon name="close" />
+              </button>
+            </header>
+            <nav className="desktop-display-picker-tabs" aria-label="Tipo de fonte">
+              <button
+                className={desktopDisplayFilter === 'screen' ? 'is-active' : ''}
+                type="button"
+                aria-pressed={desktopDisplayFilter === 'screen'}
+                disabled={!desktopScreenSourceCount}
+                onClick={() => setDesktopDisplayFilter('screen')}
+              >
+                Telas <span>{desktopScreenSourceCount}</span>
+              </button>
+              <button
+                className={desktopDisplayFilter === 'window' ? 'is-active' : ''}
+                type="button"
+                aria-pressed={desktopDisplayFilter === 'window'}
+                disabled={!desktopWindowSourceCount}
+                onClick={() => setDesktopDisplayFilter('window')}
+              >
+                Janelas <span>{desktopWindowSourceCount}</span>
+              </button>
+            </nav>
+            <div className="desktop-display-picker-scroll">
+              {visibleDesktopDisplaySources.length ? (
+                <div className="desktop-display-source-grid">
+                  {visibleDesktopDisplaySources.map(source => (
+                    <button
+                      className="desktop-display-source"
+                      type="button"
+                      key={source.id}
+                      disabled={desktopDisplaySelectionPending}
+                      onClick={() => void chooseDesktopDisplaySource(source.id)}
+                    >
+                      {source.thumbnail ? (
+                        <img className="desktop-display-source-thumbnail" src={source.thumbnail} alt="" draggable={false} />
+                      ) : (
+                        <span className="desktop-display-source-placeholder">
+                          <Icon name="screen" />
+                        </span>
+                      )}
+                      <span className="desktop-display-source-label">
+                        {source.appIcon && <img src={source.appIcon} alt="" draggable={false} />}
+                        <span>{source.name}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="desktop-display-picker-empty">Nenhuma fonte disponível nesta categoria.</p>
+              )}
+            </div>
+            <footer className="desktop-display-picker-footer">
+              <span className={desktopSystemAudioAvailable ? 'has-audio' : ''}>
+                <i aria-hidden="true" />
+                {desktopSystemAudioAvailable
+                  ? 'Áudio do sistema incluído quando disponível'
+                  : 'Somente o vídeo da fonte será enviado'}
+              </span>
+              <button type="button" onClick={() => void cancelDesktopDisplayPicker()}>
+                Cancelar
+              </button>
+            </footer>
+          </section>
         </div>
       )}
-      {desktopDisplayPickerPresence.present && <div className={`desktop-display-picker-backdrop motion-overlay ${desktopDisplayPickerPresence.className}`} role="presentation" onPointerDown={event => { if (event.target === event.currentTarget) void cancelDesktopDisplayPicker(); }}>
-        <section ref={desktopDisplayDialogRef} className={`desktop-display-picker t-modal ${desktopDisplayPickerPresence.className}`} role="dialog" aria-modal="true" aria-labelledby="desktop-display-picker-title" aria-describedby="desktop-display-picker-description">
-          <header className="desktop-display-picker-header">
-            <span className="desktop-display-picker-icon" aria-hidden="true"><Icon name="screen"/></span>
-            <div className="desktop-display-picker-heading"><h2 id="desktop-display-picker-title">Compartilhar tela</h2><p id="desktop-display-picker-description">Escolha uma tela ou janela.</p></div>
-            <button type="button" onClick={() => void cancelDesktopDisplayPicker()} aria-label="Cancelar compartilhamento"><Icon name="close"/></button>
-          </header>
-          <nav className="desktop-display-picker-tabs" aria-label="Tipo de fonte">
-            <button className={desktopDisplayFilter === 'screen' ? 'is-active' : ''} type="button" aria-pressed={desktopDisplayFilter === 'screen'} disabled={!desktopScreenSourceCount} onClick={() => setDesktopDisplayFilter('screen')}>Telas <span>{desktopScreenSourceCount}</span></button>
-            <button className={desktopDisplayFilter === 'window' ? 'is-active' : ''} type="button" aria-pressed={desktopDisplayFilter === 'window'} disabled={!desktopWindowSourceCount} onClick={() => setDesktopDisplayFilter('window')}>Janelas <span>{desktopWindowSourceCount}</span></button>
-          </nav>
-          <div className="desktop-display-picker-scroll">
-            {visibleDesktopDisplaySources.length ? <div className="desktop-display-source-grid">{visibleDesktopDisplaySources.map(source => <button className="desktop-display-source" type="button" key={source.id} disabled={desktopDisplaySelectionPending} onClick={() => void chooseDesktopDisplaySource(source.id)}>
-              {source.thumbnail ? <img className="desktop-display-source-thumbnail" src={source.thumbnail} alt="" draggable={false}/> : <span className="desktop-display-source-placeholder"><Icon name="screen"/></span>}
-              <span className="desktop-display-source-label">{source.appIcon && <img src={source.appIcon} alt="" draggable={false}/>}<span>{source.name}</span></span>
-            </button>)}</div> : <p className="desktop-display-picker-empty">Nenhuma fonte disponível nesta categoria.</p>}
-          </div>
-          <footer className="desktop-display-picker-footer"><span className={desktopSystemAudioAvailable ? 'has-audio' : ''}><i aria-hidden="true"/>{desktopSystemAudioAvailable ? 'Áudio do sistema incluído quando disponível' : 'Somente o vídeo da fonte será enviado'}</span><button type="button" onClick={() => void cancelDesktopDisplayPicker()}>Cancelar</button></footer>
-        </section>
-      </div>}
-      {(phone ? qrOpen : qrPresence.present) && <div className={`modal-backdrop ${phone ? '' : `motion-overlay ${qrPresence.className}`}`} role="presentation" onPointerDown={event => { if (event.target === event.currentTarget) dismissQrSheet(); }}><section className={`qr-modal ${phone ? '' : `t-modal ${qrPresence.className}`}`} role="dialog" aria-modal="true" aria-labelledby="room-qr-title" {...qrSheetGesture}><span className="eyebrow">Sala {roomLabel}</span><h2 id="room-qr-title">Entrar pelo QR Code</h2><p>Aponte a câmera do celular para abrir o convite completo.</p>{qrCode ? <img src={qrCode} alt={`QR Code da sala ${roomLabel}`}/> : <div className="qr-loading">Gerando QR Code…</div>}<button type="button" onClick={() => dismissQrSheet()}>Fechar</button></section></div>}
-      {updatePresence.present && desktopUpdate && <aside className={`desktop-update-card t-toast ${updatePresence.className} is-${desktopUpdate.status}`} role="status" aria-live="polite">
-        <div className="desktop-update-icon"><Icon name={desktopUpdate.status === 'downloaded' ? 'check' : desktopUpdate.status === 'downloading' ? 'download' : 'refresh'}/></div>
-        <div className="desktop-update-copy">
-          <span>Atualização</span>
-          <strong>{desktopUpdate.status === 'available'
-            ? `Versão ${desktopUpdate.version} disponível`
-            : desktopUpdate.status === 'downloading'
-              ? `Baixando ${desktopUpdate.version || 'atualização'}`
-              : desktopUpdate.status === 'downloaded'
-                ? 'Pronta para instalar'
-                : desktopUpdate.status === 'checking'
-                  ? 'Buscando atualizações'
-                  : desktopUpdate.status === 'current'
-                    ? 'ScreenLink atualizado'
-                    : desktopUpdate.status === 'portable'
-                      ? 'Atualização manual'
-                      : desktopUpdate.status === 'development'
-                        ? 'Disponível no aplicativo instalado'
-                        : desktopUpdate.status === 'unsupported'
-                          ? 'Atualizador indisponível neste sistema'
-                          : 'Não foi possível atualizar'}</strong>
-          <small>{desktopUpdate.message}</small>
-          {desktopUpdate.status === 'downloading' && <div className="desktop-update-progress" aria-label={`${desktopUpdate.percent ?? 0}% baixado`}><i style={{ width: `${desktopUpdate.percent ?? 0}%` }}/></div>}
-          <div className="desktop-update-actions">
-            {desktopUpdate.status === 'available' && <button className="is-primary" type="button" onClick={() => void downloadDesktopUpdate()}><Icon name="download"/>Baixar agora</button>}
-            {desktopUpdate.status === 'downloaded' && <button className="is-primary" type="button" onClick={() => void installDesktopUpdate()}><Icon name="refresh"/>Reiniciar e atualizar</button>}
-            {desktopUpdate.status === 'error' && <button type="button" onClick={() => void checkForDesktopUpdate()}><Icon name="refresh"/>Tentar novamente</button>}
-            {desktopUpdate.status !== 'downloading' && desktopUpdate.status !== 'installing' && <button type="button" onClick={() => setDismissedUpdateVersion(desktopUpdate.version || desktopUpdate.status)}>{desktopUpdate.status === 'available' || desktopUpdate.status === 'downloaded' ? 'Agora não' : 'Fechar'}</button>}
-          </div>
+
+      {(phone ? qrOpen : qrPresence.present) && (
+        <div
+          className={`modal-backdrop ${phone ? '' : `motion-overlay ${qrPresence.className}`}`}
+          role="presentation"
+          onPointerDown={event => {
+            if (event.target === event.currentTarget) dismissQrSheet();
+          }}
+        >
+          <section
+            className={`qr-modal ${phone ? '' : `t-modal ${qrPresence.className}`}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="room-qr-title"
+            {...qrSheetGesture}
+          >
+            <span className="eyebrow">Sala {roomLabel}</span>
+            <h2 id="room-qr-title">Entrar pelo QR Code</h2>
+            <p>Aponte a câmera do celular para abrir o convite completo.</p>
+            {qrCode ? <img src={qrCode} alt={`QR Code da sala ${roomLabel}`} /> : <div className="qr-loading">Gerando QR Code…</div>}
+            <button type="button" onClick={() => dismissQrSheet()}>
+              Fechar
+            </button>
+          </section>
         </div>
-      </aside>}
+      )}
+
+      {updatePresence.present && desktopUpdate && (
+        <aside className={`desktop-update-card t-toast ${updatePresence.className} is-${desktopUpdate.status}`} role="status" aria-live="polite">
+          <div className="desktop-update-icon">
+            <Icon name={desktopUpdate.status === 'downloaded' ? 'check' : desktopUpdate.status === 'downloading' ? 'download' : 'refresh'} />
+          </div>
+          <div className="desktop-update-copy">
+            <span>Atualização</span>
+            <strong>
+              {desktopUpdate.status === 'available'
+                ? `Versão ${desktopUpdate.version} disponível`
+                : desktopUpdate.status === 'downloading'
+                  ? `Baixando ${desktopUpdate.version || 'atualização'}`
+                  : desktopUpdate.status === 'downloaded'
+                    ? 'Pronta para instalar'
+                    : desktopUpdate.status === 'checking'
+                      ? 'Buscando atualizações'
+                      : desktopUpdate.status === 'current'
+                        ? 'ScreenLink atualizado'
+                        : desktopUpdate.status === 'portable'
+                          ? 'Atualização manual'
+                          : desktopUpdate.status === 'development'
+                            ? 'Disponível no aplicativo instalado'
+                            : desktopUpdate.status === 'unsupported'
+                              ? 'Atualizador indisponível neste sistema'
+                              : 'Não foi possível atualizar'}
+            </strong>
+            <small>{desktopUpdate.message}</small>
+            {desktopUpdate.status === 'downloading' && (
+              <div className="desktop-update-progress" aria-label={`${desktopUpdate.percent ?? 0}% baixado`}>
+                <i style={{ width: `${desktopUpdate.percent ?? 0}%` }} />
+              </div>
+            )}
+            <div className="desktop-update-actions">
+              {desktopUpdate.status === 'available' && (
+                <button className="is-primary" type="button" onClick={() => void downloadDesktopUpdate()}>
+                  <Icon name="download" />
+                  Baixar agora
+                </button>
+              )}
+              {desktopUpdate.status === 'downloaded' && (
+                <button className="is-primary" type="button" onClick={() => void installDesktopUpdate()}>
+                  <Icon name="refresh" />
+                  Reiniciar e atualizar
+                </button>
+              )}
+              {desktopUpdate.status === 'error' && (
+                <button type="button" onClick={() => void checkForDesktopUpdate()}>
+                  <Icon name="refresh" />
+                  Tentar novamente
+                </button>
+              )}
+              {desktopUpdate.status !== 'downloading' && desktopUpdate.status !== 'installing' && (
+                <button type="button" onClick={() => setDismissedUpdateVersion(desktopUpdate.version || desktopUpdate.status)}>
+                  {desktopUpdate.status === 'available' || desktopUpdate.status === 'downloaded' ? 'Agora não' : 'Fechar'}
+                </button>
+              )}
+            </div>
+          </div>
+        </aside>
+      )}
+
       {onboardingPresence.present && (
         <Suspense fallback={null}>
           <OnboardingDialog
@@ -4720,6 +5777,7 @@ export default function RoomApp() {
           />
         </Suspense>
       )}
+
       {friendsSnapshot.incomingInvites[0] && (
         <IncomingInviteBanner
           invite={friendsSnapshot.incomingInvites[0]}
@@ -4727,7 +5785,29 @@ export default function RoomApp() {
           onDecline={handleDeclineIncomingInvite}
         />
       )}
-      {callErrorPresence.present && <aside className={`call-error motion-call-error ${callErrorPresence.className}`} role="alert" aria-live="assertive"><Icon name="warning"/><span>{callErrorTextRef.current}</span><div>{connectionRetryAvailable && <button type="button" onClick={retryConnection}><Icon name="refresh"/>Tentar novamente</button>}{connectionRetryAvailable && <button type="button" onClick={leaveRoom}>Sair</button>}<button className="call-error-dismiss" type="button" onClick={() => setError('')} aria-label="Fechar aviso"><Icon name="close"/></button></div></aside>}
+
+      {callErrorPresence.present && (
+        <aside className={`call-error motion-call-error ${callErrorPresence.className}`} role="alert" aria-live="assertive">
+          <Icon name="warning" />
+          <span>{callErrorTextRef.current}</span>
+          <div>
+            {connectionRetryAvailable && (
+              <button type="button" onClick={retryConnection}>
+                <Icon name="refresh" />
+                Tentar novamente
+              </button>
+            )}
+            {connectionRetryAvailable && (
+              <button type="button" onClick={leaveRoom}>
+                Sair
+              </button>
+            )}
+            <button className="call-error-dismiss" type="button" onClick={() => setError('')} aria-label="Fechar aviso">
+              <Icon name="close" />
+            </button>
+          </div>
+        </aside>
+      )}
     </div>
   );
 }
