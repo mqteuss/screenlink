@@ -34,8 +34,11 @@ import {
   ADAPTIVE_NETWORK_PROFILES,
   MAX_BITRATE_MBPS,
   MIN_BITRATE_MBPS,
+  SCREEN_AUDIO_BITRATE_BPS,
+  SCREEN_AUDIO_CONSTRAINTS,
   VIDEO_PRESETS,
   adaptiveTargetBitrateMbps,
+  enhanceScreenMediaSdp,
   extractPeerNetworkMetrics,
   updateAdaptiveNetworkLevel,
   type FrameRate,
@@ -96,6 +99,7 @@ type PeerRecord = {
   screenAudio: HTMLAudioElement | null;
   screenStream: MediaStream;
   recoveryTimer: number | null;
+  syncMediaTimer: number | null;
   recoveryAttempts: number;
   networkLevel: number;
   poorNetworkSamples: number;
@@ -936,6 +940,44 @@ async function configureScreenSender(sender: RTCRtpSender | null, resolution: Re
     parameters.degradationPreference = peerCount === 1 ? (fps >= 45 ? 'maintain-framerate' : adaptive ? 'balanced' : 'maintain-resolution') : 'maintain-resolution';
     await sender.setParameters(parameters).catch(() => undefined);
   }
+}
+
+async function configureScreenAudioSender(sender: RTCRtpSender | null) {
+  if (!sender?.track) return;
+  const parameters = sender.getParameters();
+  parameters.encodings = parameters.encodings?.length ? parameters.encodings : [{}];
+  parameters.encodings[0]!.maxBitrate = SCREEN_AUDIO_BITRATE_BPS;
+  await sender.setParameters(parameters).catch(() => undefined);
+}
+
+async function setEnhancedLocalDescription(pc: RTCPeerConnection, description: RTCSessionDescriptionInit) {
+  if (description.sdp) {
+    const enhanced = enhanceScreenMediaSdp(description.sdp);
+    if (enhanced !== description.sdp) {
+      try {
+        await pc.setLocalDescription({ type: description.type, sdp: enhanced });
+        return;
+      } catch {
+        // Fallback seguro para o SDP original se o navegador rejeitar o ajuste de fmtp.
+      }
+    }
+  }
+  await pc.setLocalDescription(description);
+}
+
+async function setEnhancedRemoteDescription(pc: RTCPeerConnection, description: RTCSessionDescriptionInit) {
+  if (description.sdp) {
+    const enhanced = enhanceScreenMediaSdp(description.sdp);
+    if (enhanced !== description.sdp) {
+      try {
+        await pc.setRemoteDescription({ type: description.type, sdp: enhanced });
+        return;
+      } catch {
+        // Fallback seguro para o SDP original se o navegador rejeitar o ajuste de fmtp.
+      }
+    }
+  }
+  await pc.setRemoteDescription(description);
 }
 
 function loadProfile(): RoomProfile {
@@ -1926,6 +1968,8 @@ export default function RoomApp() {
     if (!record) return;
     peersRef.current.delete(peerId);
     if (record.recoveryTimer !== null) window.clearTimeout(record.recoveryTimer);
+    if (record.syncMediaTimer !== null) window.clearTimeout(record.syncMediaTimer);
+    record.syncMediaTimer = null;
     record.chatChannel?.close();
     record.callAudio?.remove();
     record.screenAudio?.remove();
@@ -1938,10 +1982,19 @@ export default function RoomApp() {
       record.screenVideoReceiver.track.onunmute = null;
     }
     record.pc.close();
-    const remainingPeerCount = Math.max(1, [...peersRef.current.values()].filter(peer => peer.pc.connectionState !== 'closed' && peer.pc.connectionState !== 'failed').length);
+    const remainingActivePeers = [...peersRef.current.values()].filter(peer => peer.pc.connectionState !== 'closed' && peer.pc.connectionState !== 'failed');
+    const remainingPeerCount = Math.max(1, remainingActivePeers.length);
+    const activeResolution = automaticQualityRef.current ? 720 : resolutionRef.current;
     const activeFps = automaticQualityRef.current ? 30 : fpsRef.current;
-    const worstNetworkLevel = Math.max(0, ...[...peersRef.current.values()].map(peer => peer.networkLevel));
+    const worstNetworkLevel = Math.max(0, ...remainingActivePeers.map(peer => peer.networkLevel));
     setScreenContentHint(localScreenStreamRef.current?.getVideoTracks()[0], activeFps, remainingPeerCount, adaptiveBitrateRef.current ? worstNetworkLevel : 0);
+    if (sharingRef.current && remainingActivePeers.length > 0) {
+      for (const peer of remainingActivePeers) {
+        if (!peer.screenVideoSender?.track || peer.configuredPeerCount === remainingPeerCount) continue;
+        void configureScreenSender(peer.screenVideoSender, activeResolution, activeFps, adaptiveBitrateRef.current, bitrateMbpsRef.current, remainingPeerCount, adaptiveBitrateRef.current ? peer.networkLevel : 0)
+          .then(() => { peer.configuredPeerCount = remainingPeerCount; });
+      }
+    }
     setPeerVersion(version => version + 1);
   }, []);
 
@@ -1965,7 +2018,7 @@ export default function RoomApp() {
     try {
       record.pc.restartIce();
       const offer = await record.pc.createOffer({ iceRestart: true });
-      await record.pc.setLocalDescription(offer);
+      await setEnhancedLocalDescription(record.pc, offer);
       send(socket, { type: 'peer-signal', targetId: record.id, kind: 'offer', sdp: record.pc.localDescription ?? offer });
     } catch {
       if (record.recoveryAttempts >= 2 && socketRef.current?.readyState === WebSocket.OPEN) {
@@ -1977,6 +2030,10 @@ export default function RoomApp() {
   }, []);
 
   const syncPeerMedia = useCallback(async (record: PeerRecord) => {
+    if (record.syncMediaTimer !== null) {
+      window.clearTimeout(record.syncMediaTimer);
+      record.syncMediaTimer = null;
+    }
     const transceivers = record.pc.getTransceivers();
     const audio = transceivers.filter(item => item.receiver.track.kind === 'audio');
     const video = transceivers.filter(item => item.receiver.track.kind === 'video');
@@ -1998,18 +2055,29 @@ export default function RoomApp() {
     record.callAudioReceiver = call.receiver;
     record.screenAudioReceiver = screenAudio.receiver;
     record.screenVideoReceiver = screenVideo.receiver;
+    const desiredCallTrack = localMicrophoneTrackRef.current;
+    const desiredScreenVideoTrack = localScreenStreamRef.current?.getVideoTracks()[0] ?? null;
+    const desiredScreenAudioTrack = localScreenStreamRef.current?.getAudioTracks()[0] ?? null;
+    const replaceTrackIfChanged = (sender: RTCRtpSender, nextTrack: MediaStreamTrack | null) => (
+      sender.track !== nextTrack ? sender.replaceTrack(nextTrack).catch(() => undefined) : Promise.resolve()
+    );
     await Promise.all([
-      call.sender.replaceTrack(localMicrophoneTrackRef.current).catch(() => undefined),
-      screenVideo.sender.replaceTrack(localScreenStreamRef.current?.getVideoTracks()[0] ?? null).catch(() => undefined),
-      screenAudio.sender.replaceTrack(localScreenStreamRef.current?.getAudioTracks()[0] ?? null).catch(() => undefined)
+      replaceTrackIfChanged(call.sender, desiredCallTrack),
+      replaceTrackIfChanged(screenVideo.sender, desiredScreenVideoTrack),
+      replaceTrackIfChanged(screenAudio.sender, desiredScreenAudioTrack)
     ]);
+    await configureScreenAudioSender(screenAudio.sender);
     const activeResolution = automaticQualityRef.current ? 720 : resolutionRef.current;
     const activeFps = automaticQualityRef.current ? 30 : fpsRef.current;
-    const peerCount = Math.max(1, [...peersRef.current.values()].filter(peer => peer.pc.connectionState !== 'closed' && peer.pc.connectionState !== 'failed').length);
-    const worstNetworkLevel = Math.max(0, ...[...peersRef.current.values()].map(peer => peer.networkLevel));
-    setScreenContentHint(localScreenStreamRef.current?.getVideoTracks()[0], activeFps, peerCount, adaptiveBitrateRef.current ? worstNetworkLevel : 0);
-    await configureScreenSender(screenVideo.sender, activeResolution, activeFps, adaptiveBitrateRef.current, bitrateMbpsRef.current, peerCount, record.networkLevel);
-    record.configuredPeerCount = peerCount;
+    const activePeers = [...peersRef.current.values()].filter(peer => peer.pc.connectionState !== 'closed' && peer.pc.connectionState !== 'failed');
+    const peerCount = Math.max(1, activePeers.length);
+    const worstNetworkLevel = Math.max(0, ...activePeers.map(peer => peer.networkLevel));
+    setScreenContentHint(desiredScreenVideoTrack ?? undefined, activeFps, peerCount, adaptiveBitrateRef.current ? worstNetworkLevel : 0);
+    const peersToConfigure = activePeers.filter(peer => peer === record || (sharingRef.current && peer.configuredPeerCount !== peerCount && Boolean(peer.screenVideoSender?.track)));
+    await Promise.all(peersToConfigure.map(async peer => {
+      await configureScreenSender(peer.screenVideoSender, activeResolution, activeFps, adaptiveBitrateRef.current, bitrateMbpsRef.current, peerCount, adaptiveBitrateRef.current ? peer.networkLevel : 0);
+      peer.configuredPeerCount = peerCount;
+    }));
     const callTrack = call.receiver.track;
     if (!record.callAudio || !(record.callAudio.srcObject instanceof MediaStream) || record.callAudio.srcObject.getAudioTracks()[0]?.id !== callTrack.id) {
       record.callAudio?.remove();
@@ -2048,6 +2116,14 @@ export default function RoomApp() {
     setPeerVersion(version => version + 1);
   }, [markPlaybackBlocked]);
 
+  const scheduleSyncPeerMedia = useCallback((record: PeerRecord) => {
+    if (record.syncMediaTimer !== null) return;
+    record.syncMediaTimer = window.setTimeout(() => {
+      record.syncMediaTimer = null;
+      void syncPeerMedia(record);
+    }, 0);
+  }, [syncPeerMedia]);
+
   const createPeer = useCallback(async (peerId: string, initiator: boolean) => {
     const existing = peersRef.current.get(peerId);
     if (existing && existing.pc.connectionState !== 'closed' && existing.pc.connectionState !== 'failed') return existing;
@@ -2068,6 +2144,7 @@ export default function RoomApp() {
       screenAudio: null,
       screenStream: new MediaStream(),
       recoveryTimer: null,
+      syncMediaTimer: null,
       recoveryAttempts: 0,
       networkLevel: 0,
       poorNetworkSamples: 0,
@@ -2082,7 +2159,7 @@ export default function RoomApp() {
     pc.onicecandidate = event => {
       if (event.candidate) send(socketRef.current, { type: 'peer-signal', targetId: peerId, kind: 'ice-candidate', candidate: event.candidate.toJSON() });
     };
-    pc.ontrack = () => { window.setTimeout(() => void syncPeerMedia(record), 0); };
+    pc.ontrack = () => { scheduleSyncPeerMedia(record); };
     pc.ondatachannel = event => { if (event.channel.label === 'room-chat') attachChatChannel(record, event.channel); };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
@@ -2122,7 +2199,7 @@ export default function RoomApp() {
       record.makingOffer = true;
       try {
         const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
+        await setEnhancedLocalDescription(pc, offer);
         send(socketRef.current, { type: 'peer-signal', targetId: peerId, kind: 'offer', sdp: pc.localDescription ?? offer });
       } finally {
         record.makingOffer = false;
@@ -2130,7 +2207,7 @@ export default function RoomApp() {
     }
     setPeerVersion(version => version + 1);
     return record;
-  }, [attachChatChannel, destroyPeer, restartPeerIce, syncPeerMedia]);
+  }, [attachChatChannel, destroyPeer, restartPeerIce, scheduleSyncPeerMedia]);
 
   const handleRoomMessage = useCallback(async (message: RoomMessage) => {
     if (message.type === 'room-ready') {
@@ -2251,20 +2328,20 @@ export default function RoomApp() {
         record.ignoreOffer = !record.polite && offerCollision;
         if (record.ignoreOffer) return;
         if (offerCollision) await record.pc.setLocalDescription({ type: 'rollback' });
-        await record.pc.setRemoteDescription(message.sdp);
+        await setEnhancedRemoteDescription(record.pc, message.sdp);
         record.ignoreOffer = false;
         await syncPeerMedia(record);
         for (const candidate of record.queuedCandidates.splice(0)) await record.pc.addIceCandidate(candidate).catch(() => undefined);
         const answer = await record.pc.createAnswer();
-        await record.pc.setLocalDescription(answer);
-        send(socketRef.current, { type: 'peer-signal', targetId: message.fromId, kind: 'answer', sdp: answer });
+        await setEnhancedLocalDescription(record.pc, answer);
+        send(socketRef.current, { type: 'peer-signal', targetId: message.fromId, kind: 'answer', sdp: record.pc.localDescription ?? answer });
         return;
       }
       if (message.kind === 'answer') {
         if (!record) return;
         if (record.pc.signalingState !== 'have-local-offer') return;
         record.ignoreOffer = false;
-        await record.pc.setRemoteDescription(message.sdp);
+        await setEnhancedRemoteDescription(record.pc, message.sdp);
         await syncPeerMedia(record);
         for (const candidate of record.queuedCandidates.splice(0)) await record.pc.addIceCandidate(candidate).catch(() => undefined);
         return;
@@ -2855,7 +2932,18 @@ export default function RoomApp() {
       const activeResolution = automaticQuality ? 720 : resolution;
       const activeFps = automaticQuality ? 30 : fps;
       const preset = VIDEO_PRESETS[activeResolution];
-      const stream = await navigator.mediaDevices.getDisplayMedia({ video: { width: { ideal: preset.width, max: preset.width }, height: { ideal: preset.height, max: preset.height }, frameRate: { ideal: activeFps, max: activeFps } }, audio: true });
+      const videoConstraints: MediaTrackConstraints = {
+        width: { ideal: preset.width, max: preset.width },
+        height: { ideal: preset.height, max: preset.height },
+        frameRate: { ideal: activeFps, max: activeFps }
+      };
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints, audio: SCREEN_AUDIO_CONSTRAINTS });
+      } catch (constraintError) {
+        if (constraintError instanceof DOMException && constraintError.name === 'NotAllowedError') throw constraintError;
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints, audio: true });
+      }
       if (requestEpoch !== mediaRequestEpochRef.current || requestId !== screenShareRequestIdRef.current || !sessionRef.current || mode === 'error') {
         stream.getTracks().forEach(track => track.stop());
         return;
@@ -2875,6 +2963,7 @@ export default function RoomApp() {
         peer.screenVideoSender?.replaceTrack(video).catch(() => undefined),
         peer.screenAudioSender?.replaceTrack(screenAudio).catch(() => undefined)
       ]).filter(Boolean));
+      await Promise.all([...peersRef.current.values()].map(peer => configureScreenAudioSender(peer.screenAudioSender)));
       await applyScreenEncoding(activeResolution, activeFps);
       sharingRef.current = true;
       setSharing(true);
@@ -2900,25 +2989,30 @@ export default function RoomApp() {
     }
   }, [applyScreenEncoding, automaticQuality, fps, mode, playSound, resolution, stopScreenShare, updateSelfMediaState]);
 
+  const applyLiveVideoProfile = useCallback(async (targetResolution: Resolution, targetFps: FrameRate) => {
+    const track = localScreenStreamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    const preset = VIDEO_PRESETS[targetResolution];
+    const activePeers = [...peersRef.current.values()].filter(peer => peer.pc.connectionState !== 'closed' && peer.pc.connectionState !== 'failed');
+    const worstNetworkLevel = adaptiveBitrateRef.current ? Math.max(0, ...activePeers.map(peer => peer.networkLevel)) : 0;
+    setScreenContentHint(track, targetFps, Math.max(1, activePeers.length), worstNetworkLevel);
+    await track.applyConstraints({ width: { ideal: preset.width, max: preset.width }, height: { ideal: preset.height, max: preset.height }, frameRate: { ideal: targetFps, max: targetFps } }).catch(() => undefined);
+    await applyScreenEncoding(targetResolution, targetFps);
+  }, [applyScreenEncoding]);
+
   const applyVideoProfile = useCallback(async (nextResolution: Resolution, nextFps: FrameRate) => {
     resolutionRef.current = nextResolution;
     fpsRef.current = nextFps;
     setResolution(nextResolution);
     setFps(nextFps);
-    const track = localScreenStreamRef.current?.getVideoTracks()[0];
-    if (!track) return;
-    const preset = VIDEO_PRESETS[nextResolution];
-    const activePeers = [...peersRef.current.values()].filter(peer => peer.pc.connectionState !== 'closed' && peer.pc.connectionState !== 'failed');
-    const worstNetworkLevel = adaptiveBitrateRef.current ? Math.max(0, ...activePeers.map(peer => peer.networkLevel)) : 0;
-    setScreenContentHint(track, nextFps, Math.max(1, activePeers.length), worstNetworkLevel);
-    await track.applyConstraints({ width: { ideal: preset.width, max: preset.width }, height: { ideal: preset.height, max: preset.height }, frameRate: { ideal: nextFps, max: nextFps } }).catch(() => undefined);
-    await applyScreenEncoding(nextResolution, nextFps);
-  }, [applyScreenEncoding]);
+    await applyLiveVideoProfile(nextResolution, nextFps);
+  }, [applyLiveVideoProfile]);
 
   function changeAutomaticQuality(enabled: boolean) {
     automaticQualityRef.current = enabled;
     setAutomaticQuality(enabled);
-    if (enabled) void applyVideoProfile(720, 30);
+    if (enabled) void applyLiveVideoProfile(720, 30);
+    else void applyLiveVideoProfile(resolutionRef.current, fpsRef.current);
   }
 
   useEffect(() => {

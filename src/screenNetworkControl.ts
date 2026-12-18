@@ -4,6 +4,15 @@ export type FrameRate = 15 | 30 | 45 | 60;
 export const MIN_BITRATE_MBPS = 0.5;
 export const MAX_BITRATE_MBPS = 20;
 export const P2P_TOTAL_UPLOAD_BUDGET_MBPS = 18;
+export const SCREEN_AUDIO_BITRATE_BPS = 128_000;
+export const SCREEN_VIDEO_START_BITRATE_KBPS = 1800;
+
+export const SCREEN_AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+  channelCount: 2
+};
 
 export const VIDEO_PRESETS: Record<Resolution, { width: number; height: number; bitrate: number }> = {
   360: { width: 640, height: 360, bitrate: 900_000 },
@@ -370,4 +379,90 @@ export function updateAdaptiveNetworkLevel(
   record.poorNetworkSamples = 0;
   record.healthyNetworkSamples = 0;
   return false;
+}
+
+/**
+ * Otimiza o SDP do compartilhamento de tela:
+ * 1. Na segunda seção m=audio (áudio do sistema), ativa Opus estéreo em 128 kb/s
+ *    sem alterar a primeira seção m=audio (voz do microfone).
+ * 2. Na seção m=video, define x-google-start-bitrate nos codecs de vídeo para evitar
+ *    que o estimador de banda inicial (300 kb/s padrão do Chromium) fique estrangulado
+ *    quando o áudio estéreo e o vídeo 1080p iniciam juntos no mesmo bundle.
+ */
+export function enhanceScreenMediaSdp(
+  sdp: string,
+  audioBitrateBps = SCREEN_AUDIO_BITRATE_BPS,
+  videoStartBitrateKbps = SCREEN_VIDEO_START_BITRATE_KBPS
+): string {
+  if (!sdp) return sdp;
+  const lineEnding = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const sections = sdp.split(/(?=^m=)/m);
+  let audioSectionIndex = 0;
+
+  const updated = sections.map(section => {
+    if (section.startsWith('m=audio')) {
+      const currentIndex = audioSectionIndex;
+      audioSectionIndex += 1;
+      if (currentIndex !== 1) return section;
+
+      const lines = section.split(lineEnding);
+      const rtpmapLine = lines.find(line => /^a=rtpmap:(\d+) opus\/48000\/2/i.test(line));
+      if (!rtpmapLine) return section;
+      const match = rtpmapLine.match(/^a=rtpmap:(\d+)/i);
+      if (!match) return section;
+
+      const payloadType = match[1];
+      const fmtpPrefix = `a=fmtp:${payloadType} `;
+      const fmtpIndex = lines.findIndex(line => line.startsWith(fmtpPrefix));
+      const buildParams = (raw: string) => {
+        const entries = new Map<string, string>();
+        for (const part of raw.split(';').map(item => item.trim()).filter(Boolean)) {
+          const separator = part.indexOf('=');
+          if (separator > 0) {
+            entries.set(part.slice(0, separator).trim().toLowerCase(), part.slice(separator + 1).trim());
+          }
+        }
+        entries.set('stereo', '1');
+        entries.set('sprop-stereo', '1');
+        entries.set('maxaveragebitrate', String(Math.max(32_000, Math.round(audioBitrateBps))));
+        return [...entries.entries()].map(([key, value]) => `${key}=${value}`).join(';');
+      };
+
+      if (fmtpIndex >= 0) {
+        lines[fmtpIndex] = `${fmtpPrefix}${buildParams(lines[fmtpIndex]!.slice(fmtpPrefix.length))}`;
+      } else {
+        const rtpmapIndex = lines.indexOf(rtpmapLine);
+        lines.splice(rtpmapIndex + 1, 0, `${fmtpPrefix}${buildParams('')}`);
+      }
+      return lines.join(lineEnding);
+    }
+
+    if (section.startsWith('m=video') && videoStartBitrateKbps > 0) {
+      const lines = section.split(lineEnding);
+      const startKbps = Math.max(500, Math.round(videoStartBitrateKbps));
+      const videoPayloadTypes = lines
+        .map(line => line.match(/^a=rtpmap:(\d+) (H264|VP8|VP9|AV1)\/90000/i)?.[1] ?? null)
+        .filter((pt): pt is string => Boolean(pt));
+
+      for (const payloadType of videoPayloadTypes) {
+        const fmtpPrefix = `a=fmtp:${payloadType} `;
+        const fmtpIndex = lines.findIndex(line => line.startsWith(fmtpPrefix));
+        if (fmtpIndex >= 0) {
+          if (!/x-google-start-bitrate=/i.test(lines[fmtpIndex]!)) {
+            lines[fmtpIndex] = `${lines[fmtpIndex]};x-google-start-bitrate=${startKbps}`;
+          }
+        } else {
+          const rtpmapIndex = lines.findIndex(line => line.startsWith(`a=rtpmap:${payloadType} `));
+          if (rtpmapIndex >= 0) {
+            lines.splice(rtpmapIndex + 1, 0, `${fmtpPrefix}x-google-start-bitrate=${startKbps}`);
+          }
+        }
+      }
+      return lines.join(lineEnding);
+    }
+
+    return section;
+  });
+
+  return updated.join('');
 }
