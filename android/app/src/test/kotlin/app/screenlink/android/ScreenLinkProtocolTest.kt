@@ -36,6 +36,23 @@ class ScreenLinkProtocolTest {
     }
 
     @Test
+    fun parseRoomEntryHandlesFullSharedInviteMessageAndLabeledCode() {
+        val invite = ScreenLinkProtocol.createPrivateInvite()
+        val url = ScreenLinkProtocol.inviteUrl(invite)
+        val sharedMessage = "Entre na minha chamada no ScreenLink (código: DC73A2)\n$url"
+
+        assertEquals(RoomEntry.Invite(invite), ScreenLinkProtocol.parseRoomEntry(sharedMessage))
+        assertEquals(
+            RoomEntry.Code("DC73A2"),
+            ScreenLinkProtocol.parseRoomEntry("Entre na minha chamada no ScreenLink (código: dc73a2)")
+        )
+        assertEquals(
+            RoomEntry.Code("K8M2P4"),
+            ScreenLinkProtocol.parseRoomEntry("Sala K8M2P4")
+        )
+    }
+
+    @Test
     fun websocketUrlConvertsHttpAndHttpsCorrectly() {
         assertEquals(
             "wss://screenlink-jgnx.onrender.com/ws",

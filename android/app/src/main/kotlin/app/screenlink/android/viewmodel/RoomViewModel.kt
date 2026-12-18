@@ -50,6 +50,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val supabaseRepo = SupabaseRepository(appContext)
     private val soundPlayer = CallSoundPlayer()
     private val initialAudioSettings = preferences.loadAudioSettings()
+    private val initialScreenSettings = preferences.loadScreenSettings()
 
     private val _uiState = MutableStateFlow(
         RoomUiState(
@@ -57,6 +58,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             profile = preferences.loadProfile(),
             savedOwnerSession = preferences.loadOwnedSession(),
             audioSettings = initialAudioSettings,
+            screenSettings = initialScreenSettings,
             friendsState = FriendsUiState(signedIn = supabaseRepo.isSignedIn)
         )
     )
@@ -149,6 +151,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             noiseSuppression = initialAudioSettings.noiseSuppression,
             autoGainControl = initialAudioSettings.autoGainControl
         )
+        webRtcManager.updateScreenSettings(initialScreenSettings)
         viewModelScope.launch {
             CallForegroundService.stopShareRequests.collect {
                 stopScreenShare()
@@ -404,8 +407,20 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun handleIncomingDeepLink(url: String?) {
         if (url.isNullOrBlank()) return
-        if (_uiState.value.session != null) return
         val entry = ScreenLinkProtocol.parseRoomEntry(url) ?: return
+        val activeSession = _uiState.value.session
+        if (activeSession != null) {
+            val sameRoom = when (entry) {
+                is RoomEntry.Invite -> entry.invite.roomId == activeSession.invite.roomId
+                is RoomEntry.Code -> entry.code.equals(activeSession.joinCode, ignoreCase = true)
+            }
+            if (!sameRoom) {
+                _uiState.update {
+                    it.copy(errorMessage = "Você já está em uma chamada. Saia desta sala para entrar no novo convite.")
+                }
+            }
+            return
+        }
         when (entry) {
             is RoomEntry.Invite -> joinWithInvite(entry.invite)
             is RoomEntry.Code -> joinWithCode(entry.code)
@@ -773,6 +788,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             manualBitrateMbps = manualBitrateMbps.coerceIn(0.5f, 20.0f),
             includeSystemAudio = includeSystemAudio
         )
+        preferences.saveScreenSettings(updated)
         _uiState.update { it.copy(screenSettings = updated) }
         webRtcManager.updateScreenSettings(updated)
     }

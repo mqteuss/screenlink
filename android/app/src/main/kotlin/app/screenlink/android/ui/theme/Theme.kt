@@ -1,8 +1,10 @@
 package app.screenlink.android.ui.theme
 
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 
 private val ScreenLinkDarkScheme = darkColorScheme(
     primary = ScreenLinkColors.PrimarySolid,
@@ -32,7 +34,11 @@ private val ScreenLinkDarkScheme = darkColorScheme(
 fun ScreenLinkTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = ScreenLinkDarkScheme,
-        typography = ScreenLinkTypography,
-        content = content
-    )
+        typography = ScreenLinkTypography
+    ) {
+        CompositionLocalProvider(
+            LocalContentColor provides ScreenLinkColors.TextPrimary,
+            content = content
+        )
+    }
 }

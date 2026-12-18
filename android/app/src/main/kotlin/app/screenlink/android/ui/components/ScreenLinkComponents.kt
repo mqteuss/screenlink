@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -422,10 +423,12 @@ fun AnimatedRoomCodePill(
         ) { isCopied ->
             if (isCopied) {
                 Text(
-                    text = "Código copiado",
+                    text = "Copiado",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Medium,
-                    color = ScreenLinkColors.TextPrimary
+                    color = ScreenLinkColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             } else {
                 Row(
@@ -435,14 +438,18 @@ fun AnimatedRoomCodePill(
                     Text(
                         text = "Sala",
                         style = MaterialTheme.typography.labelSmall,
-                        color = ScreenLinkColors.TextSecondary
+                        color = ScreenLinkColors.TextSecondary,
+                        maxLines = 1,
+                        softWrap = false
                     )
                     Text(
                         text = joinCode.ifBlank { "••••••" },
                         style = MaterialTheme.typography.labelLarge,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
-                        color = ScreenLinkColors.TextPrimary
+                        color = ScreenLinkColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -485,7 +492,7 @@ fun AnimatedActionPillButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .height(42.dp)
+            .heightIn(min = 44.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(bgColor)
             .border(
@@ -498,7 +505,7 @@ fun AnimatedActionPillButton(
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
@@ -621,10 +628,11 @@ fun <T> SegmentedOptionRow(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(34.dp)
+                    .heightIn(min = 38.dp)
                     .clip(RoundedCornerShape(7.dp))
                     .background(itemBg)
-                    .clickable(enabled = enabled) { onSelect(value) },
+                    .clickable(enabled = enabled) { onSelect(value) }
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
