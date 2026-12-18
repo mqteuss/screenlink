@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import {
   ADAPTIVE_NETWORK_PROFILES,
+  SCREEN_AUDIO_BITRATE_BPS,
+  SCREEN_AUDIO_CONSTRAINTS,
+  SCREEN_VIDEO_START_BITRATE_KBPS,
   adaptiveTargetBitrateMbps,
+  enhanceScreenMediaSdp,
   extractPeerNetworkMetrics,
   updateAdaptiveNetworkLevel
 } from '../src/screenNetworkControl.ts';
@@ -397,6 +401,62 @@ function makeVideoStats({
     );
   }
   assert.equal(cappedLink.networkLevel, 2);
+}
+
+// 9. Screen audio constraints & SDP enhancement (stereo 128k only on 2nd m=audio + video start bitrate)
+{
+  assert.deepEqual(SCREEN_AUDIO_CONSTRAINTS, {
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+    channelCount: 2
+  });
+  assert.equal(SCREEN_AUDIO_BITRATE_BPS, 128_000);
+  assert.equal(SCREEN_VIDEO_START_BITRATE_KBPS, 1800);
+
+  const sampleSdp = [
+    'v=0',
+    'o=- 1 2 IN IP4 127.0.0.1',
+    's=-',
+    't=0 0',
+    'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+    'a=rtpmap:111 opus/48000/2',
+    'a=fmtp:111 minptime=10;useinbandfec=1',
+    'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98',
+    'a=rtpmap:96 H264/90000',
+    'a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
+    'a=rtpmap:97 rtx/90000',
+    'a=fmtp:97 apt=96',
+    'a=rtpmap:98 VP8/90000',
+    'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+    'a=rtpmap:111 opus/48000/2',
+    'a=fmtp:111 minptime=10;useinbandfec=1',
+    ''
+  ].join('\r\n');
+
+  const enhanced = enhanceScreenMediaSdp(sampleSdp);
+  const sections = enhanced.split(/(?=^m=)/m);
+  const voiceAudio = sections.find(s => s.startsWith('m=audio'));
+  const screenVideo = sections.find(s => s.startsWith('m=video'));
+  const screenAudio = sections.filter(s => s.startsWith('m=audio'))[1];
+
+  // Voice m=audio (section 0) must stay untouched (no stereo=1)
+  assert.ok(voiceAudio && !voiceAudio.includes('stereo=1'));
+  assert.ok(voiceAudio.includes('a=fmtp:111 minptime=10;useinbandfec=1'));
+
+  // Screen m=audio (section 1) must have stereo=1, sprop-stereo=1, maxaveragebitrate=128000
+  assert.ok(screenAudio && screenAudio.includes('stereo=1'));
+  assert.ok(screenAudio.includes('sprop-stereo=1'));
+  assert.ok(screenAudio.includes('maxaveragebitrate=128000'));
+  assert.ok(screenAudio.includes('useinbandfec=1'));
+
+  // Video m=video must set x-google-start-bitrate=1800 on H264 and VP8, never on RTX
+  assert.ok(screenVideo && screenVideo.includes('a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;x-google-start-bitrate=1800'));
+  assert.ok(screenVideo.includes('a=fmtp:98 x-google-start-bitrate=1800'));
+  assert.ok(!screenVideo.includes('a=fmtp:97 apt=96;x-google-start-bitrate'));
+
+  // Idempotent if called twice
+  assert.equal(enhanceScreenMediaSdp(enhanced), enhanced);
 }
 
 console.log('ALL screenNetworkControl tests passed.');
