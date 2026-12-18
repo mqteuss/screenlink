@@ -75,7 +75,7 @@ export const TopBar = memo(function TopBar({
       <div className="topbar-left">
         <div className="topbar-brand">
           <BrandMark />
-          <strong>ScreenLink</strong>
+          <strong>{desktopApp ? (inCall ? 'Chamada' : 'Início') : 'ScreenLink'}</strong>
         </div>
       </div>
 
@@ -145,14 +145,18 @@ export const TopBar = memo(function TopBar({
                 <strong>
                   {!signalingConnected
                     ? 'Reconectando sinalização'
-                    : mediaLatency === null
-                      ? 'Medindo conexão'
-                      : `${latencyLabel} ms · ${packetLossLabel} perda`}
+                    : connectedPeerCount === 0
+                      ? 'Sala pronta'
+                      : mediaLatency === null
+                        ? 'Medindo conexão'
+                        : `${latencyLabel} ms · ${packetLossLabel} perda`}
                 </strong>
                 <small>
                   {!signalingConnected
                     ? `${connectedPeerCount} par${connectedPeerCount === 1 ? '' : 'es'} P2P preservado${connectedPeerCount === 1 ? '' : 's'}`
-                    : `${connectedPeerCount} par${connectedPeerCount === 1 ? '' : 'es'} WebRTC · ${turnAvailable ? 'relay disponível' : 'conexão direta'}`}
+                    : connectedPeerCount === 0
+                      ? `Aguardando participantes · ${turnAvailable ? 'relay disponível' : 'P2P direto'}`
+                      : `${connectedPeerCount} par${connectedPeerCount === 1 ? '' : 'es'} WebRTC · ${turnAvailable ? 'relay disponível' : 'conexão direta'}`}
                 </small>
               </span>
             </button>

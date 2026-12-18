@@ -105,8 +105,8 @@ export interface SettingsModalProps {
 
 const NAV_ITEMS: Array<{ id: SettingsTab; label: string; icon: IconName; subtitle: string }> = [
   { id: 'profile', label: 'Perfil e conta', icon: 'user', subtitle: 'Identidade local e conta de amigos' },
-  { id: 'audio', label: 'Áudio e voz', icon: 'microphone', subtitle: 'Dispositivos, volumes e tratamento' },
-  { id: 'video', label: 'Vídeo e sala', icon: 'screen', subtitle: 'Qualidade de tela, FPS e bitrate' },
+  { id: 'audio', label: 'Áudio e voz', icon: 'microphone', subtitle: 'Dispositivos, volumes e tratamento · salvo automaticamente' },
+  { id: 'video', label: 'Vídeo e sala', icon: 'screen', subtitle: 'Qualidade de tela, FPS e bitrate · salvo automaticamente' },
   { id: 'interface', label: 'Interface e app', icon: 'palette', subtitle: 'Aparência do chat, animações e atualizações' }
 ];
 
