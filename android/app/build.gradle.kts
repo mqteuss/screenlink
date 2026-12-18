@@ -1,8 +1,25 @@
+import org.gradle.api.GradleException
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
   alias(libs.plugins.kotlin.serialization)
 }
+
+fun signingProp(name: String): String? =
+  (project.findProperty(name) as String?)?.takeIf { it.isNotBlank() }
+    ?: System.getenv(name)?.takeIf { it.isNotBlank() }
+
+val releaseKeystorePath = signingProp("SCREENLINK_KEYSTORE_PATH")
+val releaseKeystorePassword = signingProp("SCREENLINK_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingProp("SCREENLINK_KEY_ALIAS")
+val releaseKeyPassword = signingProp("SCREENLINK_KEY_PASSWORD")
+val allowDebugReleaseSigning = signingProp("allowDebugReleaseSigning")?.equals("true", ignoreCase = true) == true
+val releaseKeystoreFile = releaseKeystorePath?.let { file(it) }?.takeIf { it.isFile }
+val hasReleaseSigning = releaseKeystoreFile != null
+  && !releaseKeystorePassword.isNullOrBlank()
+  && !releaseKeyAlias.isNullOrBlank()
+  && !releaseKeyPassword.isNullOrBlank()
 
 android {
   namespace = "app.screenlink.android"
@@ -18,10 +35,28 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
+  signingConfigs {
+    if (hasReleaseSigning) {
+      create("release") {
+        storeFile = releaseKeystoreFile
+        storePassword = releaseKeystorePassword
+        keyAlias = releaseKeyAlias
+        keyPassword = releaseKeyPassword
+        enableV1Signing = true
+        enableV2Signing = true
+        enableV3Signing = true
+      }
+    }
+  }
+
   buildTypes {
     release {
       isMinifyEnabled = false
-      signingConfig = signingConfigs.getByName("debug")
+      signingConfig = when {
+        hasReleaseSigning -> signingConfigs.getByName("release")
+        allowDebugReleaseSigning -> signingConfigs.getByName("debug")
+        else -> null
+      }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
@@ -50,6 +85,23 @@ android {
 
 kotlin {
   jvmToolchain(17)
+}
+
+gradle.taskGraph.whenReady {
+  val buildingRelease = allTasks.any { task ->
+    task.project == project && (
+      task.name.equals("assembleRelease", ignoreCase = true)
+        || task.name.equals("bundleRelease", ignoreCase = true)
+        || task.name.equals("packageRelease", ignoreCase = true)
+      )
+  }
+  if (buildingRelease && !hasReleaseSigning && !allowDebugReleaseSigning) {
+    throw GradleException(
+      "Assinatura de release obrigatória ausente. Configure SCREENLINK_KEYSTORE_PATH, " +
+        "SCREENLINK_KEYSTORE_PASSWORD, SCREENLINK_KEY_ALIAS e SCREENLINK_KEY_PASSWORD " +
+        "(ou passe -PallowDebugReleaseSigning=true apenas para testes locais)."
+    )
+  }
 }
 
 dependencies {

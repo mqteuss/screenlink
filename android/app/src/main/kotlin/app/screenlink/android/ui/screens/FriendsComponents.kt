@@ -22,17 +22,21 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -41,6 +45,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -96,26 +101,33 @@ fun FriendsSectionCard(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = "Amigos",
                 style = MaterialTheme.typography.titleMedium,
-                color = ScreenLinkColors.TextPrimary
+                color = ScreenLinkColors.TextPrimary,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             if (friendsState.signedIn) {
                 val onlineCount = friendsState.friends.count { it.online }
                 Text(
                     text = "$onlineCount online",
                     style = MaterialTheme.typography.labelSmall,
-                    color = ScreenLinkColors.TextTertiary
+                    color = ScreenLinkColors.TextTertiary,
+                    maxLines = 1,
+                    softWrap = false
                 )
             } else {
                 Text(
                     text = "Chame com 1 toque",
                     style = MaterialTheme.typography.labelSmall,
-                    color = ScreenLinkColors.TextTertiary
+                    color = ScreenLinkColors.TextTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -130,9 +142,10 @@ fun FriendsSectionCard(
                 onClick = onOpenAuth,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 48.dp),
                 shape = RoundedCornerShape(999.dp),
                 border = BorderStroke(1.dp, ScreenLinkColors.Border),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 colors = ButtonDefaults.outlinedButtonColors(
                     containerColor = ScreenLinkColors.SoftSurface,
                     contentColor = ScreenLinkColors.TextPrimary
@@ -149,91 +162,112 @@ fun FriendsSectionCard(
         friendsState.ownProfile?.let { own ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (copiedUsername) ScreenLinkColors.SurfaceElevatedSecondary else ScreenLinkColors.SurfaceTertiary)
-                        .border(1.dp, if (copiedUsername) ScreenLinkColors.BorderStrong else ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                        .clickable { onCopyUsername(own.username) }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Text(
-                        text = if (copiedUsername) "Copiado" else "@${own.username}",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontFamily = if (copiedUsername) FontFamily.Default else FontFamily.Monospace,
-                        color = ScreenLinkColors.TextPrimary
-                    )
-                    Icon(
-                        imageVector = if (copiedUsername) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        contentDescription = "Copiar @usuario",
-                        tint = ScreenLinkColors.TextSecondary,
-                        modifier = Modifier.size(13.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (copiedUsername) ScreenLinkColors.SurfaceElevatedSecondary else ScreenLinkColors.SurfaceTertiary)
+                            .border(1.dp, if (copiedUsername) ScreenLinkColors.BorderStrong else ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                            .clickable { onCopyUsername(own.username) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (copiedUsername) "Copiado" else "@${own.username}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = if (copiedUsername) FontFamily.Default else FontFamily.Monospace,
+                            color = ScreenLinkColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Icon(
+                            imageVector = if (copiedUsername) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = "Copiar @usuario",
+                            tint = ScreenLinkColors.TextSecondary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
                 }
-                Text(
-                    text = "Sair",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = ScreenLinkColors.TextTertiary,
+                Box(
                     modifier = Modifier
+                        .heightIn(min = 36.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { onSignOut() }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Sair",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ScreenLinkColors.TextTertiary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
 
-        // Add friend by @usuario
-        Row(
+        // Add friend by @usuario (full-width input with trailing action to avoid cramping at large font sizes)
+        OutlinedTextField(
+            value = addQuery,
+            onValueChange = { addQuery = it.take(25) },
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = addQuery,
-                onValueChange = { addQuery = it.take(25) },
-                modifier = Modifier.weight(1f),
-                placeholder = { Text("Adicionar por @usuario", color = ScreenLinkColors.TextTertiary) },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = {
-                    if (addQuery.isNotBlank()) {
-                        onSendFriendRequest(addQuery)
-                        addQuery = ""
-                    }
-                }),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = ScreenLinkColors.BorderStrong,
-                    unfocusedBorderColor = ScreenLinkColors.Border,
-                    focusedContainerColor = ScreenLinkColors.SurfaceTertiary,
-                    unfocusedContainerColor = ScreenLinkColors.SurfaceTertiary,
-                    cursorColor = ScreenLinkColors.PrimarySolid
+            placeholder = {
+                Text(
+                    "Adicionar por @usuario",
+                    color = ScreenLinkColors.TextTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+            },
+            leadingIcon = {
+                Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = ScreenLinkColors.TextSecondary, modifier = Modifier.size(19.dp))
+            },
+            trailingIcon = {
+                IconButton(
+                    onClick = {
+                        if (addQuery.isNotBlank()) {
+                            onSendFriendRequest(addQuery)
+                            addQuery = ""
+                        }
+                    },
+                    enabled = addQuery.isNotBlank()
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                        contentDescription = "Adicionar amigo",
+                        tint = if (addQuery.isNotBlank()) ScreenLinkColors.PrimarySolid else ScreenLinkColors.TextDisabled
+                    )
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = {
+                if (addQuery.isNotBlank()) {
+                    onSendFriendRequest(addQuery)
+                    addQuery = ""
+                }
+            }),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = ScreenLinkColors.BorderStrong,
+                unfocusedBorderColor = ScreenLinkColors.Border,
+                focusedContainerColor = ScreenLinkColors.SurfaceTertiary,
+                unfocusedContainerColor = ScreenLinkColors.SurfaceTertiary,
+                focusedTextColor = ScreenLinkColors.TextPrimary,
+                unfocusedTextColor = ScreenLinkColors.TextPrimary,
+                cursorColor = ScreenLinkColors.PrimarySolid
             )
-            Button(
-                onClick = {
-                    if (addQuery.isNotBlank()) {
-                        onSendFriendRequest(addQuery)
-                        addQuery = ""
-                    }
-                },
-                enabled = addQuery.isNotBlank(),
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                modifier = Modifier.height(50.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ScreenLinkColors.SurfaceElevated,
-                    contentColor = ScreenLinkColors.TextPrimary
-                )
-            ) {
-                Text("Adicionar", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-            }
-        }
+        )
 
         AnimatedVisibility(
             visible = friendsState.requestFeedback.isNotBlank(),
@@ -268,27 +302,48 @@ fun FriendsSectionCard(
                     ) {
                         AvatarBadge(req.profile.avatar, req.profile.displayName, size = 34.dp)
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(req.profile.displayName, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("@${req.profile.username}", style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
+                            Text(
+                                text = req.profile.displayName,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ScreenLinkColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "@${req.profile.username}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ScreenLinkColors.TextTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         Box(
                             modifier = Modifier
+                                .heightIn(min = 38.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(ScreenLinkColors.PrimarySolid)
                                 .clickable { onAcceptRequest(req.friendshipId) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text("Aceitar", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = ScreenLinkColors.PrimarySolidText)
+                            Text(
+                                text = "Aceitar",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ScreenLinkColors.PrimarySolidText,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                         Box(
                             modifier = Modifier
-                                .size(30.dp)
+                                .size(38.dp)
                                 .clip(CircleShape)
                                 .border(1.dp, ScreenLinkColors.Border, CircleShape)
                                 .clickable { onRemoveFriendship(req.friendshipId) },
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Recusar", tint = ScreenLinkColors.TextSecondary, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Rounded.Close, contentDescription = "Recusar", tint = ScreenLinkColors.TextSecondary, modifier = Modifier.size(16.dp))
                         }
                     }
                 }
@@ -328,7 +383,13 @@ fun FriendsSectionCard(
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(friend.profile.displayName, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                text = friend.profile.displayName,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ScreenLinkColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             Text(
                                 text = "@${friend.profile.username} · ${if (friend.online) "Online" else "Offline"}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -337,24 +398,34 @@ fun FriendsSectionCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        val primaryCta = friend.online && !invited
                         val btnBg by animateColorAsState(
-                            targetValue = if (invited) ScreenLinkColors.SurfaceElevated else ScreenLinkColors.PrimarySolid,
+                            targetValue = if (primaryCta) ScreenLinkColors.PrimarySolid else ScreenLinkColors.SurfaceElevated,
                             animationSpec = tween(180),
                             label = "inviteFriendBg"
                         )
-                        val btnFg = if (invited) ScreenLinkColors.TextSecondary else ScreenLinkColors.PrimarySolidText
+                        val btnFg = if (primaryCta) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.TextSecondary
                         Box(
                             modifier = Modifier
+                                .heightIn(min = 38.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(btnBg)
+                                .border(
+                                    width = if (primaryCta) 0.dp else 1.dp,
+                                    color = if (primaryCta) Color.Transparent else ScreenLinkColors.Border,
+                                    shape = RoundedCornerShape(999.dp)
+                                )
                                 .clickable(enabled = !invited) { onInviteFriend(friend.profile.id) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = if (invited) "Enviado" else if (inRoom) "Convidar" else "Chamar",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = btnFg
+                                color = btnFg,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -383,18 +454,37 @@ fun FriendsSectionCard(
                     ) {
                         AvatarBadge(req.profile.avatar, req.profile.displayName, size = 30.dp)
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(req.profile.displayName, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("@${req.profile.username} · Pendente", style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
+                            Text(
+                                text = req.profile.displayName,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ScreenLinkColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "@${req.profile.username} · Pendente",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ScreenLinkColors.TextTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        Text(
-                            text = "Cancelar",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ScreenLinkColors.TextSecondary,
+                        Box(
                             modifier = Modifier
+                                .heightIn(min = 36.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable { onRemoveFriendship(req.friendshipId) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Cancelar",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ScreenLinkColors.TextSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }
@@ -428,12 +518,14 @@ fun AuthBottomSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
                 text = if (isSignUp) "Criar conta" else "Entrar na conta",
-                style = MaterialTheme.typography.titleLarge
+                style = MaterialTheme.typography.titleLarge,
+                color = ScreenLinkColors.TextPrimary
             )
 
             Row(
@@ -450,20 +542,23 @@ fun AuthBottomSheet(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(34.dp)
+                            .heightIn(min = 38.dp)
                             .clip(RoundedCornerShape(7.dp))
                             .background(if (selected) ScreenLinkColors.SurfaceElevated else Color.Transparent)
                             .clickable {
                                 isSignUp = signupTab
                                 onClearMessages()
-                            },
+                            }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = title,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (selected) ScreenLinkColors.TextPrimary else ScreenLinkColors.TextSecondary
+                            color = if (selected) ScreenLinkColors.TextPrimary else ScreenLinkColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -483,6 +578,7 @@ fun AuthBottomSheet(
                     label = { Text("@usuario") },
                     placeholder = { Text("ex.: mateus.silva") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -490,6 +586,8 @@ fun AuthBottomSheet(
                         unfocusedBorderColor = ScreenLinkColors.Border,
                         focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
                         unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
+                        focusedTextColor = ScreenLinkColors.TextPrimary,
+                        unfocusedTextColor = ScreenLinkColors.TextPrimary,
                         cursorColor = ScreenLinkColors.PrimarySolid
                     )
                 )
@@ -508,9 +606,13 @@ fun AuthBottomSheet(
                     unfocusedBorderColor = ScreenLinkColors.Border,
                     focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
                     unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
+                    focusedTextColor = ScreenLinkColors.TextPrimary,
+                    unfocusedTextColor = ScreenLinkColors.TextPrimary,
                     cursorColor = ScreenLinkColors.PrimarySolid
                 )
             )
+
+            val canSubmit = !friendsState.authBusy && email.isNotBlank() && password.length >= 6 && (!isSignUp || username.length >= 3)
 
             OutlinedTextField(
                 value = password,
@@ -520,6 +622,12 @@ fun AuthBottomSheet(
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = {
+                    if (canSubmit) {
+                        if (isSignUp) onSignUp(email, password, username)
+                        else onSignIn(email, password)
+                    }
+                }),
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
@@ -527,6 +635,8 @@ fun AuthBottomSheet(
                     unfocusedBorderColor = ScreenLinkColors.Border,
                     focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
                     unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
+                    focusedTextColor = ScreenLinkColors.TextPrimary,
+                    unfocusedTextColor = ScreenLinkColors.TextPrimary,
                     cursorColor = ScreenLinkColors.PrimarySolid
                 )
             )
@@ -543,11 +653,12 @@ fun AuthBottomSheet(
                     if (isSignUp) onSignUp(email, password, username)
                     else onSignIn(email, password)
                 },
-                enabled = !friendsState.authBusy && email.isNotBlank() && password.length >= 6 && (!isSignUp || username.length >= 3),
+                enabled = canSubmit,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp),
+                    .heightIn(min = 48.dp),
                 shape = RoundedCornerShape(999.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = ScreenLinkColors.PrimarySolid,
                     contentColor = ScreenLinkColors.PrimarySolidText
@@ -582,59 +693,83 @@ fun IncomingInviteOverlay(
         if (invite != null) {
             val senderName = invite.senderProfile?.displayName ?: "Um amigo"
             val handle = invite.senderProfile?.username?.let { "@$it" }.orEmpty()
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(ScreenLinkColors.SurfaceElevated)
                     .border(1.dp, ScreenLinkColors.BorderStrong, RoundedCornerShape(16.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                AvatarBadge(
-                    avatarId = invite.senderProfile?.avatar ?: "orbit",
-                    name = senderName,
-                    size = 38.dp,
-                    isActive = true
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (handle.isNotBlank()) "$senderName · $handle" else senderName,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = ScreenLinkColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Convidou você para uma chamada",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ScreenLinkColors.TextSecondary
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .border(1.dp, ScreenLinkColors.Border, CircleShape)
-                        .clickable { onDecline(invite) },
-                    contentAlignment = Alignment.Center
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Recusar", tint = ScreenLinkColors.TextSecondary, modifier = Modifier.size(16.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(ScreenLinkColors.PrimarySolid)
-                        .clickable { onAccept(invite) }
-                        .padding(horizontal = 14.dp, vertical = 7.dp)
-                ) {
-                    Text(
-                        text = "Entrar",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = ScreenLinkColors.PrimarySolidText
+                    AvatarBadge(
+                        avatarId = invite.senderProfile?.avatar ?: "orbit",
+                        name = senderName,
+                        size = 38.dp,
+                        isActive = true
                     )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (handle.isNotBlank()) "$senderName · $handle" else senderName,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ScreenLinkColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Convidou você para uma chamada",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ScreenLinkColors.TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 40.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                            .clickable { onDecline(invite) }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Recusar",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ScreenLinkColors.TextSecondary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 40.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(ScreenLinkColors.PrimarySolid)
+                            .clickable { onAccept(invite) }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Entrar",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ScreenLinkColors.PrimarySolidText,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
         }

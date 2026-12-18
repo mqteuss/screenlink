@@ -5,6 +5,9 @@ import app.screenlink.android.model.AudioSettings
 import app.screenlink.android.model.OwnedRoomSession
 import app.screenlink.android.model.RoomInvite
 import app.screenlink.android.model.RoomProfile
+import app.screenlink.android.model.ScreenShareSettings
+import app.screenlink.android.model.VideoFps
+import app.screenlink.android.model.VideoResolution
 import app.screenlink.android.protocol.ScreenLinkProtocol
 
 class ProfilePreferences(context: Context) {
@@ -91,6 +94,33 @@ class ProfilePreferences(context: Context) {
             .apply()
     }
 
+    fun loadScreenSettings(): ScreenShareSettings {
+        val savedResHeight = prefs.getInt(KEY_VIDEO_RESOLUTION, VideoResolution.P720.height)
+        val savedFpsValue = prefs.getInt(KEY_VIDEO_FPS, VideoFps.FPS30.value)
+        val resolution = VideoResolution.entries.firstOrNull { it.height == savedResHeight } ?: VideoResolution.P720
+        val fps = VideoFps.entries.firstOrNull { it.value == savedFpsValue } ?: VideoFps.FPS30
+        val manualMbps = prefs.getFloat(KEY_VIDEO_MANUAL_MBPS, 4.0f).coerceIn(0.5f, 20.0f)
+        return ScreenShareSettings(
+            automaticQuality = prefs.getBoolean(KEY_VIDEO_AUTO_QUALITY, true),
+            resolution = resolution,
+            fps = fps,
+            adaptiveBitrate = prefs.getBoolean(KEY_VIDEO_ADAPTIVE_BITRATE, true),
+            manualBitrateMbps = manualMbps,
+            includeSystemAudio = prefs.getBoolean(KEY_VIDEO_SYSTEM_AUDIO, true)
+        )
+    }
+
+    fun saveScreenSettings(settings: ScreenShareSettings) {
+        prefs.edit()
+            .putBoolean(KEY_VIDEO_AUTO_QUALITY, settings.automaticQuality)
+            .putInt(KEY_VIDEO_RESOLUTION, settings.resolution.height)
+            .putInt(KEY_VIDEO_FPS, settings.fps.value)
+            .putBoolean(KEY_VIDEO_ADAPTIVE_BITRATE, settings.adaptiveBitrate)
+            .putFloat(KEY_VIDEO_MANUAL_MBPS, settings.manualBitrateMbps.coerceIn(0.5f, 20.0f))
+            .putBoolean(KEY_VIDEO_SYSTEM_AUDIO, settings.includeSystemAudio)
+            .apply()
+    }
+
     private companion object {
         const val PREFS_NAME = "screenlink_android_prefs"
         const val KEY_NAME = "profile_name"
@@ -108,5 +138,11 @@ class ProfilePreferences(context: Context) {
         const val KEY_AUDIO_AGC = "audio_auto_gain"
         const val KEY_INTERFACE_SOUNDS = "audio_interface_sounds"
         const val KEY_KEEP_AWAKE = "keep_screen_awake"
+        const val KEY_VIDEO_AUTO_QUALITY = "video_auto_quality"
+        const val KEY_VIDEO_RESOLUTION = "video_resolution"
+        const val KEY_VIDEO_FPS = "video_fps"
+        const val KEY_VIDEO_ADAPTIVE_BITRATE = "video_adaptive_bitrate"
+        const val KEY_VIDEO_MANUAL_MBPS = "video_manual_mbps"
+        const val KEY_VIDEO_SYSTEM_AUDIO = "video_system_audio"
     }
 }

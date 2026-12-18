@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -32,6 +33,7 @@ import app.screenlink.android.model.RoomMode
 import app.screenlink.android.ui.screens.IncomingInviteOverlay
 import app.screenlink.android.ui.screens.LandingScreen
 import app.screenlink.android.ui.screens.RoomScreen
+import app.screenlink.android.ui.theme.ScreenLinkColors
 import app.screenlink.android.ui.theme.ScreenLinkTheme
 import app.screenlink.android.viewmodel.RoomViewModel
 
@@ -93,7 +95,12 @@ class MainActivity : ComponentActivity() {
                     applyFullscreenBars(state.isFullscreen)
                 }
 
-                Box(modifier = Modifier.fillMaxSize()) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = ScreenLinkColors.Surface,
+                    contentColor = ScreenLinkColors.TextPrimary
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
                     if (state.mode == RoomMode.LANDING) {
                         LandingScreen(
                             state = state,
@@ -188,6 +195,7 @@ class MainActivity : ComponentActivity() {
                         onDecline = { viewModel.declineIncomingInvite(it) },
                         modifier = Modifier.align(Alignment.TopCenter)
                     )
+                    }
                 }
             }
         }

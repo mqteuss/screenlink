@@ -21,20 +21,29 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -100,9 +109,11 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.screenlink.android.model.ChatDelivery
@@ -138,7 +149,7 @@ private data class ScreenTileItem(
 
 private val URL_REGEX = Regex("https?://[^\\s<>\"']+", RegexOption.IGNORE_CASE)
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun RoomScreen(
     state: RoomUiState,
@@ -328,7 +339,8 @@ fun RoomScreen(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .padding(horizontal = 28.dp),
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 24.dp, vertical = 20.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.Center
                                     ) {
@@ -362,30 +374,48 @@ fun RoomScreen(
                                             textAlign = TextAlign.Center
                                         )
                                         Spacer(Modifier.height(20.dp))
-                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
                                             if (screenTiles.size > 1) {
                                                 OutlinedButton(
                                                     onClick = { onFocusScreen(null) },
+                                                    modifier = Modifier.heightIn(min = 46.dp),
                                                     shape = RoundedCornerShape(999.dp),
-                                                    border = BorderStroke(1.dp, ScreenLinkColors.Border)
+                                                    border = BorderStroke(1.dp, ScreenLinkColors.Border),
+                                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
                                                 ) {
                                                     Icon(Icons.Rounded.GridView, null, tint = ScreenLinkColors.TextPrimary, modifier = Modifier.size(16.dp))
                                                     Spacer(Modifier.width(6.dp))
-                                                    Text("Ver outras telas", color = ScreenLinkColors.TextPrimary)
+                                                    Text(
+                                                        text = "Ver outras telas",
+                                                        color = ScreenLinkColors.TextPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
                                                 }
                                             }
                                             Button(
                                                 onClick = onToggleScreenShare,
+                                                modifier = Modifier.heightIn(min = 46.dp),
                                                 shape = RoundedCornerShape(999.dp),
                                                 colors = ButtonDefaults.buttonColors(
                                                     containerColor = ScreenLinkColors.SurfaceElevated,
                                                     contentColor = ScreenLinkColors.TextPrimary
                                                 ),
-                                                border = BorderStroke(1.dp, ScreenLinkColors.BorderStrong)
+                                                border = BorderStroke(1.dp, ScreenLinkColors.BorderStrong),
+                                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
                                             ) {
                                                 Icon(Icons.AutoMirrored.Rounded.StopScreenShare, null, modifier = Modifier.size(17.dp))
                                                 Spacer(Modifier.width(8.dp))
-                                                Text("Parar compartilhamento", fontWeight = FontWeight.Medium)
+                                                Text(
+                                                    text = "Parar compartilhamento",
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
                                             }
                                         }
                                     }
@@ -397,95 +427,112 @@ fun RoomScreen(
                                         scaleFill = videoFillMode,
                                         modifier = Modifier.fillMaxSize()
                                     )
+                                    // Unified top HUD row so left title pill and right controls never overlap
                                     androidx.compose.animation.AnimatedVisibility(
                                         visible = !state.isFullscreen || fullscreenHudVisible,
                                         enter = fadeIn(tween(180)),
                                         exit = fadeOut(tween(150)),
                                         modifier = Modifier
-                                            .align(Alignment.TopStart)
+                                            .align(Alignment.TopCenter)
+                                            .fillMaxWidth()
                                             .then(if (state.isFullscreen) Modifier.statusBarsPadding() else Modifier)
-                                            .padding(12.dp)
+                                            .padding(horizontal = 12.dp, vertical = 10.dp)
                                     ) {
                                         Row(
+                                            modifier = Modifier.fillMaxWidth(),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Box(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(999.dp))
-                                                    .background(Color(0xB3131313))
-                                                    .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                                modifier = Modifier.weight(1f),
+                                                contentAlignment = Alignment.CenterStart
                                             ) {
-                                                Text(
-                                                    text = "Tela de ${focused.participant.name}",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = ScreenLinkColors.TextPrimary
-                                                )
-                                            }
-                                            if (screenTiles.size > 1) {
                                                 Box(
                                                     modifier = Modifier
+                                                        .heightIn(min = 36.dp)
                                                         .clip(RoundedCornerShape(999.dp))
-                                                        .background(Color(0xB3131313))
+                                                        .background(Color(0xC2131313))
                                                         .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                                                        .clickable { onFocusScreen(null) }
-                                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    contentAlignment = Alignment.CenterStart
                                                 ) {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                    ) {
-                                                        Icon(Icons.Rounded.GridView, null, tint = Color.White, modifier = Modifier.size(14.dp))
-                                                        Text("Todas", style = MaterialTheme.typography.labelSmall, color = Color.White)
-                                                    }
+                                                    Text(
+                                                        text = "Tela de ${focused.participant.name}",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = ScreenLinkColors.TextPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
                                                 }
                                             }
-                                        }
-                                    }
 
-                                    androidx.compose.animation.AnimatedVisibility(
-                                        visible = !state.isFullscreen || fullscreenHudVisible,
-                                        enter = fadeIn(tween(180)),
-                                        exit = fadeOut(tween(150)),
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .then(if (state.isFullscreen) Modifier.statusBarsPadding() else Modifier)
-                                            .padding(12.dp)
-                                    ) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(999.dp))
-                                                    .background(Color(0xB3131313))
-                                                    .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                                                    .clickable { videoFillMode = !videoFillMode }
-                                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
-                                                Text(
-                                                    text = if (videoFillMode) "Ajustar" else "Preencher",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = Color.White
-                                                )
-                                            }
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(34.dp)
-                                                    .clip(CircleShape)
-                                                    .background(Color(0xB3131313))
-                                                    .border(1.dp, ScreenLinkColors.Border, CircleShape)
-                                                    .clickable {
-                                                        fullscreenHudVisible = true
-                                                        onToggleFullscreen()
-                                                    },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (state.isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
-                                                    contentDescription = if (state.isFullscreen) "Sair da tela cheia" else "Tela cheia",
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
+                                                if (screenTiles.size > 1) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .heightIn(min = 36.dp)
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .background(Color(0xC2131313))
+                                                            .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                                                            .clickable { onFocusScreen(null) }
+                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                        ) {
+                                                            Icon(Icons.Rounded.GridView, null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                                            Text(
+                                                                text = "Todas",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = Color.White,
+                                                                maxLines = 1,
+                                                                softWrap = false
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .heightIn(min = 36.dp)
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(Color(0xC2131313))
+                                                        .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                                                        .clickable { videoFillMode = !videoFillMode }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = if (videoFillMode) "Ajustar" else "Preencher",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = Color.White,
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(40.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(0xC2131313))
+                                                        .border(1.dp, ScreenLinkColors.Border, CircleShape)
+                                                        .clickable {
+                                                            fullscreenHudVisible = true
+                                                            onToggleFullscreen()
+                                                        },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (state.isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                                                        contentDescription = if (state.isFullscreen) "Sair da tela cheia" else "Tela cheia",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -558,7 +605,8 @@ fun RoomScreen(
                             EmptyStageContent(
                                 state = state,
                                 onToggleScreenShare = onToggleScreenShare,
-                                onCopyCode = onCopyCode
+                                onCopyCode = onCopyCode,
+                                onOpenControls = { controlsOpen = true }
                             )
                         }
                     }
@@ -756,7 +804,7 @@ private fun RoomTopBar(
         state.mode != RoomMode.CONNECTED -> "Conectando"
         !state.signalingConnected -> "Reconectando"
         state.telemetry.rttMs != null -> "${state.telemetry.rttMs} ms"
-        state.connectedPeerCount > 0 -> "Conectado"
+        state.connectedPeerCount > 0 -> "${state.connectedParticipants.size} na sala"
         state.remoteParticipants.isNotEmpty() -> "Conectando…"
         else -> "Ao vivo"
     }
@@ -765,15 +813,20 @@ private fun RoomTopBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(ScreenLinkColors.SurfaceSecondary)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        AnimatedRoomCodePill(
-            joinCode = state.joinCode,
-            copied = state.copiedFeedback == "code",
-            onClick = { if (state.joinCode.isNotBlank()) onCopyCode(state.joinCode) }
-        )
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            AnimatedRoomCodePill(
+                joinCode = state.joinCode,
+                copied = state.copiedFeedback == "code",
+                onClick = { if (state.joinCode.isNotBlank()) onCopyCode(state.joinCode) }
+            )
+        }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -781,6 +834,7 @@ private fun RoomTopBar(
         ) {
             Row(
                 modifier = Modifier
+                    .heightIn(min = 36.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(ScreenLinkColors.Surface)
                     .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(999.dp))
@@ -798,14 +852,17 @@ private fun RoomTopBar(
                 Text(
                     text = statusLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    color = ScreenLinkColors.TextSecondary
+                    color = ScreenLinkColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    softWrap = false
                 )
             }
 
             IconButton(
                 onClick = onShareInvite,
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(40.dp)
                     .clip(CircleShape)
                     .background(ScreenLinkColors.SoftSurface)
             ) {
@@ -813,18 +870,20 @@ private fun RoomTopBar(
                     imageVector = Icons.Rounded.Share,
                     contentDescription = "Compartilhar convite",
                     tint = ScreenLinkColors.TextPrimary,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmptyStageContent(
     state: RoomUiState,
     onToggleScreenShare: () -> Unit,
-    onCopyCode: (String) -> Unit
+    onCopyCode: (String) -> Unit,
+    onOpenControls: () -> Unit
 ) {
     val count = state.connectedParticipants.size
     val shareInteraction = remember { MutableInteractionSource() }
@@ -838,24 +897,27 @@ private fun EmptyStageContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         if (state.connectedParticipants.isNotEmpty()) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                for (participant in state.connectedParticipants.take(4)) {
+                for (participant in state.connectedParticipants.take(6)) {
                     Column(
+                        modifier = Modifier.widthIn(min = 64.dp, max = 88.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         AvatarBadge(
                             avatarId = participant.avatar,
                             name = participant.name,
-                            size = 62.dp,
+                            size = 58.dp,
                             isLeader = participant.id == state.leaderId,
                             isActive = participant.microphoneEnabled || participant.sharing
                         )
@@ -878,37 +940,67 @@ private fun EmptyStageContent(
             Text(
                 text = "Chamada em andamento",
                 style = MaterialTheme.typography.titleLarge,
-                color = ScreenLinkColors.TextPrimary
+                color = ScreenLinkColors.TextPrimary,
+                textAlign = TextAlign.Center
             )
             Text(
                 text = if (count == 1) "Só você na sala" else "$count pessoas na chamada",
                 style = MaterialTheme.typography.bodyMedium,
-                color = ScreenLinkColors.TextSecondary
+                color = ScreenLinkColors.TextSecondary,
+                textAlign = TextAlign.Center
             )
         }
 
-        Button(
-            onClick = onToggleScreenShare,
-            enabled = !state.screenSharePending,
-            interactionSource = shareInteraction,
-            modifier = Modifier.graphicsLayer {
-                scaleX = shareScale
-                scaleY = shareScale
-            },
-            shape = RoundedCornerShape(999.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = ScreenLinkColors.PrimarySolid,
-                contentColor = ScreenLinkColors.PrimarySolidText
-            ),
-            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(Icons.AutoMirrored.Rounded.ScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (state.screenSharePending) "Preparando…" else "Compartilhar tela",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold
-            )
+            Button(
+                onClick = onToggleScreenShare,
+                enabled = !state.screenSharePending,
+                interactionSource = shareInteraction,
+                modifier = Modifier
+                    .heightIn(min = 46.dp)
+                    .graphicsLayer {
+                        scaleX = shareScale
+                        scaleY = shareScale
+                    },
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ScreenLinkColors.PrimarySolid,
+                    contentColor = ScreenLinkColors.PrimarySolidText
+                ),
+                contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp)
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (state.screenSharePending) "Preparando…" else "Compartilhar tela",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (state.remoteParticipants.isEmpty()) {
+                OutlinedButton(
+                    onClick = onOpenControls,
+                    modifier = Modifier.heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, ScreenLinkColors.Border),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp)
+                ) {
+                    Text(
+                        text = "Convidar amigos",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ScreenLinkColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
 
         if (state.joinCode.isNotBlank() && state.remoteParticipants.isEmpty()) {
@@ -937,31 +1029,38 @@ private fun CallDock(
     onOpenControls: () -> Unit,
     onHangupClick: () -> Unit
 ) {
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
+        val (buttonSize, spacing, innerHorizontalPadding) = when {
+            maxWidth < 330.dp -> Triple(38.dp, 4.dp, 5.dp)
+            maxWidth < 366.dp -> Triple(41.dp, 5.dp, 6.dp)
+            else -> Triple(44.dp, 6.dp, 7.dp)
+        }
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(999.dp))
                 .background(ScreenLinkColors.SurfaceElevated)
                 .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                .padding(horizontal = 7.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(horizontal = innerHorizontalPadding, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(spacing),
             verticalAlignment = Alignment.CenterVertically
         ) {
             DockIconButton(
                 icon = if (state.playbackMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                 label = if (state.playbackMuted) "Ouvir chamada" else "Silenciar chamada",
                 active = !state.playbackMuted,
+                buttonSize = buttonSize,
                 onClick = onTogglePlaybackMute
             )
             DockIconButton(
                 icon = if (state.microphoneEnabled) Icons.Rounded.Mic else Icons.Rounded.MicOff,
                 label = if (state.microphoneEnabled) "Silenciar microfone" else "Ativar microfone",
                 active = state.microphoneEnabled,
+                buttonSize = buttonSize,
                 onClick = onToggleMicrophone
             )
             DockIconButton(
@@ -969,6 +1068,7 @@ private fun CallDock(
                 label = if (state.sharingScreen) "Parar compartilhamento" else "Compartilhar tela",
                 active = state.sharingScreen,
                 enabled = !state.screenSharePending,
+                buttonSize = buttonSize,
                 onClick = onToggleScreenShare
             )
             Box {
@@ -976,6 +1076,7 @@ private fun CallDock(
                     icon = Icons.Rounded.ChatBubbleOutline,
                     label = "Chat",
                     active = chatOpen,
+                    buttonSize = buttonSize,
                     onClick = onOpenChat
                 )
                 androidx.compose.animation.AnimatedVisibility(
@@ -986,17 +1087,21 @@ private fun CallDock(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
+                            .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                            .clip(RoundedCornerShape(999.dp))
                             .background(ScreenLinkColors.PrimarySolid)
-                            .border(1.5.dp, ScreenLinkColors.SurfaceElevated, CircleShape),
+                            .border(1.5.dp, ScreenLinkColors.SurfaceElevated, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (state.unreadMessages >= 99) "99" else state.unreadMessages.toString(),
+                            text = if (state.unreadMessages >= 99) "99+" else state.unreadMessages.toString(),
                             color = ScreenLinkColors.PrimarySolidText,
                             fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold
+                            lineHeight = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -1005,12 +1110,14 @@ private fun CallDock(
                 icon = Icons.Rounded.GraphicEq,
                 label = "Ajustes de áudio",
                 active = audioOpen,
+                buttonSize = buttonSize,
                 onClick = onOpenAudio
             )
             DockIconButton(
                 icon = Icons.Rounded.MoreHoriz,
                 label = "Controles da sala",
                 active = controlsOpen,
+                buttonSize = buttonSize,
                 onClick = onOpenControls
             )
             DockIconButton(
@@ -1018,6 +1125,7 @@ private fun CallDock(
                 label = "Sair da chamada",
                 active = false,
                 danger = true,
+                buttonSize = buttonSize,
                 onClick = onHangupClick
             )
         }
@@ -1031,6 +1139,7 @@ private fun DockIconButton(
     active: Boolean,
     danger: Boolean = false,
     enabled: Boolean = true,
+    buttonSize: Dp = 42.dp,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -1062,7 +1171,7 @@ private fun DockIconButton(
 
     Box(
         modifier = Modifier
-            .size(42.dp)
+            .size(buttonSize)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
@@ -1454,7 +1563,8 @@ private fun ChatBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(520.dp)
+                .fillMaxHeight(0.78f)
+                .heightIn(min = 240.dp)
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(horizontal = 16.dp)
@@ -1571,23 +1681,36 @@ private fun ChatBottomSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val sendEnabled = canSend && draft.isNotBlank()
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it.take(1_000) },
                     modifier = Modifier.weight(1f),
                     enabled = canSend,
-                    placeholder = { Text("Escrever mensagem…", color = ScreenLinkColors.TextTertiary) },
+                    placeholder = {
+                        Text(
+                            "Escrever mensagem…",
+                            color = ScreenLinkColors.TextTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     singleLine = true,
                     shape = RoundedCornerShape(999.dp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = {
+                        if (sendEnabled && onSend(draft)) draft = ""
+                    }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = ScreenLinkColors.BorderStrong,
                         unfocusedBorderColor = ScreenLinkColors.Border,
                         focusedContainerColor = ScreenLinkColors.SurfaceTertiary,
                         unfocusedContainerColor = ScreenLinkColors.SurfaceTertiary,
+                        focusedTextColor = ScreenLinkColors.TextPrimary,
+                        unfocusedTextColor = ScreenLinkColors.TextPrimary,
                         cursorColor = ScreenLinkColors.PrimarySolid
                     )
                 )
-                val sendEnabled = canSend && draft.isNotBlank()
                 val sendBg by animateColorAsState(
                     targetValue = if (sendEnabled) ScreenLinkColors.PrimarySolid else ScreenLinkColors.SoftSurface,
                     animationSpec = tween(160),
@@ -1753,14 +1876,23 @@ private fun ControlsBottomSheet(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Qualidade do vídeo", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "Qualidade do vídeo",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = ScreenLinkColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     Text(
                         text = "${activeRes.label} · ${activeFps.value} FPS",
                         style = MaterialTheme.typography.labelMedium,
-                        color = ScreenLinkColors.TextSecondary
+                        color = ScreenLinkColors.TextSecondary,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
 
@@ -1771,8 +1903,8 @@ private fun ControlsBottomSheet(
                     onCheckedChange = { enabled ->
                         onUpdateQuality(
                             enabled,
-                            if (enabled) VideoResolution.P720 else settings.resolution,
-                            if (enabled) VideoFps.FPS30 else settings.fps,
+                            settings.resolution,
+                            settings.fps,
                             settings.adaptiveBitrate,
                             settings.manualBitrateMbps
                         )
@@ -2019,16 +2151,18 @@ private fun LeaveRoomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("Sair da chamada", style = MaterialTheme.typography.titleLarge)
+            Text("Sair da chamada", style = MaterialTheme.typography.titleLarge, color = ScreenLinkColors.TextPrimary)
             Button(
                 onClick = onLeave,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp),
+                    .heightIn(min = 48.dp),
                 shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = ScreenLinkColors.SoftSurface,
                     contentColor = ScreenLinkColors.TextPrimary
@@ -2041,8 +2175,9 @@ private fun LeaveRoomSheet(
                     onClick = onCloseForAll,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ScreenLinkColors.AccentRed,
                         contentColor = Color.White

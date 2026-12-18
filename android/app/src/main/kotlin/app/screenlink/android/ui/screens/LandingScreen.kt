@@ -18,12 +18,15 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -130,7 +133,7 @@ fun LandingScreen(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -141,36 +144,44 @@ fun LandingScreen(
                     text = "ScreenLink",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
-                    color = ScreenLinkColors.TextPrimary
+                    color = ScreenLinkColors.TextPrimary,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(ScreenLinkColors.SurfaceSecondary)
-                    .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                    .clickable { profileSheetOpen = true }
-                    .padding(start = 6.dp, end = 12.dp, top = 5.dp, bottom = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterEnd
             ) {
-                AvatarBadge(
-                    avatarId = state.profile.avatar,
-                    name = state.profile.name,
-                    size = 24.dp
-                )
-                Text(
-                    text = state.profile.name,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = ScreenLinkColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(ScreenLinkColors.SurfaceSecondary)
+                        .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                        .clickable { profileSheetOpen = true }
+                        .padding(start = 6.dp, end = 12.dp, top = 5.dp, bottom = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AvatarBadge(
+                        avatarId = state.profile.avatar,
+                        name = state.profile.name,
+                        size = 24.dp
+                    )
+                    Text(
+                        text = state.profile.name,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ScreenLinkColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Clean Consumer Hero
         Column(
@@ -201,7 +212,7 @@ fun LandingScreen(
                 interactionSource = primaryInteraction,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp)
+                    .heightIn(min = 50.dp)
                     .graphicsLayer {
                         scaleX = primaryScale
                         scaleY = primaryScale
@@ -211,7 +222,7 @@ fun LandingScreen(
                     containerColor = ScreenLinkColors.PrimarySolid,
                     contentColor = ScreenLinkColors.PrimarySolidText
                 ),
-                contentPadding = PaddingValues(horizontal = 20.dp)
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
             ) {
                 Icon(Icons.Rounded.Groups, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
@@ -227,9 +238,10 @@ fun LandingScreen(
                     onClick = onResumeRoom,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(46.dp),
+                        .heightIn(min = 48.dp),
                     shape = RoundedCornerShape(999.dp),
                     border = BorderStroke(1.dp, ScreenLinkColors.Border),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = ScreenLinkColors.SoftSurface,
                         contentColor = ScreenLinkColors.TextPrimary
@@ -252,18 +264,14 @@ fun LandingScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = "Entrar em uma chamada",
                     style = MaterialTheme.typography.titleMedium,
                     color = ScreenLinkColors.TextPrimary
                 )
                 Text(
-                    text = "Código ou link",
+                    text = "Código ou link de convite",
                     style = MaterialTheme.typography.labelSmall,
                     color = ScreenLinkColors.TextTertiary
                 )
@@ -278,8 +286,10 @@ fun LandingScreen(
                 modifier = Modifier.fillMaxWidth(),
                 placeholder = {
                     Text(
-                        "Cole o código da sala ou link",
-                        color = ScreenLinkColors.TextTertiary
+                        "Código ou link da sala",
+                        color = ScreenLinkColors.TextTertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 },
                 leadingIcon = {
@@ -371,7 +381,7 @@ fun LandingScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ProfileSheet(
     profile: RoomProfile,
@@ -404,14 +414,16 @@ fun ProfileSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text("Seu perfil", style = MaterialTheme.typography.titleLarge)
+            Text("Seu perfil", style = MaterialTheme.typography.titleLarge, color = ScreenLinkColors.TextPrimary)
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 for (preset in AVATAR_PRESETS) {
                     val selected = preset.id == avatar
@@ -460,6 +472,8 @@ fun ProfileSheet(
                     focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
                     unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
                     focusedLabelColor = ScreenLinkColors.TextSecondary,
+                    focusedTextColor = ScreenLinkColors.TextPrimary,
+                    unfocusedTextColor = ScreenLinkColors.TextPrimary,
                     cursorColor = ScreenLinkColors.PrimarySolid
                 )
             )
@@ -477,6 +491,8 @@ fun ProfileSheet(
                     focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
                     unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
                     focusedLabelColor = ScreenLinkColors.TextSecondary,
+                    focusedTextColor = ScreenLinkColors.TextPrimary,
+                    unfocusedTextColor = ScreenLinkColors.TextPrimary,
                     cursorColor = ScreenLinkColors.PrimarySolid
                 )
             )
@@ -525,6 +541,8 @@ fun ProfileSheet(
                                 focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
                                 unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
                                 focusedLabelColor = ScreenLinkColors.TextSecondary,
+                                focusedTextColor = ScreenLinkColors.TextPrimary,
+                                unfocusedTextColor = ScreenLinkColors.TextPrimary,
                                 cursorColor = ScreenLinkColors.PrimarySolid
                             )
                         )
@@ -538,22 +556,26 @@ fun ProfileSheet(
             ) {
                 OutlinedButton(
                     onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
                     shape = RoundedCornerShape(999.dp),
                     border = BorderStroke(1.dp, ScreenLinkColors.Border)
                 ) {
-                    Text("Cancelar", color = ScreenLinkColors.TextPrimary)
+                    Text("Cancelar", color = ScreenLinkColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Button(
                     onClick = { onSave(name, avatar, status, if (showAdvancedServer) server else null) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ScreenLinkColors.PrimarySolid,
                         contentColor = ScreenLinkColors.PrimarySolidText
                     )
                 ) {
-                    Text("Salvar", fontWeight = FontWeight.SemiBold)
+                    Text("Salvar", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Spacer(Modifier.height(12.dp))

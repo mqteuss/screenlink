@@ -91,6 +91,8 @@ object ScreenLinkProtocol {
     private val ROOM_ID_REGEX = Regex("^[A-Za-z0-9_-]{12,64}$")
     private val TOKEN_REGEX = Regex("^[A-Za-z0-9_-]{32,128}$")
     private val SHORT_CODE_REGEX = Regex("^[A-Z2-9]{6,8}$")
+    private val EMBEDDED_URL_REGEX = Regex("https?://[^\\s<>\"'\\)\\]]+", RegexOption.IGNORE_CASE)
+    private val EMBEDDED_CODE_REGEX = Regex("(?:c[oó]digo|code|sala)\\s*[:#\\-]?\\s*([A-Z2-9]{6,8})\\b", RegexOption.IGNORE_CASE)
     private val CHAT_ID_REGEX = Regex("^[a-zA-Z0-9._:-]{1,200}$")
     private val secureRandom = SecureRandom()
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -169,9 +171,25 @@ object ScreenLinkProtocol {
             return invite?.let { RoomEntry.Invite(it) }
         }
 
+        // Suporta colar a mensagem completa de compartilhamento (ex.: texto do WhatsApp com link)
+        for (match in EMBEDDED_URL_REGEX.findAll(trimmed)) {
+            val candidateUrl = match.value.trimEnd('.', ',', ';', '!', '?')
+            val invite = runCatching {
+                val uri = URI(candidateUrl)
+                parseInviteHash(uri.rawFragment ?: uri.rawQuery ?: "")
+            }.getOrNull()
+            if (invite != null) return RoomEntry.Invite(invite)
+        }
+
         val compactCode = trimmed.uppercase().replace(Regex("\\s+"), "")
         if (SHORT_CODE_REGEX.matches(compactCode)) {
             return RoomEntry.Code(compactCode)
+        }
+
+        EMBEDDED_CODE_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.uppercase()?.let { extracted ->
+            if (SHORT_CODE_REGEX.matches(extracted)) {
+                return RoomEntry.Code(extracted)
+            }
         }
 
         val parts = trimmed.removePrefix("#").split('.')
