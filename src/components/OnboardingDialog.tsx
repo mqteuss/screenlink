@@ -7,29 +7,29 @@ export const ONBOARDING_STEPS: Array<{ icon: IconName; eyebrow: string; title: s
     icon: 'guide',
     eyebrow: 'Visão geral',
     title: 'Bem-vindo ao ScreenLink',
-    description: 'Salas diretas para voz, chat e compartilhamento de tela. Sem cadastro.',
-    points: ['Perfil salvo apenas neste dispositivo', 'Conexão direta entre participantes']
+    description: 'Salas diretas para voz, chat e compartilhamento de tela com baixa latência e interface limpa.',
+    points: ['Conexão direta P2P entre participantes', 'Conta opcional para chamar amigos em 1 clique']
   },
   {
     icon: 'users',
-    eyebrow: 'Sala',
-    title: 'Inicie ou entre com código',
-    description: 'Crie uma sala pelo botão principal ou cole um código no painel de controles.',
-    points: ['Código curto e link prontos na hora', 'Chat recolhível a qualquer momento']
+    eyebrow: 'Início rápido',
+    title: 'Crie ou entre direto no palco',
+    description: 'Inicie uma nova chamada ou cole um código na tela inicial. Todas as preferências ficam em Configurações.',
+    points: ['Código curto, link e QR Code sempre na barra superior', 'Painel lateral único e recolhível para Chat, Sala e Amigos']
   },
   {
     icon: 'microphone',
     eyebrow: 'Controles',
     title: 'Áudio e tela independentes',
-    description: 'Ative o microfone ou compartilhe a tela quando precisar. Use as setas para dispositivos e qualidade.',
-    points: ['Parar a tela mantém a chamada ativa', 'Mais opções reúne tela cheia e miniplayer']
+    description: 'Use a barra flutuante inferior para microfone e tela. As setas abrem dispositivos, volumes e bitrate sem sair da chamada.',
+    points: ['Parar a tela mantém a chamada ativa', 'Tela cheia e miniplayer disponíveis em Mais opções']
   },
   {
     icon: 'grid',
     eyebrow: 'Transmissões',
-    title: 'Foque a tela principal',
-    description: 'Com várias telas ativas, destaque uma delas enquanto as outras ficam acessíveis ao lado.',
-    points: ['Troque de tela com um clique', 'Ver todas retorna à grade completa']
+    title: 'Palco livre para suas telas',
+    description: 'Feche o painel lateral para usar 100% da janela ou destaque uma tela principal quando houver várias ativas.',
+    points: ['Troque de tela em destaque com um clique', 'Participantes ficam fora da área do vídeo compartilhado']
   }
 ];
 
@@ -37,68 +37,70 @@ const OnboardingPreview = memo(function OnboardingPreview({ step }: { step: numb
   return (
     <div className={`onboarding-preview is-step-${step}`} aria-hidden="true">
       <div className="onboarding-preview-app">
-        <aside className="preview-sidebar preview-sidebar-left">
+        <header className="preview-topbar">
           <div className="preview-brand"><BrandMark /><i /></div>
-          {step === 3
-            ? <div className="preview-chat-thread"><span /><span /><span /></div>
-            : <div className="preview-sidebar-lines"><i /><i /><i /></div>}
-          <div className="preview-profile"><span /><i /></div>
-        </aside>
-        <section className="preview-stage">
-          {step === 0 && (
-            <div className="preview-welcome">
-              <div className="preview-brand-tile"><BrandMark /></div>
-              <strong>Sua sala pronta</strong>
-              <span>Voz · tela · chat</span>
-            </div>
-          )}
-          {step === 1 && (
-            <div className="preview-room-entry">
-              <div className="preview-brand-tile"><BrandMark /></div>
-              <strong>Inicie uma chamada</strong>
-              <span className="preview-start-button"><Icon name="users" />Iniciar chamada</span>
-            </div>
-          )}
-          {step === 2 && (
-            <>
-              <div className="preview-call-person"><span /><strong>Você</strong></div>
-              <div className="preview-audio-card"><i /><i /><i /></div>
-              <div className="preview-dock">
-                <span><Icon name="volume" /></span>
-                <span className="is-highlighted"><Icon name="microphone" /></span>
-                <span className="is-highlighted"><Icon name="screen" /></span>
-                <span><Icon name="chat" /></span>
-                <span><Icon name="more" /></span>
+          {step >= 2 && <div className="preview-room-chip"><span>AB12CD</span><b /></div>}
+          <div className="preview-topbar-actions">
+            <span className={step === 3 ? 'is-active' : ''} />
+            <span />
+            <span className="is-avatar" />
+          </div>
+        </header>
+        <div className="preview-workspace">
+          <section className="preview-stage">
+            {step === 0 && (
+              <div className="preview-welcome">
+                <div className="preview-brand-tile"><BrandMark /></div>
+                <strong>Sua sala pronta</strong>
+                <span>Voz · tela · chat</span>
               </div>
-            </>
-          )}
-          {step === 3 && (
-            <div className="preview-screen-focus">
-              <div className="preview-main-screen">
-                <span />
-                <strong>Tela de Ana</strong>
-                <i><Icon name="expand" /></i>
+            )}
+            {step === 1 && (
+              <div className="preview-room-entry">
+                <div className="preview-brand-tile"><BrandMark /></div>
+                <strong>Inicie uma chamada</strong>
+                <span className="preview-start-button"><Icon name="users" />Iniciar chamada</span>
+                <div className="preview-code"><Icon name="link" /><span>AB12CD</span><b>Entrar</b></div>
               </div>
-              <div className="preview-screen-list">
-                <span className="preview-all-screens"><Icon name="grid" />Todas</span>
-                <div><span /><strong>Tela de Bruno</strong></div>
-                <div><span /><strong>Sua tela</strong></div>
+            )}
+            {step === 2 && (
+              <>
+                <div className="preview-call-person"><span /><strong>Você</strong></div>
+                <div className="preview-audio-card"><i /><i /><i /></div>
+                <div className="preview-dock">
+                  <span><Icon name="volume" /></span>
+                  <span className="is-highlighted"><Icon name="microphone" /></span>
+                  <span className="is-highlighted"><Icon name="screen" /></span>
+                  <span><Icon name="more" /></span>
+                </div>
+              </>
+            )}
+            {step === 3 && (
+              <div className="preview-screen-focus">
+                <div className="preview-main-screen">
+                  <span />
+                  <strong>Tela de Ana</strong>
+                  <i><Icon name="expand" /></i>
+                </div>
+                <div className="preview-screen-list">
+                  <span className="preview-all-screens"><Icon name="grid" />Todas</span>
+                  <div><span /><strong>Tela de Bruno</strong></div>
+                  <div><span /><strong>Sua tela</strong></div>
+                </div>
               </div>
-            </div>
+            )}
+          </section>
+          {(step === 1 || step === 3) && (
+            <aside className="preview-drawer">
+              <div className="preview-drawer-tabs"><span className="is-active" /><span /></div>
+              {step === 3 ? (
+                <div className="preview-chat-thread"><span /><span /><span /></div>
+              ) : (
+                <div className="preview-settings-lines"><i /><i /><i /><i /></div>
+              )}
+            </aside>
           )}
-        </section>
-        <aside className="preview-sidebar preview-sidebar-right">
-          <strong>Controles</strong>
-          {step === 1 ? (
-            <>
-              <label>Entrar com código</label>
-              <div className="preview-code"><Icon name="link" /><span>AB12CD</span></div>
-              <span className="preview-enter-button">Entrar</span>
-            </>
-          ) : (
-            <div className="preview-settings-lines"><i /><i /><i /><i /></div>
-          )}
-        </aside>
+        </div>
       </div>
     </div>
   );

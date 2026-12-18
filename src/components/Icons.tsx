@@ -32,7 +32,12 @@ export type IconName =
   | 'refresh'
   | 'warning'
   | 'check'
-  | 'guide';
+  | 'guide'
+  | 'user'
+  | 'userPlus'
+  | 'logout'
+  | 'palette'
+  | 'panelRight';
 
 const ICON_PATHS: Record<IconName, ReactNode> = {
   screen: <><rect x="3" y="4" width="18" height="13" rx="2.5" /><path d="M8 21h8M12 17v4" /></>,
@@ -66,7 +71,12 @@ const ICON_PATHS: Record<IconName, ReactNode> = {
   refresh: <><path d="M20 7v5h-5" /><path d="M4 17v-5h5" /><path d="M6.1 8.5A7 7 0 0 1 18.8 7L20 12M4 12l1.2 5A7 7 0 0 0 17.9 15.5" /></>,
   warning: <><path d="M10.2 4.2 2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.8 4.2a2 2 0 0 0-3.6 0Z" /><path d="M12 9v4M12 17h.01" /></>,
   check: <path d="m5 12.5 4.2 4.2L19 7" />,
-  guide: <><path d="M4 5.5A3.5 3.5 0 0 1 7.5 2H12v18H7.5A3.5 3.5 0 0 0 4 23V5.5Z" /><path d="M20 5.5A3.5 3.5 0 0 0 16.5 2H12v18h4.5A3.5 3.5 0 0 1 20 23V5.5Z" /></>
+  guide: <><path d="M4 5.5A3.5 3.5 0 0 1 7.5 2H12v18H7.5A3.5 3.5 0 0 0 4 23V5.5Z" /><path d="M20 5.5A3.5 3.5 0 0 0 16.5 2H12v18h4.5A3.5 3.5 0 0 1 20 23V5.5Z" /></>,
+  user: <><circle cx="12" cy="8.5" r="3.5" /><path d="M5 20c.6-4 3.2-6 7-6s6.4 2 7 6" /></>,
+  userPlus: <><circle cx="9.5" cy="8.5" r="3.5" /><path d="M3.5 20c.5-3.8 2.8-5.8 6-5.8s5.5 2 6 5.8M18.5 8v6M15.5 11h6" /></>,
+  logout: <><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" /></>,
+  palette: <><circle cx="12" cy="12" r="9" /><circle cx="9" cy="10" r="1" fill="currentColor" stroke="none" /><circle cx="12.5" cy="8" r="1" fill="currentColor" stroke="none" /><circle cx="16" cy="10.5" r="1" fill="currentColor" stroke="none" /><circle cx="15" cy="14.5" r="1" fill="currentColor" stroke="none" /></>,
+  panelRight: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M15 4v16" /></>
 };
 
 export const Icon = memo(function Icon({ name }: { name: IconName }) {
