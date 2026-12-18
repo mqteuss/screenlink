@@ -177,7 +177,7 @@ export function FriendsPanel({
         <div className="sl-friend-actions">
           <button
             type="button"
-            className={`sl-btn-primary-xs ${invited ? 'is-invited' : ''}`}
+            className={`sl-btn-primary-xs ${!friend.online ? 'is-offline-action' : ''} ${invited ? 'is-invited' : ''}`}
             disabled={invited}
             onClick={() => void onInviteFriend(friend.profile.id)}
           >
@@ -185,7 +185,7 @@ export function FriendsPanel({
           </button>
           <button
             type="button"
-            className="sl-btn-ghost-xs"
+            className="sl-btn-ghost-xs sl-btn-remove-xs"
             title="Remover amigo"
             aria-label={`Remover ${friend.profile.display_name}`}
             onClick={() => void onRemoveFriendship(friend.friendshipId)}

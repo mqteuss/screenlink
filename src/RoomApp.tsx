@@ -126,6 +126,8 @@ const OWNER_ROOM_KEY = 'screenlink-owner-room-v2';
 const PROFILE_KEY = 'screenlink-room-profile-v2';
 const INTERFACE_SOUNDS_KEY = 'screenlink-interface-sounds-v1';
 const INTERFACE_MOTION_KEY = 'screenlink-interface-motion-v1';
+const VIDEO_SETTINGS_KEY = 'screenlink-video-settings-v1';
+const AUDIO_SETTINGS_KEY = 'screenlink-audio-settings-v1';
 const ONBOARDING_KEY = 'screenlink-onboarding-v1';
 const CHAT_APPEARANCE_KEY = 'screenlink-chat-appearance-v2';
 const CHAT_OWN_IDS_PREFIX = 'screenlink-chat-own:';
@@ -220,6 +222,76 @@ function loadMotionPreference() {
   const stored = readStorage('localStorage', INTERFACE_MOTION_KEY);
   if (stored === 'true' || stored === 'false') return stored === 'true';
   return !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+type StoredVideoSettings = {
+  automaticQuality: boolean;
+  resolution: Resolution;
+  fps: FrameRate;
+  adaptiveBitrate: boolean;
+  bitrateMbps: number;
+  maxParticipants: number;
+};
+
+function loadVideoSettings(): StoredVideoSettings {
+  const defaults: StoredVideoSettings = {
+    automaticQuality: true,
+    resolution: 720,
+    fps: 30,
+    adaptiveBitrate: true,
+    bitrateMbps: 4,
+    maxParticipants: 8
+  };
+  try {
+    const stored = JSON.parse(readStorage('localStorage', VIDEO_SETTINGS_KEY) || '{}') as Partial<StoredVideoSettings>;
+    const resolution = RESOLUTIONS.includes(stored.resolution as Resolution) ? (stored.resolution as Resolution) : defaults.resolution;
+    const fps = FRAME_RATES.includes(stored.fps as FrameRate) ? (stored.fps as FrameRate) : defaults.fps;
+    const maxParticipants = PARTICIPANT_LIMITS.includes(Number(stored.maxParticipants))
+      ? Number(stored.maxParticipants)
+      : defaults.maxParticipants;
+    const rawBitrate = Number(stored.bitrateMbps);
+    const bitrateMbps = Number.isFinite(rawBitrate)
+      ? Math.min(MAX_BITRATE_MBPS, Math.max(MIN_BITRATE_MBPS, Math.round(rawBitrate * 2) / 2))
+      : defaults.bitrateMbps;
+    return {
+      automaticQuality: typeof stored.automaticQuality === 'boolean' ? stored.automaticQuality : defaults.automaticQuality,
+      resolution,
+      fps,
+      adaptiveBitrate: typeof stored.adaptiveBitrate === 'boolean' ? stored.adaptiveBitrate : defaults.adaptiveBitrate,
+      bitrateMbps,
+      maxParticipants
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function loadAudioSettings(support: VoiceSettingSupport): AudioSettings {
+  const defaults: AudioSettings = {
+    inputDeviceId: '',
+    outputDeviceId: '',
+    inputVolume: 100,
+    outputVolume: 100,
+    echoCancellation: support.echoCancellation,
+    noiseSuppression: support.noiseSuppression,
+    autoGainControl: support.autoGainControl
+  };
+  try {
+    const stored = JSON.parse(readStorage('localStorage', AUDIO_SETTINGS_KEY) || '{}') as Partial<AudioSettings>;
+    const rawIn = Number(stored.inputVolume);
+    const rawOut = Number(stored.outputVolume);
+    return {
+      inputDeviceId: typeof stored.inputDeviceId === 'string' ? stored.inputDeviceId.slice(0, 256) : '',
+      outputDeviceId: typeof stored.outputDeviceId === 'string' ? stored.outputDeviceId.slice(0, 256) : '',
+      inputVolume: Number.isFinite(rawIn) ? Math.min(150, Math.max(0, Math.round(rawIn))) : defaults.inputVolume,
+      outputVolume: Number.isFinite(rawOut) ? Math.min(100, Math.max(0, Math.round(rawOut))) : defaults.outputVolume,
+      echoCancellation: support.echoCancellation && typeof stored.echoCancellation === 'boolean' ? stored.echoCancellation : defaults.echoCancellation,
+      noiseSuppression: support.noiseSuppression && typeof stored.noiseSuppression === 'boolean' ? stored.noiseSuppression : defaults.noiseSuppression,
+      autoGainControl: support.autoGainControl && typeof stored.autoGainControl === 'boolean' ? stored.autoGainControl : defaults.autoGainControl
+    };
+  } catch {
+    return defaults;
+  }
 }
 
 const ChatDeliveryIndicator = memo(function ChatDeliveryIndicator({ delivery, onRetry }: { delivery: ChatDelivery; onRetry: () => void }) {
@@ -1050,12 +1122,13 @@ export default function RoomApp() {
   const [selfId, setSelfId] = useState('');
   const selfIdRef = useRef('');
   const [leaderId, setLeaderId] = useState('');
-  const [resolution, setResolution] = useState<Resolution>(720);
-  const [fps, setFps] = useState<FrameRate>(30);
-  const [automaticQuality, setAutomaticQuality] = useState(true);
-  const [adaptiveBitrate, setAdaptiveBitrate] = useState(true);
-  const [bitrateMbps, setBitrateMbps] = useState(4);
-  const [maxParticipants, setMaxParticipants] = useState(8);
+  const initialVideoSettings = useMemo(() => loadVideoSettings(), []);
+  const [resolution, setResolution] = useState<Resolution>(initialVideoSettings.resolution);
+  const [fps, setFps] = useState<FrameRate>(initialVideoSettings.fps);
+  const [automaticQuality, setAutomaticQuality] = useState(initialVideoSettings.automaticQuality);
+  const [adaptiveBitrate, setAdaptiveBitrate] = useState(initialVideoSettings.adaptiveBitrate);
+  const [bitrateMbps, setBitrateMbps] = useState(initialVideoSettings.bitrateMbps);
+  const [maxParticipants, setMaxParticipants] = useState(initialVideoSettings.maxParticipants);
   const [microphoneEnabled, setMicrophoneEnabled] = useState(false);
   const microphoneEnabledRef = useRef(false);
   const [sharing, setSharing] = useState(false);
@@ -1121,15 +1194,7 @@ export default function RoomApp() {
   const [desktopDisplayFilter, setDesktopDisplayFilter] = useState<'screen' | 'window'>('screen');
   const [desktopDisplaySelectionPending, setDesktopDisplaySelectionPending] = useState(false);
   const [desktopSystemAudioAvailable, setDesktopSystemAudioAvailable] = useState(false);
-  const [audioSettings, setAudioSettings] = useState<AudioSettings>(() => ({
-    inputDeviceId: '',
-    outputDeviceId: '',
-    inputVolume: 100,
-    outputVolume: 100,
-    echoCancellation: voiceSettingSupport.echoCancellation,
-    noiseSuppression: voiceSettingSupport.noiseSuppression,
-    autoGainControl: voiceSettingSupport.autoGainControl
-  }));
+  const [audioSettings, setAudioSettings] = useState<AudioSettings>(() => loadAudioSettings(voiceSettingSupport));
   const [participantVolumes, setParticipantVolumes] = useState<Record<string, number>>({});
   const [screenVolumes, setScreenVolumes] = useState<Record<string, number>>({});
   const [authUserId, setAuthUserId] = useState<string | null>(null);
@@ -1250,12 +1315,28 @@ export default function RoomApp() {
   useEffect(() => {
     writeStorage('localStorage', CHAT_APPEARANCE_KEY, JSON.stringify(chatAppearance));
   }, [chatAppearance]);
-  useEffect(() => { audioSettingsRef.current = audioSettings; }, [audioSettings]);
+  useEffect(() => {
+    audioSettingsRef.current = audioSettings;
+    writeStorage('localStorage', AUDIO_SETTINGS_KEY, JSON.stringify(audioSettings));
+  }, [audioSettings]);
+  useEffect(() => {
+    if (audioSettings.outputDeviceId) void setInterfaceSoundOutputDevice(audioSettings.outputDeviceId);
+  }, []);
   useEffect(() => { resolutionRef.current = resolution; }, [resolution]);
   useEffect(() => { fpsRef.current = fps; }, [fps]);
   useEffect(() => { automaticQualityRef.current = automaticQuality; }, [automaticQuality]);
   useEffect(() => { adaptiveBitrateRef.current = adaptiveBitrate; }, [adaptiveBitrate]);
   useEffect(() => { bitrateMbpsRef.current = bitrateMbps; }, [bitrateMbps]);
+  useEffect(() => {
+    writeStorage('localStorage', VIDEO_SETTINGS_KEY, JSON.stringify({
+      automaticQuality,
+      resolution,
+      fps,
+      adaptiveBitrate,
+      bitrateMbps,
+      maxParticipants
+    } satisfies StoredVideoSettings));
+  }, [adaptiveBitrate, automaticQuality, bitrateMbps, fps, maxParticipants, resolution]);
   useEffect(() => { participantVolumesRef.current = participantVolumes; }, [participantVolumes]);
   useEffect(() => { screenVolumesRef.current = screenVolumes; }, [screenVolumes]);
   useEffect(() => {
@@ -2450,11 +2531,27 @@ export default function RoomApp() {
     const requestEpoch = mediaRequestEpochRef.current;
     const requestId = ++microphoneRequestIdRef.current;
     try {
-      const settings = audioSettingsRef.current;
-      const sourceStream = await navigator.mediaDevices.getUserMedia({
-        video: false,
-        audio: microphoneConstraints(settings, voiceSettingSupport, exactSetting)
-      });
+      let settings = audioSettingsRef.current;
+      let sourceStream: MediaStream;
+      try {
+        sourceStream = await navigator.mediaDevices.getUserMedia({
+          video: false,
+          audio: microphoneConstraints(settings, voiceSettingSupport, exactSetting)
+        });
+      } catch (deviceError) {
+        const errorName = deviceError instanceof DOMException ? deviceError.name : '';
+        if (settings.inputDeviceId && (errorName === 'OverconstrainedError' || errorName === 'NotFoundError')) {
+          settings = { ...settings, inputDeviceId: '' };
+          audioSettingsRef.current = settings;
+          setAudioSettings(settings);
+          sourceStream = await navigator.mediaDevices.getUserMedia({
+            video: false,
+            audio: microphoneConstraints(settings, voiceSettingSupport, exactSetting)
+          });
+        } else {
+          throw deviceError;
+        }
+      }
       if (requestEpoch !== mediaRequestEpochRef.current || requestId !== microphoneRequestIdRef.current || !sessionRef.current) {
         sourceStream.getTracks().forEach(track => track.stop());
         return false;
@@ -3916,9 +4013,13 @@ export default function RoomApp() {
   const connectedPeerCount = [...peersRef.current.values()].filter(peer => peer.pc.connectionState === 'connected').length;
   const connectionQuality = !session
     ? 'idle'
-    : mode !== 'connected' || !signalingConnected || !connectedPeerCount || mediaLatency === null
+    : mode !== 'connected' || !signalingConnected
       ? 'waiting'
-      : mediaLatency > 450 || (mediaPacketLoss ?? 0) >= .08 ? 'blocked' : mediaLatency > 180 || (mediaPacketLoss ?? 0) >= .03 ? 'limited' : mediaLatency > 90 || (mediaPacketLoss ?? 0) >= .015 ? 'good' : 'excellent';
+      : !connectedPeerCount
+        ? remoteParticipantCount ? 'waiting' : 'ready'
+        : mediaLatency === null
+          ? 'ready'
+          : mediaLatency > 450 || (mediaPacketLoss ?? 0) >= .08 ? 'blocked' : mediaLatency > 180 || (mediaPacketLoss ?? 0) >= .03 ? 'limited' : mediaLatency > 90 || (mediaPacketLoss ?? 0) >= .015 ? 'good' : 'excellent';
   const latencyLabel = mediaLatency === null ? '—' : String(mediaLatency);
   const packetLossLabel = mediaPacketLoss === null ? '—' : `${(mediaPacketLoss * 100).toFixed(mediaPacketLoss >= .1 ? 0 : 1)}%`;
   const connectionStatusLabel = mode !== 'connected'
@@ -4231,9 +4332,9 @@ export default function RoomApp() {
         '--chat-name-color': chatAppearance.nameColor
       } as React.CSSProperties}
     >
-      <div className="drawer-chat-subbar">
-        <span className="drawer-chat-room-label">Sala {roomLabel}</span>
-        <div className="unified-chat-settings-anchor" ref={chatSettingsRef}>
+      {phone && (
+        <div className="drawer-chat-subbar">
+          <span className="drawer-chat-room-label">Sala {roomLabel}</span>
           <button
             className={`drawer-subbar-btn ${chatSettingsOpen ? 'is-open' : ''}`}
             type="button"
@@ -4247,9 +4348,8 @@ export default function RoomApp() {
             <Icon name="palette" />
             <span>Aparência</span>
           </button>
-          {!phone && chatSettingsPresence.present && chatSettingsPopover}
         </div>
-      </div>
+      )}
       <div
         className="chat-log"
         ref={chatLogRef}
@@ -5386,7 +5486,7 @@ export default function RoomApp() {
           {...(drawerSheetOpen ? drawerSheetGesture : {})}
         >
           <header className="app-drawer-header">
-            {session ? (
+            {phone && session ? (
               <div className="drawer-tab-bar" role="tablist" aria-label="Abas do painel lateral">
                 <button
                   type="button"
@@ -5428,26 +5528,51 @@ export default function RoomApp() {
               </div>
             ) : (
               <div className="drawer-single-title">
-                <strong>Amigos</strong>
-                <small>{authUserId ? `${onlineFriendsCount} online` : 'Convide em 1 clique'}</small>
+                <strong>{drawerHeadingTitle}</strong>
+                <small>
+                  {drawerTab === 'chat'
+                    ? `Sala ${roomLabel}`
+                    : drawerTab === 'room'
+                      ? `${connectedParticipants.length} conectado${connectedParticipants.length === 1 ? '' : 's'}`
+                      : authUserId
+                        ? `${onlineFriendsCount} online`
+                        : 'Convide em 1 clique'}
+                </small>
               </div>
             )}
-            <button
-              className="drawer-close-btn"
-              type="button"
-              onClick={() => {
-                if (drawerSheetOpen) dismissDrawerSheet();
-                else {
-                  setDrawerTab(null);
-                  setChatSettingsOpen(false);
-                  setEmojiOpen(false);
-                }
-              }}
-              aria-label="Recolher painel lateral"
-              title="Recolher painel"
-            >
-              <Icon name="close" />
-            </button>
+            <div className="drawer-header-actions">
+              {!phone && drawerTab === 'chat' && (
+                <div className="unified-chat-settings-anchor" ref={chatSettingsRef}>
+                  <button
+                    className={`drawer-header-icon-btn ${chatSettingsOpen ? 'is-open' : ''}`}
+                    type="button"
+                    aria-label="Personalizar aparência do chat"
+                    aria-expanded={chatSettingsOpen}
+                    title="Aparência do chat"
+                    onClick={() => setChatSettingsOpen(open => !open)}
+                  >
+                    <Icon name="palette" />
+                  </button>
+                  {chatSettingsPresence.present && chatSettingsPopover}
+                </div>
+              )}
+              <button
+                className="drawer-close-btn"
+                type="button"
+                onClick={() => {
+                  if (drawerSheetOpen) dismissDrawerSheet();
+                  else {
+                    setDrawerTab(null);
+                    setChatSettingsOpen(false);
+                    setEmojiOpen(false);
+                  }
+                }}
+                aria-label="Recolher painel lateral"
+                title="Recolher painel"
+              >
+                <Icon name="close" />
+              </button>
+            </div>
           </header>
 
           <div className="app-drawer-content">
