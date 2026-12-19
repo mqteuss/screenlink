@@ -223,6 +223,26 @@ contextBridge.exposeInMainWorld('screenLinkProfile', Object.freeze({
   save: profile => ipcRenderer.invoke('screenlink:profile:save', profile)
 }));
 
+contextBridge.exposeInMainWorld('screenLinkMessagesDb', Object.freeze({
+  listConversations: () => ipcRenderer.invoke('screenlink:messages:list-conversations'),
+  upsertConversation: input => ipcRenderer.invoke('screenlink:messages:upsert-conversation', input),
+  getMessages: (conversationId, limit = 200) => ipcRenderer.invoke('screenlink:messages:get-messages', conversationId, limit),
+  saveMessage: (message, options) => ipcRenderer.invoke('screenlink:messages:save-message', message, options),
+  saveMedia: (mediaId, bytes, mime) => ipcRenderer.invoke('screenlink:messages:save-media', mediaId, bytes, mime),
+  readMedia: mediaPath => ipcRenderer.invoke('screenlink:messages:read-media', mediaPath),
+  updateMessageMedia: (messageId, patch) => ipcRenderer.invoke('screenlink:messages:update-message-media', messageId, patch),
+  toggleReaction: (messageId, emoji, userId) => ipcRenderer.invoke('screenlink:messages:toggle-reaction', messageId, emoji, userId),
+  deleteMessage: messageId => ipcRenderer.invoke('screenlink:messages:delete-message', messageId),
+  updateDelivery: (messageId, delivery) => ipcRenderer.invoke('screenlink:messages:update-delivery', messageId, delivery),
+  markRead: conversationId => ipcRenderer.invoke('screenlink:messages:mark-read', conversationId),
+  clearConversation: conversationId => ipcRenderer.invoke('screenlink:messages:clear-conversation', conversationId),
+  getStorageStats: () => ipcRenderer.invoke('screenlink:messages:get-storage-stats'),
+  clearConversationMedia: conversationId => ipcRenderer.invoke('screenlink:messages:clear-conversation-media', conversationId),
+  clearAllMedia: () => ipcRenderer.invoke('screenlink:messages:clear-all-media'),
+  clearAllLocalData: () => ipcRenderer.invoke('screenlink:messages:clear-all-data'),
+  openStorageFolder: target => ipcRenderer.invoke('screenlink:messages:open-storage-folder', target)
+}));
+
 contextBridge.exposeInMainWorld('screenLinkDesktop', Object.freeze({
   isDesktop: true,
   platform: process.platform,

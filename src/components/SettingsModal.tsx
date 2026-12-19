@@ -1,13 +1,41 @@
-import { memo, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { AVATARS, Avatar } from './Avatar';
 import { Icon, type IconName } from './Icons';
 import { InlineDeviceSelector, MotionSwitch, SegmentedSelector } from './UiControls';
 import { normalizeUsername, type CloudProfile } from '../supabaseClient';
 import { MAX_BITRATE_MBPS, MIN_BITRATE_MBPS, type FrameRate, type Resolution } from '../screenNetworkControl';
 import { profileStorageKind, type DesktopUpdateState } from '../profileStore';
+import {
+  clearAllLocalMedia,
+  clearAllLocalMessages,
+  clearConversation,
+  clearLocalConversationMedia,
+  getLocalStorageStats,
+  localStorageBackendKind,
+  openLocalStorageFolder,
+  type LocalStorageStats
+} from '../localMessageStore';
 
-export type SettingsTab = 'profile' | 'audio' | 'video' | 'interface';
+export type SettingsTab = 'profile' | 'audio' | 'video' | 'storage' | 'interface';
 export type VoiceSettingKey = 'echoCancellation' | 'noiseSuppression' | 'autoGainControl';
+
+function formatBytes(bytes: number): string {
+  const safe = Math.max(0, Number(bytes) || 0);
+  if (safe < 1024) return `${Math.round(safe)} B`;
+  if (safe < 1024 * 1024) {
+    const kb = safe / 1024;
+    return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  }
+  if (safe < 1024 * 1024 * 1024) {
+    return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(safe / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function segmentPercent(part: number, total: number): number {
+  if (part <= 0 || total <= 0) return 0;
+  return Math.max(2, (part / total) * 100);
+}
 
 export interface SettingsModalProps {
   open: boolean;
@@ -101,24 +129,119 @@ export interface SettingsModalProps {
   onCheckForDesktopUpdate: () => void;
   onDownloadDesktopUpdate: () => void;
   onInstallDesktopUpdate: () => void;
+
+  // Local Storage Control
+  onLocalStorageChanged?: () => void | Promise<void>;
 }
 
 const NAV_ITEMS: Array<{ id: SettingsTab; label: string; icon: IconName; subtitle: string }> = [
   { id: 'profile', label: 'Perfil e conta', icon: 'user', subtitle: 'Identidade local e conta de amigos' },
   { id: 'audio', label: 'Áudio e voz', icon: 'microphone', subtitle: 'Dispositivos, volumes e tratamento · salvo automaticamente' },
   { id: 'video', label: 'Vídeo e sala', icon: 'screen', subtitle: 'Qualidade de tela, FPS e bitrate · salvo automaticamente' },
+  { id: 'storage', label: 'Armazenamento', icon: 'hardDrive', subtitle: 'Mensagens e mídias locais · SQLite' },
   { id: 'interface', label: 'Interface e app', icon: 'palette', subtitle: 'Aparência do chat, animações e atualizações' }
 ];
 
 export const SettingsModal = memo(function SettingsModal(props: SettingsModalProps) {
   const { open, className, activeTab, onTabChange, onClose } = props;
   const dialogRef = useRef<HTMLElement>(null);
+  const confirmTimerRef = useRef<number | null>(null);
   const [authTab, setAuthTab] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [username, setUsername] = useState('');
 
+  const [storageStats, setStorageStats] = useState<LocalStorageStats | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageBusyKey, setStorageBusyKey] = useState<string | null>(null);
+  const [storageFeedback, setStorageFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [copiedPath, setCopiedPath] = useState(false);
+
+  const storageBackend = localStorageBackendKind();
   const activeNav = NAV_ITEMS.find(item => item.id === activeTab) ?? NAV_ITEMS[0];
+  const headerSubtitle =
+    activeTab === 'storage' && storageBackend === 'indexeddb'
+      ? 'Mensagens e mídias locais · IndexedDB'
+      : activeNav.subtitle;
+
+  const loadStorageStats = useCallback(async () => {
+    setStorageLoading(true);
+    try {
+      const stats = await getLocalStorageStats();
+      setStorageStats(stats);
+    } catch {
+      setStorageFeedback({ kind: 'error', text: 'Não foi possível ler o uso de armazenamento.' });
+    } finally {
+      setStorageLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'storage') {
+      setConfirmKey(null);
+      return;
+    }
+    setStorageFeedback(null);
+    void loadStorageStats();
+  }, [activeTab, loadStorageStats, open]);
+
+  useEffect(() => {
+    if (!confirmKey) return;
+    if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    confirmTimerRef.current = window.setTimeout(() => {
+      setConfirmKey(null);
+      confirmTimerRef.current = null;
+    }, 4500);
+    return () => {
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = null;
+      }
+    };
+  }, [confirmKey]);
+
+  const requestOrRunAction = useCallback(
+    async (key: string, action: () => Promise<void>) => {
+      if (confirmKey !== key) {
+        setConfirmKey(key);
+        setStorageFeedback(null);
+        return;
+      }
+      setConfirmKey(null);
+      setStorageBusyKey(key);
+      setStorageFeedback(null);
+      try {
+        await action();
+        await props.onLocalStorageChanged?.();
+        await loadStorageStats();
+      } catch {
+        setStorageFeedback({ kind: 'error', text: 'Falha ao executar limpeza local.' });
+      } finally {
+        setStorageBusyKey(null);
+      }
+    },
+    [confirmKey, loadStorageStats, props.onLocalStorageChanged]
+  );
+
+  const handleOpenFolder = useCallback(async (target: 'media' | 'db') => {
+    setStorageFeedback(null);
+    const result = await openLocalStorageFolder(target);
+    if (!result.ok && result.error) {
+      setStorageFeedback({ kind: 'error', text: result.error });
+    }
+  }, []);
+
+  const handleCopyPath = useCallback(async (value: string) => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedPath(true);
+      window.setTimeout(() => setCopiedPath(false), 1800);
+    } catch {
+      setStorageFeedback({ kind: 'error', text: 'Não foi possível copiar o caminho.' });
+    }
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -207,7 +330,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
           <header className="settings-content-header">
             <div>
               <h3>{activeNav.label}</h3>
-              <small>{activeNav.subtitle}</small>
+              <small>{headerSubtitle}</small>
             </div>
             <button
               type="button"
@@ -240,25 +363,30 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
 
                   <div className="settings-profile-hero">
                     <Avatar avatar={props.profileAvatar} name={props.profileName} size="normal" />
-                    <div className="settings-profile-photo-btns">
-                      <label className="settings-btn-secondary profile-photo-upload">
-                        {props.avatarUploading ? 'Preparando…' : 'Escolher foto'}
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={props.onUploadAvatar}
-                          disabled={props.avatarUploading}
-                        />
-                      </label>
-                      {props.profileAvatar.startsWith('data:image/') && (
-                        <button
-                          type="button"
-                          className="settings-btn-ghost"
-                          onClick={props.onRemoveCustomAvatar}
-                        >
-                          Remover
-                        </button>
-                      )}
+                    <div className="settings-profile-photo-col">
+                      <div className="settings-profile-photo-btns">
+                        <label className="settings-btn-secondary profile-photo-upload">
+                          {props.avatarUploading ? 'Preparando…' : 'Escolher foto'}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={props.onUploadAvatar}
+                            disabled={props.avatarUploading}
+                          />
+                        </label>
+                        {props.profileAvatar.startsWith('data:image/') && (
+                          <button
+                            type="button"
+                            className="settings-btn-ghost"
+                            onClick={props.onRemoveCustomAvatar}
+                          >
+                            Remover
+                          </button>
+                        )}
+                      </div>
+                      <small className="settings-profile-photo-hint">
+                        Foto salva apenas localmente · visível para amigos
+                      </small>
                     </div>
                   </div>
 
@@ -659,6 +787,260 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                 </section>
               </div>
             )}
+
+            {activeTab === 'storage' && (() => {
+              const stats = storageStats;
+              const totalBytes = stats?.totalBytes ?? 0;
+              const dbPct = stats ? segmentPercent(stats.dbBytes, totalBytes) : 0;
+              const photoPct = stats ? segmentPercent(stats.photoBytes, totalBytes) : 0;
+              const videoPct = stats ? segmentPercent(stats.videoBytes, totalBytes) : 0;
+              const audioPct = stats ? segmentPercent(stats.audioBytes ?? 0, totalBytes) : 0;
+              const conversationsWithData = (stats?.conversations ?? []).filter(
+                c => c.messageCount > 0 || c.mediaCount > 0
+              );
+              const anyBusy = storageBusyKey !== null;
+
+              return (
+                <div className="settings-stack sl-storage-stack">
+                  <section className="settings-group">
+                    <div className="sl-storage-summary">
+                      <div className="sl-storage-summary-top">
+                        <div>
+                          <span className="sl-storage-total">{stats ? formatBytes(totalBytes) : '—'}</span>
+                          <small className="sl-storage-subtitle">
+                            {stats
+                              ? `${stats.conversationCount} ${stats.conversationCount === 1 ? 'conversa' : 'conversas'} · ${stats.messageCount} ${stats.messageCount === 1 ? 'mensagem' : 'mensagens'}`
+                              : 'Calculando uso local…'}
+                          </small>
+                        </div>
+                        <button
+                          type="button"
+                          className="sl-storage-icon-btn"
+                          onClick={() => void loadStorageStats()}
+                          disabled={storageLoading || anyBusy}
+                          aria-label="Atualizar uso de armazenamento"
+                          title="Atualizar"
+                        >
+                          <Icon name="refresh" />
+                        </button>
+                      </div>
+
+                      <div className="sl-storage-bar" role="img" aria-label="Distribuição do armazenamento local">
+                        {dbPct > 0 && <span className="sl-storage-seg is-db" style={{ flexGrow: dbPct }} />}
+                        {photoPct > 0 && <span className="sl-storage-seg is-photo" style={{ flexGrow: photoPct }} />}
+                        {videoPct > 0 && <span className="sl-storage-seg is-video" style={{ flexGrow: videoPct }} />}
+                        {audioPct > 0 && <span className="sl-storage-seg is-audio" style={{ flexGrow: audioPct }} />}
+                      </div>
+
+                      <div className="sl-storage-legend">
+                        <div className="sl-storage-legend-item">
+                          <i className="is-db" aria-hidden="true" />
+                          <span>{storageBackend === 'sqlite' ? 'Banco SQLite' : 'Mensagens locais'}</span>
+                          <strong>{stats ? `${stats.messageCount} · ${formatBytes(stats.dbBytes)}` : '—'}</strong>
+                        </div>
+                        <div className="sl-storage-legend-item">
+                          <i className="is-photo" aria-hidden="true" />
+                          <span>Fotos</span>
+                          <strong>{stats ? `${stats.photoCount} · ${formatBytes(stats.photoBytes)}` : '—'}</strong>
+                        </div>
+                        <div className="sl-storage-legend-item">
+                          <i className="is-video" aria-hidden="true" />
+                          <span>Vídeos</span>
+                          <strong>{stats ? `${stats.videoCount} · ${formatBytes(stats.videoBytes)}` : '—'}</strong>
+                        </div>
+                        <div className="sl-storage-legend-item">
+                          <i className="is-audio" aria-hidden="true" />
+                          <span>Áudios</span>
+                          <strong>{stats ? `${stats.audioCount ?? 0} · ${formatBytes(stats.audioBytes ?? 0)}` : '—'}</strong>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="settings-group">
+                    <div className="settings-group-header">
+                      <strong>Local no dispositivo</strong>
+                      <small>{storageBackend === 'sqlite' ? 'SQLite + pasta local' : 'Navegador'}</small>
+                    </div>
+
+                    {storageBackend === 'sqlite' ? (
+                      <div className="sl-storage-folder-card">
+                        <div className="sl-storage-path-row">
+                          <code className="sl-storage-path" title={stats?.mediaDir || ''}>
+                            {stats?.mediaDir || '—'}
+                          </code>
+                          <button
+                            type="button"
+                            className="sl-storage-icon-btn"
+                            onClick={() => void handleCopyPath(stats?.mediaDir || '')}
+                            disabled={!stats?.mediaDir}
+                            aria-label="Copiar caminho da pasta"
+                            title={copiedPath ? 'Copiado' : 'Copiar caminho'}
+                          >
+                            <Icon name={copiedPath ? 'check' : 'copy'} />
+                          </button>
+                        </div>
+                        <div className="sl-storage-folder-actions">
+                          <button
+                            type="button"
+                            className="settings-btn-secondary"
+                            onClick={() => void handleOpenFolder('media')}
+                          >
+                            <Icon name="folder" />
+                            Abrir pasta de mídias
+                          </button>
+                          <button
+                            type="button"
+                            className="settings-btn-secondary"
+                            onClick={() => void handleOpenFolder('db')}
+                          >
+                            <Icon name="hardDrive" />
+                            Localizar banco SQLite
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="sl-storage-browser-badge">
+                        <Icon name="hardDrive" />
+                        <span>Armazenamento local do navegador (IndexedDB)</span>
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="settings-group">
+                    <div className="settings-group-header">
+                      <strong>Por conversa</strong>
+                      <small>{conversationsWithData.length}</small>
+                    </div>
+
+                    {conversationsWithData.length === 0 ? (
+                      <p className="sl-storage-empty">
+                        {storageLoading ? 'Carregando conversas…' : 'Nenhum histórico salvo neste dispositivo.'}
+                      </p>
+                    ) : (
+                      <div className="sl-storage-conv-list">
+                        {conversationsWithData.map(conv => {
+                          const mediaKey = `media:${conv.id}`;
+                          const clearKey = `clear:${conv.id}`;
+                          const mediaConfirming = confirmKey === mediaKey;
+                          const clearConfirming = confirmKey === clearKey;
+                          const mediaLabel = `${conv.mediaCount} ${conv.mediaCount === 1 ? 'mídia' : 'mídias'}`;
+                          return (
+                            <div key={conv.id} className="sl-storage-conv-row">
+                              <Avatar avatar={conv.avatar} name={conv.title} size="small" />
+                              <div className="sl-storage-conv-meta">
+                                <strong>{conv.title}</strong>
+                                <small>
+                                  {conv.messageCount} {conv.messageCount === 1 ? 'msg' : 'msgs'}
+                                  {conv.mediaCount > 0 ? ` · ${mediaLabel} · ${formatBytes(conv.mediaBytes)}` : ''}
+                                </small>
+                              </div>
+                              <div className="sl-storage-conv-actions">
+                                {conv.mediaCount > 0 && (
+                                  <button
+                                    type="button"
+                                    className={`sl-storage-action-btn ${mediaConfirming ? 'is-confirming' : ''}`}
+                                    disabled={anyBusy}
+                                    onClick={() =>
+                                      void requestOrRunAction(mediaKey, async () => {
+                                        const res = await clearLocalConversationMedia(conv.id);
+                                        setStorageFeedback({
+                                          kind: 'ok',
+                                          text: `${res.removedFiles} ${res.removedFiles === 1 ? 'arquivo removido' : 'arquivos removidos'} (${formatBytes(res.freedBytes)} liberados).`
+                                        });
+                                      })
+                                    }
+                                  >
+                                    {storageBusyKey === mediaKey ? '…' : mediaConfirming ? 'Confirmar?' : 'Apagar mídia'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className={`sl-storage-action-btn is-danger ${clearConfirming ? 'is-confirming' : ''}`}
+                                  disabled={anyBusy}
+                                  onClick={() =>
+                                    void requestOrRunAction(clearKey, async () => {
+                                      await clearConversation(conv.id);
+                                      setStorageFeedback({
+                                        kind: 'ok',
+                                        text: `Histórico de ${conv.title} limpo.`
+                                      });
+                                    })
+                                  }
+                                >
+                                  {storageBusyKey === clearKey ? '…' : clearConfirming ? 'Confirmar?' : 'Limpar'}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="settings-group">
+                    <div className="settings-group-header">
+                      <strong>Limpeza geral</strong>
+                      <small>Apenas neste dispositivo</small>
+                    </div>
+                    <div className="sl-storage-danger-row">
+                      <button
+                        type="button"
+                        className={`sl-storage-danger-btn ${confirmKey === 'all-media' ? 'is-confirming' : ''}`}
+                        disabled={anyBusy || !stats || stats.totalMediaCount === 0}
+                        onClick={() =>
+                          void requestOrRunAction('all-media', async () => {
+                            const res = await clearAllLocalMedia();
+                            setStorageFeedback({
+                              kind: 'ok',
+                              text: `${res.removedFiles} ${res.removedFiles === 1 ? 'mídia apagada' : 'mídias apagadas'} (${formatBytes(res.freedBytes)} liberados). Textos mantidos.`
+                            });
+                          })
+                        }
+                      >
+                        <Icon name="image" />
+                        {storageBusyKey === 'all-media'
+                          ? 'Apagando…'
+                          : confirmKey === 'all-media'
+                            ? 'Confirmar exclusão?'
+                            : 'Apagar todas as mídias'}
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`sl-storage-danger-btn is-solid-danger ${confirmKey === 'all-data' ? 'is-confirming' : ''}`}
+                        disabled={anyBusy || !stats || (stats.messageCount === 0 && stats.totalMediaCount === 0)}
+                        onClick={() =>
+                          void requestOrRunAction('all-data', async () => {
+                            await clearAllLocalMessages();
+                            setStorageFeedback({
+                              kind: 'ok',
+                              text: 'Todo o histórico local foi apagado.'
+                            });
+                          })
+                        }
+                      >
+                        <Icon name="trash" />
+                        {storageBusyKey === 'all-data'
+                          ? 'Apagando…'
+                          : confirmKey === 'all-data'
+                            ? 'Confirmar tudo?'
+                            : 'Apagar todo o histórico'}
+                      </button>
+                    </div>
+
+                    {storageFeedback && (
+                      <p
+                        className={`sl-storage-feedback ${storageFeedback.kind === 'error' ? 'is-error' : 'is-ok'}`}
+                        role={storageFeedback.kind === 'error' ? 'alert' : 'status'}
+                      >
+                        {storageFeedback.text}
+                      </p>
+                    )}
+                  </section>
+                </div>
+              );
+            })()}
 
             {activeTab === 'interface' && (
               <div className="settings-stack">

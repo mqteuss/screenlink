@@ -1,20 +1,50 @@
 package app.screenlink.android.viewmodel
 
 import android.app.Application
+import android.content.ContentValues
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.screenlink.android.audio.CallSoundCue
 import app.screenlink.android.audio.CallSoundPlayer
+import app.screenlink.android.data.ConversationMeta
+import app.screenlink.android.data.DirectAvatarRequest
+import app.screenlink.android.data.DirectAvatarUpdate
+import app.screenlink.android.data.DirectMediaChunk
+import app.screenlink.android.data.DirectMediaMetadata
+import app.screenlink.android.data.DirectMediaRequest
+import app.screenlink.android.data.DirectMessageAck
+import app.screenlink.android.data.DirectReactionEvent
+import app.screenlink.android.data.DirectReplyPayload
+import app.screenlink.android.data.DirectTypingEvent
+import app.screenlink.android.data.IncomingDirectMessage
+import app.screenlink.android.data.LocalMessageDatabase
 import app.screenlink.android.data.ProfilePreferences
+import app.screenlink.android.data.RealtimeDmClient
 import app.screenlink.android.data.SupabaseRepository
 import app.screenlink.android.model.ActiveSession
 import app.screenlink.android.model.AudioSettings
 import app.screenlink.android.model.ChatDelivery
 import app.screenlink.android.model.ChatMessage
+import app.screenlink.android.model.FriendEntry
 import app.screenlink.android.model.FriendsUiState
+import app.screenlink.android.model.HomeTab
 import app.screenlink.android.model.IncomingRoomInvite
+import app.screenlink.android.model.MediaAttachment
+import app.screenlink.android.model.MediaKind
+import app.screenlink.android.model.MediaStatus
 import app.screenlink.android.model.OwnedRoomSession
+import app.screenlink.android.model.ReplyPreview
 import app.screenlink.android.model.RoomEntry
 import app.screenlink.android.model.RoomMode
 import app.screenlink.android.model.RoomParticipant
@@ -23,6 +53,7 @@ import app.screenlink.android.model.ScreenShareSettings
 import app.screenlink.android.model.VideoFps
 import app.screenlink.android.model.VideoResolution
 import app.screenlink.android.model.RoomUiState
+import app.screenlink.android.model.formatStorageBytes
 import app.screenlink.android.protocol.DataChannelChatEvent
 import app.screenlink.android.protocol.ScreenLinkProtocol
 import app.screenlink.android.protocol.ServerEvent
@@ -38,16 +69,24 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.EglBase
 import org.webrtc.VideoTrack
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val preferences = ProfilePreferences(appContext)
     private val supabaseRepo = SupabaseRepository(appContext)
+    private val localDb = LocalMessageDatabase(appContext)
     private val soundPlayer = CallSoundPlayer()
     private val initialAudioSettings = preferences.loadAudioSettings()
     private val initialScreenSettings = preferences.loadScreenSettings()
@@ -59,6 +98,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             savedOwnerSession = preferences.loadOwnedSession(),
             audioSettings = initialAudioSettings,
             screenSettings = initialScreenSettings,
+            mutedConversationIds = preferences.loadMutedConversations(),
             friendsState = FriendsUiState(signedIn = supabaseRepo.isSignedIn)
         )
     )
@@ -70,13 +110,83 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val seenIncomingInviteIds = LinkedHashSet<String>()
     private val pendingFriendInviteIds = LinkedHashSet<String>()
     private var copyFeedbackJob: Job? = null
+    private var noticeJob: Job? = null
     private var friendsPollingJob: Job? = null
+    private val typingClearJobs = ConcurrentHashMap<String, Job>()
+    private val incomingMediaBuffers = ConcurrentHashMap<String, IncomingMediaBuffer>()
+    private val mediaMetaById = ConcurrentHashMap<String, PendingIncomingMediaMeta>()
+    private val mediaRequestTimeoutJobs = ConcurrentHashMap<String, Job>()
+    private val mediaRequestConversationIds = ConcurrentHashMap<String, String>()
+    private val localPeerAvatars = ConcurrentHashMap<String, String>()
+    private val avatarBroadcastedToPeers = ConcurrentHashMap.newKeySet<String>()
+    private val avatarRequestedPeers = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var lastTypingSentAtMs = 0L
+    @Volatile
+    private var lastTypingSentValue = false
+    @Volatile
+    private var lastTypingRecipientId: String? = null
     @Volatile
     private var chatSheetOpen = false
     @Volatile
     private var hasJoinedRoom = false
     @Volatile
     private var callSoundConnectedPlayed = false
+
+    private class IncomingMediaBuffer(
+        @Volatile var messageId: String,
+        @Volatile var senderId: String,
+        @Volatile var total: Int,
+        val chunks: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap(),
+        @Volatile var assembling: Boolean = false
+    )
+
+    private data class PendingIncomingMediaMeta(
+        val messageId: String,
+        val conversationId: String,
+        val senderId: String,
+        val mime: String,
+        val totalChunks: Int
+    )
+
+    private data class PreparedMedia(
+        val kind: MediaKind,
+        val mime: String,
+        val name: String,
+        val bytes: ByteArray,
+        val width: Int,
+        val height: Int,
+        val durationMs: Long,
+        val thumbBase64: String?
+    )
+
+    private val dmClient = RealtimeDmClient(
+        scope = viewModelScope,
+        onIncomingDm = { dm ->
+            viewModelScope.launch(Dispatchers.Main) { handleIncomingDm(dm) }
+        },
+        onDmAck = { ack ->
+            viewModelScope.launch(Dispatchers.Main) { handleDmAck(ack) }
+        },
+        onMediaChunk = { chunk ->
+            viewModelScope.launch(Dispatchers.IO) { handleIncomingMediaChunk(chunk) }
+        },
+        onMediaReq = { req ->
+            viewModelScope.launch(Dispatchers.IO) { handleIncomingMediaReq(req) }
+        },
+        onReaction = { reaction ->
+            viewModelScope.launch(Dispatchers.Main) { handleIncomingReaction(reaction) }
+        },
+        onTyping = { typing ->
+            viewModelScope.launch(Dispatchers.Main) { handleIncomingTyping(typing) }
+        },
+        onAvatarUpdate = { update ->
+            viewModelScope.launch(Dispatchers.Main) { handleIncomingAvatar(update) }
+        },
+        onAvatarRequest = { req ->
+            viewModelScope.launch(Dispatchers.Main) { handleIncomingAvatarRequest(req) }
+        }
+    )
 
     private val signalingClient = SignalingClient(
         scope = viewModelScope,
@@ -143,6 +253,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     val eglBaseContext: EglBase.Context get() = webRtcManager.eglBase.eglBaseContext
     val localScreenTrack: StateFlow<VideoTrack?> get() = webRtcManager.localScreenTrack
     val remoteScreenTracks: StateFlow<Map<String, VideoTrack>> get() = webRtcManager.remoteScreenTracks
+    val currentAccountUserId: String? get() = supabaseRepo.currentUserId
 
     init {
         webRtcManager.setOutputVolume(initialAudioSettings.outputVolume)
@@ -157,12 +268,1523 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 stopScreenShare()
             }
         }
+        reloadConversations()
         if (supabaseRepo.isSignedIn) {
             bootstrapSignedInSocial()
         }
     }
 
+    fun setHomeTab(tab: HomeTab) {
+        _uiState.update { it.copy(homeTab = tab) }
+    }
+
+    private fun reloadConversations() {
+        viewModelScope.launch {
+            val list = withContext(Dispatchers.IO) { localDb.listConversations() }
+            for (conv in list) {
+                val peerId = conv.peerUserId ?: continue
+                if (conv.avatar.startsWith("data:image/", ignoreCase = true)) {
+                    localPeerAvatars[peerId] = conv.avatar
+                }
+            }
+            _uiState.update { state ->
+                state.copy(
+                    conversations = list,
+                    friendsState = state.friendsState.copy(
+                        friends = state.friendsState.friends.map(::mergePeerAvatar)
+                    )
+                )
+            }
+        }
+    }
+
+    private fun mergePeerAvatar(friend: FriendEntry): FriendEntry {
+        val cached = localPeerAvatars[friend.profile.id]
+        return if (!cached.isNullOrBlank() && cached.startsWith("data:image/", ignoreCase = true)) {
+            friend.copy(profile = friend.profile.copy(avatar = cached))
+        } else {
+            friend
+        }
+    }
+
+    fun openDirectChat(
+        peerUserId: String,
+        displayName: String,
+        handle: String,
+        avatar: String
+    ) {
+        if (peerUserId.isBlank()) return
+        val convId = LocalMessageDatabase.dmConversationId(peerUserId)
+        _uiState.update { state ->
+            state.copy(
+                activeDmConversationId = convId,
+                activeDmMessages = if (state.activeDmConversationId == convId) state.activeDmMessages else emptyList(),
+                conversations = state.conversations.map { conv ->
+                    if (conv.id == convId) conv.copy(unreadCount = 0) else conv
+                }
+            )
+        }
+        viewModelScope.launch {
+            val (msgs, convs) = withContext(Dispatchers.IO) {
+                localDb.upsertConversation(
+                    id = convId,
+                    kind = "dm",
+                    peerUserId = peerUserId,
+                    title = displayName,
+                    handle = handle,
+                    avatar = avatar
+                )
+                localDb.markConversationRead(convId)
+                localDb.getMessages(convId) to localDb.listConversations()
+            }
+            _uiState.update { state ->
+                if (state.activeDmConversationId == convId) {
+                    state.copy(activeDmMessages = msgs, conversations = convs)
+                } else {
+                    state.copy(conversations = convs)
+                }
+            }
+        }
+    }
+
+    fun closeDirectChat() {
+        notifyDirectTyping(false)
+        _uiState.update { it.copy(activeDmConversationId = null, activeDmMessages = emptyList()) }
+        reloadConversations()
+    }
+
+    fun notifyDirectTyping(typing: Boolean) {
+        val state = _uiState.value
+        val convId = state.activeDmConversationId ?: return
+        val selfId = supabaseRepo.currentUserId ?: return
+        val conv = state.conversations.firstOrNull { it.id == convId }
+        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: return
+        val now = System.currentTimeMillis()
+        if (typing) {
+            if (lastTypingRecipientId == peerUserId && lastTypingSentValue && (now - lastTypingSentAtMs) < 2_000L) {
+                return
+            }
+        } else {
+            if (!lastTypingSentValue && lastTypingRecipientId == peerUserId) {
+                return
+            }
+        }
+        lastTypingSentAtMs = now
+        lastTypingSentValue = typing
+        lastTypingRecipientId = peerUserId
+        viewModelScope.launch {
+            val token = supabaseRepo.currentAccessToken()
+            dmClient.sendTyping(
+                recipientId = peerUserId,
+                senderId = selfId,
+                typing = typing,
+                accessToken = token
+            )
+        }
+    }
+
+    fun sendDirectMessage(rawText: String, replyTo: ReplyPreview? = null): Boolean {
+        val text = ScreenLinkProtocol.normalizeChatText(rawText)
+        val state = _uiState.value
+        val convId = state.activeDmConversationId ?: return false
+        val selfId = supabaseRepo.currentUserId ?: return false
+        if (text.isBlank()) return false
+
+        val conv = state.conversations.firstOrNull { it.id == convId }
+        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: return false
+        val friendProfile = state.friendsState.friends.firstOrNull { it.profile.id == peerUserId }?.profile
+        val ownCloud = state.friendsState.ownProfile
+        val senderName = ownCloud?.displayName?.ifBlank { state.profile.name } ?: state.profile.name
+        val senderHandle = ownCloud?.username.orEmpty()
+        val senderAvatar = if (state.profile.avatar.startsWith("data:image/", ignoreCase = true)) {
+            "orbit"
+        } else {
+            ownCloud?.avatar?.ifBlank { state.profile.avatar } ?: state.profile.avatar
+        }
+        val now = System.currentTimeMillis()
+        val messageId = "$selfId-$now-${ScreenLinkProtocol.randomBase64Url(4)}"
+
+        notifyDirectTyping(false)
+
+        val message = ChatMessage(
+            id = messageId,
+            senderId = selfId,
+            senderName = senderName,
+            text = text,
+            sentAt = now,
+            delivery = ChatDelivery.SENT,
+            replyTo = replyTo
+        )
+        val meta = ConversationMeta(
+            kind = "dm",
+            peerUserId = peerUserId,
+            title = friendProfile?.displayName ?: conv?.title ?: "Amigo",
+            handle = friendProfile?.username ?: conv?.handle.orEmpty(),
+            avatar = friendProfile?.avatar ?: conv?.avatar ?: "orbit"
+        )
+
+        // Optimistic local-first update
+        _uiState.update { current ->
+            if (current.activeDmConversationId == convId) {
+                current.copy(activeDmMessages = current.activeDmMessages + message)
+            } else {
+                current
+            }
+        }
+
+        viewModelScope.launch {
+            val (savedMsgs, savedConvs) = withContext(Dispatchers.IO) {
+                localDb.saveMessage(
+                    conversationId = convId,
+                    message = message,
+                    incrementUnread = false,
+                    conversationMeta = meta
+                )
+                localDb.getMessages(convId) to localDb.listConversations()
+            }
+            _uiState.update { current ->
+                if (current.activeDmConversationId == convId) {
+                    current.copy(activeDmMessages = savedMsgs, conversations = savedConvs)
+                } else {
+                    current.copy(conversations = savedConvs)
+                }
+            }
+
+            val token = supabaseRepo.currentAccessToken()
+            val deliveredToRelay = dmClient.sendDm(
+                recipientId = peerUserId,
+                message = IncomingDirectMessage(
+                    id = messageId,
+                    senderId = selfId,
+                    senderName = senderName,
+                    senderHandle = senderHandle,
+                    senderAvatar = senderAvatar,
+                    recipientId = peerUserId,
+                    text = text,
+                    sentAt = now,
+                    replyTo = replyTo?.let { DirectReplyPayload(it.id, it.senderName, it.text) }
+                ),
+                accessToken = token
+            )
+            if (!deliveredToRelay) {
+                val updatedMsgs = withContext(Dispatchers.IO) {
+                    localDb.updateMessageDelivery(messageId, ChatDelivery.FAILED)
+                    localDb.getMessages(convId)
+                }
+                _uiState.update { current ->
+                    if (current.activeDmConversationId == convId) {
+                        current.copy(activeDmMessages = updatedMsgs)
+                    } else {
+                        current
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    fun sendDirectMedia(uri: Uri, caption: String = "", replyTo: ReplyPreview? = null) {
+        val state = _uiState.value
+        val convId = state.activeDmConversationId ?: return
+        val selfId = supabaseRepo.currentUserId ?: return
+        val conv = state.conversations.firstOrNull { it.id == convId }
+        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: return
+        val friendProfile = state.friendsState.friends.firstOrNull { it.profile.id == peerUserId }?.profile
+        val ownCloud = state.friendsState.ownProfile
+        val senderName = ownCloud?.displayName?.ifBlank { state.profile.name } ?: state.profile.name
+        val senderHandle = ownCloud?.username.orEmpty()
+        val senderAvatar = if (state.profile.avatar.startsWith("data:image/", ignoreCase = true)) {
+            "orbit"
+        } else {
+            ownCloud?.avatar?.ifBlank { state.profile.avatar } ?: state.profile.avatar
+        }
+        val normalizedCaption = ScreenLinkProtocol.normalizeChatText(caption)
+
+        notifyDirectTyping(false)
+
+        viewModelScope.launch {
+            val preparedResult = withContext(Dispatchers.IO) {
+                prepareMediaFromUri(uri)
+            }
+            val prepared = preparedResult.getOrElse { err ->
+                _uiState.update {
+                    it.copy(errorMessage = err.message ?: "Não foi possível preparar a mídia.")
+                }
+                return@launch
+            }
+
+            val now = System.currentTimeMillis()
+            val messageId = "$selfId-$now-${ScreenLinkProtocol.randomBase64Url(4)}"
+            val mediaId = "m-$now-${ScreenLinkProtocol.randomBase64Url(6)}"
+            val totalChunks = max(1, (prepared.bytes.size + RealtimeDmClient.MEDIA_CHUNK_BYTES - 1) / RealtimeDmClient.MEDIA_CHUNK_BYTES)
+
+            val savedFile = withContext(Dispatchers.IO) {
+                localDb.saveMediaBytes(mediaId, prepared.bytes, prepared.mime)
+            }
+
+            val attachment = MediaAttachment(
+                id = mediaId,
+                kind = prepared.kind,
+                mime = prepared.mime,
+                localPath = savedFile.absolutePath,
+                name = prepared.name,
+                size = prepared.bytes.size.toLong(),
+                width = prepared.width,
+                height = prepared.height,
+                durationMs = prepared.durationMs,
+                thumbBase64 = prepared.thumbBase64,
+                status = MediaStatus.READY,
+                totalChunks = totalChunks
+            )
+            val message = ChatMessage(
+                id = messageId,
+                senderId = selfId,
+                senderName = senderName,
+                text = normalizedCaption,
+                sentAt = now,
+                delivery = ChatDelivery.PENDING,
+                media = attachment,
+                replyTo = replyTo
+            )
+            val meta = ConversationMeta(
+                kind = "dm",
+                peerUserId = peerUserId,
+                title = friendProfile?.displayName ?: conv?.title ?: "Amigo",
+                handle = friendProfile?.username ?: conv?.handle.orEmpty(),
+                avatar = friendProfile?.avatar ?: conv?.avatar ?: "orbit"
+            )
+
+            val (savedMsgs, savedConvs) = withContext(Dispatchers.IO) {
+                localDb.saveMessage(
+                    conversationId = convId,
+                    message = message,
+                    incrementUnread = false,
+                    conversationMeta = meta
+                )
+                localDb.getMessages(convId) to localDb.listConversations()
+            }
+            _uiState.update { current ->
+                current.copy(
+                    conversations = savedConvs,
+                    activeDmMessages = if (current.activeDmConversationId == convId) savedMsgs else current.activeDmMessages
+                )
+            }
+
+            val token = supabaseRepo.currentAccessToken()
+            val headerOk = dmClient.sendDm(
+                recipientId = peerUserId,
+                message = IncomingDirectMessage(
+                    id = messageId,
+                    senderId = selfId,
+                    senderName = senderName,
+                    senderHandle = senderHandle,
+                    senderAvatar = senderAvatar,
+                    recipientId = peerUserId,
+                    text = normalizedCaption,
+                    sentAt = now,
+                    replyTo = replyTo?.let { DirectReplyPayload(it.id, it.senderName, it.text) },
+                    media = DirectMediaMetadata(
+                        id = mediaId,
+                        kind = when (prepared.kind) {
+                            MediaKind.VIDEO -> "video"
+                            MediaKind.AUDIO -> "audio"
+                            MediaKind.IMAGE -> "image"
+                        },
+                        mime = prepared.mime,
+                        name = prepared.name,
+                        size = prepared.bytes.size.toLong(),
+                        width = prepared.width,
+                        height = prepared.height,
+                        durationMs = prepared.durationMs,
+                        totalChunks = totalChunks,
+                        thumbBase64 = prepared.thumbBase64
+                    )
+                ),
+                accessToken = token
+            )
+            // On-demand download: do NOT auto-stream chunks; wait for recipient's dm-media-req.
+            markMessageDeliveryAndClearProgress(
+                convId = convId,
+                messageId = messageId,
+                delivery = if (headerOk) ChatDelivery.SENT else ChatDelivery.FAILED
+            )
+        }
+    }
+
+    fun sendDirectAudio(file: File, durationMs: Long, replyTo: ReplyPreview? = null) {
+        val state = _uiState.value
+        val convId = state.activeDmConversationId ?: run {
+            runCatching { file.delete() }
+            return
+        }
+        val selfId = supabaseRepo.currentUserId ?: run {
+            runCatching { file.delete() }
+            return
+        }
+        val conv = state.conversations.firstOrNull { it.id == convId }
+        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: run {
+            runCatching { file.delete() }
+            return
+        }
+        if (!file.isFile) {
+            _uiState.update { it.copy(errorMessage = "Não foi possível ler o áudio gravado.") }
+            return
+        }
+        val fileLen = file.length()
+        if (fileLen <= 0L) {
+            runCatching { file.delete() }
+            _uiState.update { it.copy(errorMessage = "Áudio vazio — tente gravar novamente.") }
+            return
+        }
+        if (fileLen > MAX_AUDIO_BYTES) {
+            runCatching { file.delete() }
+            showStatusNotice("Áudio muito grande (máx. 6 MB).")
+            return
+        }
+
+        val friendProfile = state.friendsState.friends.firstOrNull { it.profile.id == peerUserId }?.profile
+        val ownCloud = state.friendsState.ownProfile
+        val senderName = ownCloud?.displayName?.ifBlank { state.profile.name } ?: state.profile.name
+        val senderHandle = ownCloud?.username.orEmpty()
+        val senderAvatar = if (state.profile.avatar.startsWith("data:image/", ignoreCase = true)) {
+            "orbit"
+        } else {
+            ownCloud?.avatar?.ifBlank { state.profile.avatar } ?: state.profile.avatar
+        }
+
+        notifyDirectTyping(false)
+
+        viewModelScope.launch {
+            val savedResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = file.readBytes()
+                    if (bytes.isEmpty() || bytes.size > MAX_AUDIO_BYTES) {
+                        error("Tamanho de áudio inválido.")
+                    }
+                    val now = System.currentTimeMillis()
+                    val messageId = "$selfId-$now-${ScreenLinkProtocol.randomBase64Url(4)}"
+                    val mediaId = "a-$now-${ScreenLinkProtocol.randomBase64Url(6)}"
+                    val savedFile = localDb.saveMediaBytes(mediaId, bytes, "audio/mp4")
+                    Triple(messageId, mediaId, Pair(now, savedFile to bytes.size))
+                }.also {
+                    runCatching { file.delete() }
+                }
+            }
+            val (messageId, mediaId, pair) = savedResult.getOrElse { err ->
+                _uiState.update {
+                    it.copy(errorMessage = err.message ?: "Não foi possível salvar o áudio.")
+                }
+                return@launch
+            }
+            val (now, fileAndSize) = pair
+            val (savedFile, byteCount) = fileAndSize
+            val safeDurationMs = durationMs.coerceIn(0L, MAX_AUDIO_DURATION_MS)
+            val totalChunks = max(1, (byteCount + RealtimeDmClient.MEDIA_CHUNK_BYTES - 1) / RealtimeDmClient.MEDIA_CHUNK_BYTES)
+
+            val attachment = MediaAttachment(
+                id = mediaId,
+                kind = MediaKind.AUDIO,
+                mime = "audio/mp4",
+                localPath = savedFile.absolutePath,
+                name = "audio.m4a",
+                size = byteCount.toLong(),
+                width = 0,
+                height = 0,
+                durationMs = safeDurationMs,
+                thumbBase64 = null,
+                status = MediaStatus.READY,
+                totalChunks = totalChunks
+            )
+            val message = ChatMessage(
+                id = messageId,
+                senderId = selfId,
+                senderName = senderName,
+                text = "",
+                sentAt = now,
+                delivery = ChatDelivery.PENDING,
+                media = attachment,
+                replyTo = replyTo
+            )
+            val meta = ConversationMeta(
+                kind = "dm",
+                peerUserId = peerUserId,
+                title = friendProfile?.displayName ?: conv?.title ?: "Amigo",
+                handle = friendProfile?.username ?: conv?.handle.orEmpty(),
+                avatar = friendProfile?.avatar ?: conv?.avatar ?: "orbit"
+            )
+
+            val (savedMsgs, savedConvs) = withContext(Dispatchers.IO) {
+                localDb.saveMessage(
+                    conversationId = convId,
+                    message = message,
+                    incrementUnread = false,
+                    conversationMeta = meta
+                )
+                localDb.getMessages(convId) to localDb.listConversations()
+            }
+            _uiState.update { current ->
+                current.copy(
+                    conversations = savedConvs,
+                    activeDmMessages = if (current.activeDmConversationId == convId) savedMsgs else current.activeDmMessages
+                )
+            }
+
+            val token = supabaseRepo.currentAccessToken()
+            val headerOk = dmClient.sendDm(
+                recipientId = peerUserId,
+                message = IncomingDirectMessage(
+                    id = messageId,
+                    senderId = selfId,
+                    senderName = senderName,
+                    senderHandle = senderHandle,
+                    senderAvatar = senderAvatar,
+                    recipientId = peerUserId,
+                    text = "",
+                    sentAt = now,
+                    replyTo = replyTo?.let { DirectReplyPayload(it.id, it.senderName, it.text) },
+                    media = DirectMediaMetadata(
+                        id = mediaId,
+                        kind = "audio",
+                        mime = "audio/mp4",
+                        name = "audio.m4a",
+                        size = byteCount.toLong(),
+                        width = 0,
+                        height = 0,
+                        durationMs = safeDurationMs,
+                        totalChunks = totalChunks,
+                        thumbBase64 = null
+                    )
+                ),
+                accessToken = token
+            )
+            // On-demand download: do NOT auto-stream chunks; wait for recipient's dm-media-req.
+            markMessageDeliveryAndClearProgress(
+                convId = convId,
+                messageId = messageId,
+                delivery = if (headerOk) ChatDelivery.SENT else ChatDelivery.FAILED
+            )
+        }
+    }
+
+    private suspend fun markMessageDeliveryAndClearProgress(
+        convId: String,
+        messageId: String,
+        delivery: ChatDelivery
+    ) {
+        val updatedMsgs = withContext(Dispatchers.IO) {
+            localDb.updateMessageDelivery(messageId, delivery)
+            if (_uiState.value.activeDmConversationId == convId) localDb.getMessages(convId) else null
+        }
+        _uiState.update { current ->
+            current.copy(
+                mediaTransferProgress = current.mediaTransferProgress - messageId,
+                activeDmMessages = if (updatedMsgs != null && current.activeDmConversationId == convId) {
+                    updatedMsgs
+                } else {
+                    current.activeDmMessages
+                }
+            )
+        }
+    }
+
+    private suspend fun streamMediaChunks(
+        recipientId: String,
+        messageId: String,
+        mediaId: String,
+        senderId: String,
+        bytes: ByteArray,
+        onProgress: ((Float) -> Unit)? = null
+    ): Boolean {
+        val chunkSize = RealtimeDmClient.MEDIA_CHUNK_BYTES
+        val total = max(1, (bytes.size + chunkSize - 1) / chunkSize)
+        val encoder = Base64.getEncoder()
+        var allOk = true
+        for (index in 0 until total) {
+            val start = index * chunkSize
+            val end = min(bytes.size, start + chunkSize)
+            val slice = bytes.copyOfRange(start, end)
+            val b64 = encoder.encodeToString(slice)
+            val token = supabaseRepo.currentAccessToken()
+            val sent = dmClient.sendMediaChunk(
+                recipientId = recipientId,
+                chunk = DirectMediaChunk(
+                    messageId = messageId,
+                    mediaId = mediaId,
+                    senderId = senderId,
+                    recipientId = recipientId,
+                    index = index,
+                    total = total,
+                    dataBase64 = b64
+                ),
+                accessToken = token
+            )
+            if (!sent) {
+                allOk = false
+                break
+            }
+            onProgress?.invoke(((index + 1).toFloat() / total.toFloat()).coerceIn(0f, 1f))
+            if (index < total - 1) {
+                delay(RealtimeDmClient.MEDIA_CHUNK_DELAY_MS)
+            }
+        }
+        return allOk
+    }
+
+    fun requestMissingMedia(messageId: String, mediaId: String, peerUserId: String) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        if (messageId.isBlank() || mediaId.isBlank() || peerUserId.isBlank()) return
+        val convId = LocalMessageDatabase.dmConversationId(peerUserId)
+        mediaRequestConversationIds[messageId] = convId
+        viewModelScope.launch {
+            val updatedMsgs = withContext(Dispatchers.IO) {
+                localDb.updateMessageMediaStatus(messageId, MediaStatus.TRANSFERRING)
+                if (_uiState.value.activeDmConversationId == convId) localDb.getMessages(convId) else null
+            }
+            _uiState.update { state ->
+                state.copy(
+                    activeDmMessages = if (updatedMsgs != null && state.activeDmConversationId == convId) {
+                        updatedMsgs
+                    } else {
+                        state.activeDmMessages
+                    },
+                    mediaTransferProgress = state.mediaTransferProgress + (messageId to 0.02f)
+                )
+            }
+            scheduleMediaRequestTimeout(messageId, convId)
+            val token = supabaseRepo.currentAccessToken()
+            val sent = dmClient.sendMediaRequest(
+                recipientId = peerUserId,
+                messageId = messageId,
+                mediaId = mediaId,
+                senderId = selfId,
+                accessToken = token
+            )
+            if (!sent) {
+                revertTimedOutMediaRequest(messageId, convId)
+            }
+        }
+    }
+
+    private fun scheduleMediaRequestTimeout(messageId: String, convId: String) {
+        mediaRequestTimeoutJobs.remove(messageId)?.cancel()
+        mediaRequestTimeoutJobs[messageId] = viewModelScope.launch {
+            delay(MEDIA_REQUEST_TIMEOUT_MS)
+            revertTimedOutMediaRequest(messageId, convId)
+        }
+    }
+
+    private suspend fun revertTimedOutMediaRequest(messageId: String, convId: String) {
+        mediaRequestTimeoutJobs.remove(messageId)?.cancel()
+        mediaRequestConversationIds.remove(messageId)
+        val result = withContext(Dispatchers.IO) {
+            val existing = localDb.getMessages(convId).firstOrNull { it.id == messageId }
+            if (existing?.media?.status == MediaStatus.READY) {
+                return@withContext null
+            }
+            localDb.updateMessageMediaStatus(messageId, MediaStatus.MISSING)
+            if (_uiState.value.activeDmConversationId == convId) localDb.getMessages(convId) else emptyList()
+        } ?: return
+        _uiState.update { state ->
+            state.copy(
+                activeDmMessages = if (state.activeDmConversationId == convId && result.isNotEmpty()) {
+                    result
+                } else {
+                    state.activeDmMessages
+                },
+                mediaTransferProgress = state.mediaTransferProgress - messageId
+            )
+        }
+        showStatusNotice("Amigo offline — tente baixar quando ele estiver online.")
+    }
+
+    fun toggleDirectReaction(messageId: String, emoji: String) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        val state = _uiState.value
+        val convId = state.activeDmConversationId ?: return
+        val conv = state.conversations.firstOrNull { it.id == convId }
+        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: return
+        viewModelScope.launch {
+            val newReactions = withContext(Dispatchers.IO) {
+                localDb.toggleReaction(messageId, emoji, selfId)
+            }
+            _uiState.update { current ->
+                if (current.activeDmConversationId == convId) {
+                    current.copy(
+                        activeDmMessages = current.activeDmMessages.map { msg ->
+                            if (msg.id == messageId) msg.copy(reactions = newReactions) else msg
+                        }
+                    )
+                } else {
+                    current
+                }
+            }
+            val token = supabaseRepo.currentAccessToken()
+            dmClient.sendReaction(
+                recipientId = peerUserId,
+                messageId = messageId,
+                senderId = selfId,
+                emoji = emoji,
+                accessToken = token
+            )
+        }
+    }
+
+    fun deleteDirectMessage(messageId: String) {
+        viewModelScope.launch {
+            val (convId, msgs, convs) = withContext(Dispatchers.IO) {
+                val affected = localDb.deleteMessage(messageId)
+                val activeId = _uiState.value.activeDmConversationId
+                val updatedMsgs = if (activeId != null && activeId == affected) localDb.getMessages(activeId) else null
+                Triple(affected, updatedMsgs, localDb.listConversations())
+            }
+            _uiState.update { state ->
+                state.copy(
+                    conversations = convs,
+                    activeDmMessages = if (msgs != null && state.activeDmConversationId == convId) msgs else state.activeDmMessages,
+                    mediaTransferProgress = state.mediaTransferProgress - messageId
+                )
+            }
+        }
+    }
+
+    private fun handleIncomingDm(dm: IncomingDirectMessage) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        if (dm.senderId.isBlank() || dm.senderId == selfId) return
+        val normalizedText = ScreenLinkProtocol.normalizeChatText(dm.text)
+        val dmMedia = dm.media
+        if (normalizedText.isBlank() && dmMedia == null) return
+
+        val convId = LocalMessageDatabase.dmConversationId(dm.senderId)
+        val isOpen = _uiState.value.activeDmConversationId == convId
+        val attachment = dmMedia?.let { m ->
+            MediaAttachment(
+                id = m.id,
+                kind = when {
+                    m.kind.equals("video", ignoreCase = true) -> MediaKind.VIDEO
+                    m.kind.equals("audio", ignoreCase = true) -> MediaKind.AUDIO
+                    else -> MediaKind.IMAGE
+                },
+                mime = m.mime,
+                localPath = null,
+                name = m.name,
+                size = m.size,
+                width = m.width,
+                height = m.height,
+                durationMs = m.durationMs,
+                thumbBase64 = m.thumbBase64,
+                status = MediaStatus.MISSING,
+                totalChunks = m.totalChunks
+            )
+        }
+        val replyTo = dm.replyTo?.let { r ->
+            ReplyPreview(id = r.id, senderName = r.senderName, text = r.text)
+        }
+        val message = ChatMessage(
+            id = dm.id,
+            senderId = dm.senderId,
+            senderName = dm.senderName,
+            text = normalizedText,
+            sentAt = dm.sentAt,
+            system = false,
+            delivery = null,
+            media = attachment,
+            replyTo = replyTo
+        )
+        val meta = ConversationMeta(
+            kind = "dm",
+            peerUserId = dm.senderId,
+            title = dm.senderName,
+            handle = dm.senderHandle,
+            avatar = dm.senderAvatar
+        )
+
+        if (dmMedia != null) {
+            mediaMetaById[dmMedia.id] = PendingIncomingMediaMeta(
+                messageId = dm.id,
+                conversationId = convId,
+                senderId = dm.senderId,
+                mime = dmMedia.mime,
+                totalChunks = max(1, dmMedia.totalChunks)
+            )
+        }
+
+        // Clear typing indicator for sender since they sent a message
+        typingClearJobs.remove(dm.senderId)?.cancel()
+
+        viewModelScope.launch {
+            val (inserted, msgs, convs) = withContext(Dispatchers.IO) {
+                val wasInserted = localDb.saveMessage(
+                    conversationId = convId,
+                    message = message,
+                    incrementUnread = !isOpen,
+                    conversationMeta = meta
+                )
+                if (isOpen) {
+                    localDb.markConversationRead(convId)
+                }
+                val loadedMsgs = if (isOpen) localDb.getMessages(convId) else emptyList()
+                Triple(wasInserted, loadedMsgs, localDb.listConversations())
+            }
+            _uiState.update { state ->
+                state.copy(
+                    typingPeerIds = state.typingPeerIds - dm.senderId,
+                    conversations = convs,
+                    activeDmMessages = if (state.activeDmConversationId == convId) msgs else state.activeDmMessages
+                )
+            }
+            if (inserted && convId !in _uiState.value.mutedConversationIds) {
+                playCue(CallSoundCue.PARTICIPANT_JOINED)
+            }
+            val token = supabaseRepo.currentAccessToken()
+            dmClient.sendAck(
+                recipientId = dm.senderId,
+                messageId = dm.id,
+                senderId = selfId,
+                accessToken = token
+            )
+        }
+    }
+
+    private suspend fun handleIncomingMediaChunk(chunk: DirectMediaChunk) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        if (chunk.senderId == selfId) return
+        val rawBase64 = chunk.dataBase64.substringAfter("base64,", chunk.dataBase64).replace("\\s+".toRegex(), "")
+        val decoded = runCatching { Base64.getDecoder().decode(rawBase64) }.getOrNull() ?: return
+
+        val buffer = incomingMediaBuffers.compute(chunk.mediaId) { _, existing ->
+            existing ?: IncomingMediaBuffer(
+                messageId = chunk.messageId,
+                senderId = chunk.senderId,
+                total = chunk.total
+            )
+        } ?: return
+
+        buffer.total = max(buffer.total, chunk.total)
+        if (buffer.messageId.isBlank()) buffer.messageId = chunk.messageId
+        buffer.chunks[chunk.index] = decoded
+
+        val progress = (buffer.chunks.size.toFloat() / max(1, buffer.total).toFloat()).coerceIn(0f, 1f)
+        val meta = mediaMetaById[chunk.mediaId]
+        val trackedMessageId = meta?.messageId ?: buffer.messageId
+        val convId = meta?.conversationId
+            ?: mediaRequestConversationIds[trackedMessageId]
+            ?: LocalMessageDatabase.dmConversationId(chunk.senderId)
+        if (buffer.chunks.size < buffer.total) {
+            scheduleMediaRequestTimeout(trackedMessageId, convId)
+        }
+        _uiState.update { state ->
+            state.copy(mediaTransferProgress = state.mediaTransferProgress + (trackedMessageId to progress))
+        }
+
+        if (buffer.chunks.size >= buffer.total) {
+            tryAssembleIncomingMedia(chunk.mediaId, buffer)
+        }
+    }
+
+    private suspend fun tryAssembleIncomingMedia(mediaId: String, buffer: IncomingMediaBuffer) {
+        val meta = mediaMetaById[mediaId]
+        val messageId = meta?.messageId ?: buffer.messageId
+        val senderId = meta?.senderId ?: buffer.senderId
+        val expectedTotal = max(meta?.totalChunks ?: 0, buffer.total)
+        if (expectedTotal <= 0 || buffer.chunks.size < expectedTotal) return
+        synchronized(buffer) {
+            if (buffer.assembling) return
+            buffer.assembling = true
+        }
+        val selfId = supabaseRepo.currentUserId ?: return
+        val out = ByteArrayOutputStream()
+        for (i in 0 until expectedTotal) {
+            val part = buffer.chunks[i]
+            if (part == null) {
+                synchronized(buffer) { buffer.assembling = false }
+                return
+            }
+            out.write(part)
+        }
+        val assembled = out.toByteArray()
+        val mime = meta?.mime ?: "application/octet-stream"
+        val file = localDb.saveMediaBytes(mediaId, assembled, mime)
+        localDb.updateMessageMedia(messageId, file.absolutePath, MediaStatus.READY, assembled.size.toLong())
+
+        incomingMediaBuffers.remove(mediaId)
+        mediaMetaById.remove(mediaId)
+        mediaRequestTimeoutJobs.remove(messageId)?.cancel()
+        mediaRequestConversationIds.remove(messageId)
+
+        val convId = meta?.conversationId ?: LocalMessageDatabase.dmConversationId(senderId)
+        val refreshedMsgs = if (_uiState.value.activeDmConversationId == convId) localDb.getMessages(convId) else null
+        val refreshedConvs = localDb.listConversations()
+
+        withContext(Dispatchers.Main) {
+            _uiState.update { state ->
+                state.copy(
+                    conversations = refreshedConvs,
+                    activeDmMessages = if (refreshedMsgs != null && state.activeDmConversationId == convId) {
+                        refreshedMsgs
+                    } else {
+                        state.activeDmMessages
+                    },
+                    mediaTransferProgress = state.mediaTransferProgress - messageId
+                )
+            }
+        }
+    }
+
+    private suspend fun handleIncomingMediaReq(req: DirectMediaRequest) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        if (req.senderId == selfId || req.senderId.isBlank()) return
+        val file = localDb.findLocalMediaFileByMediaId(req.mediaId) ?: return
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
+        streamMediaChunks(
+            recipientId = req.senderId,
+            messageId = req.messageId,
+            mediaId = req.mediaId,
+            senderId = selfId,
+            bytes = bytes
+        )
+    }
+
+    private fun handleIncomingReaction(event: DirectReactionEvent) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        if (event.senderId == selfId) return
+        viewModelScope.launch {
+            val newReactions = withContext(Dispatchers.IO) {
+                localDb.toggleReaction(event.messageId, event.emoji, event.senderId)
+            }
+            _uiState.update { state ->
+                if (state.activeDmMessages.any { it.id == event.messageId }) {
+                    state.copy(
+                        activeDmMessages = state.activeDmMessages.map { msg ->
+                            if (msg.id == event.messageId) msg.copy(reactions = newReactions) else msg
+                        }
+                    )
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingTyping(event: DirectTypingEvent) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        if (event.senderId == selfId) return
+        typingClearJobs.remove(event.senderId)?.cancel()
+        if (event.typing) {
+            _uiState.update { state ->
+                state.copy(typingPeerIds = state.typingPeerIds + event.senderId)
+            }
+            typingClearJobs[event.senderId] = viewModelScope.launch {
+                delay(3_500L)
+                _uiState.update { state ->
+                    state.copy(typingPeerIds = state.typingPeerIds - event.senderId)
+                }
+                typingClearJobs.remove(event.senderId)
+            }
+        } else {
+            _uiState.update { state ->
+                state.copy(typingPeerIds = state.typingPeerIds - event.senderId)
+            }
+        }
+    }
+
+    private fun handleIncomingAvatar(update: DirectAvatarUpdate) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        if (update.senderId.isBlank() || update.senderId == selfId) return
+        val normalized = ScreenLinkProtocol.normalizeAvatar(update.avatar)
+        if (normalized.startsWith("data:image/", ignoreCase = true)) {
+            localPeerAvatars[update.senderId] = normalized
+        } else {
+            localPeerAvatars.remove(update.senderId)
+        }
+        val convId = LocalMessageDatabase.dmConversationId(update.senderId)
+        viewModelScope.launch {
+            val convs = withContext(Dispatchers.IO) {
+                localDb.updateConversationAvatar(convId, normalized)
+                localDb.listConversations()
+            }
+            _uiState.update { state ->
+                state.copy(
+                    conversations = convs,
+                    friendsState = state.friendsState.copy(
+                        friends = state.friendsState.friends.map { friend ->
+                            if (friend.profile.id == update.senderId) {
+                                friend.copy(profile = friend.profile.copy(avatar = normalized))
+                            } else {
+                                friend
+                            }
+                        }
+                    )
+                )
+            }
+        }
+    }
+
+    private fun handleIncomingAvatarRequest(req: DirectAvatarRequest) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        if (req.senderId.isBlank() || req.senderId == selfId) return
+        val ownAvatar = _uiState.value.profile.avatar
+        if (!ownAvatar.startsWith("data:image/", ignoreCase = true)) return
+        viewModelScope.launch {
+            val token = supabaseRepo.currentAccessToken()
+            dmClient.sendAvatarBroadcast(
+                recipientId = req.senderId,
+                senderId = selfId,
+                avatar = ownAvatar,
+                accessToken = token
+            )
+        }
+    }
+
+    private fun broadcastOwnAvatarToFriends(avatar: String) {
+        val selfId = supabaseRepo.currentUserId ?: return
+        val friends = _uiState.value.friendsState.friends
+        if (friends.isEmpty()) return
+        val updatedAt = System.currentTimeMillis()
+        val isCustom = avatar.startsWith("data:image/", ignoreCase = true)
+        viewModelScope.launch {
+            val token = supabaseRepo.currentAccessToken() ?: return@launch
+            for (friend in friends) {
+                if (isCustom && friend.online) {
+                    avatarBroadcastedToPeers.add(friend.profile.id)
+                }
+                dmClient.sendAvatarBroadcast(
+                    recipientId = friend.profile.id,
+                    senderId = selfId,
+                    avatar = avatar,
+                    updatedAt = updatedAt,
+                    accessToken = token
+                )
+            }
+        }
+    }
+
+    fun updateProfilePhoto(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                encodeProfilePhotoDataUrl(uri)
+            }
+            val dataUrl = result.getOrElse { err ->
+                showStatusNotice(err.message ?: "Não foi possível carregar a foto.")
+                return@launch
+            }
+            val current = _uiState.value.profile
+            val updated = current.copy(avatar = dataUrl)
+            preferences.saveProfile(updated)
+            _uiState.update { it.copy(profile = updated) }
+            val selfId = _uiState.value.selfId
+            if (selfId.isNotBlank()) {
+                participantsMap[selfId]?.let { participant ->
+                    participantsMap[selfId] = participant.copy(avatar = updated.avatar)
+                    publishParticipants()
+                }
+                sendSelfMediaState()
+            }
+            avatarBroadcastedToPeers.clear()
+            if (supabaseRepo.isSignedIn) {
+                broadcastOwnAvatarToFriends(dataUrl)
+            }
+            showStatusNotice("Foto de perfil atualizada")
+        }
+    }
+
+    fun removeProfilePhoto() {
+        val current = _uiState.value.profile
+        val updated = current.copy(avatar = "orbit")
+        preferences.saveProfile(updated)
+        _uiState.update { it.copy(profile = updated) }
+        val selfId = _uiState.value.selfId
+        if (selfId.isNotBlank()) {
+            participantsMap[selfId]?.let { participant ->
+                participantsMap[selfId] = participant.copy(avatar = "orbit")
+                publishParticipants()
+            }
+            sendSelfMediaState()
+        }
+        avatarBroadcastedToPeers.clear()
+        if (supabaseRepo.isSignedIn) {
+            broadcastOwnAvatarToFriends("orbit")
+        }
+        showStatusNotice("Foto de perfil removida")
+    }
+
+    private fun encodeProfilePhotoDataUrl(uri: Uri): Result<String> = runCatching {
+        val resolver = appContext.contentResolver
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, boundsOpts)
+        }
+        val srcW = boundsOpts.outWidth.coerceAtLeast(1)
+        val srcH = boundsOpts.outHeight.coerceAtLeast(1)
+        var sampleSize = 1
+        while (min(srcW / sampleSize, srcH / sampleSize) > PROFILE_PHOTO_DIM * 2) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = resolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, decodeOpts)
+        } ?: throw IllegalStateException("Não foi possível ler a imagem selecionada.")
+
+        val rotated = rotateBitmapIfNeeded(uri, decoded)
+        val side = min(rotated.width, rotated.height).coerceAtLeast(1)
+        val cropX = ((rotated.width - side) / 2).coerceAtLeast(0)
+        val cropY = ((rotated.height - side) / 2).coerceAtLeast(0)
+        val cropped = Bitmap.createBitmap(rotated, cropX, cropY, side, side)
+        val square = if (side != PROFILE_PHOTO_DIM) {
+            Bitmap.createScaledBitmap(cropped, PROFILE_PHOTO_DIM, PROFILE_PHOTO_DIM, true)
+        } else {
+            cropped
+        }
+
+        val out = ByteArrayOutputStream()
+        square.compress(Bitmap.CompressFormat.JPEG, PROFILE_PHOTO_QUALITY, out)
+        var bytes = out.toByteArray()
+        if (bytes.size > PROFILE_PHOTO_MAX_BYTES) {
+            out.reset()
+            square.compress(Bitmap.CompressFormat.JPEG, PROFILE_PHOTO_FALLBACK_QUALITY, out)
+            bytes = out.toByteArray()
+        }
+        if (bytes.size > PROFILE_PHOTO_MAX_BYTES) {
+            out.reset()
+            square.compress(Bitmap.CompressFormat.JPEG, 50, out)
+            bytes = out.toByteArray()
+        }
+
+        if (square !== cropped) square.recycle()
+        if (cropped !== rotated) cropped.recycle()
+        if (rotated !== decoded) rotated.recycle()
+        decoded.recycle()
+
+        val dataUrl = "data:image/jpeg;base64,${Base64.getEncoder().encodeToString(bytes)}"
+        if (dataUrl.length > ScreenLinkProtocol.MAX_AVATAR_DATA_URL_LENGTH) {
+            throw IllegalArgumentException("Foto muito grande. Escolha outra imagem.")
+        }
+        dataUrl
+    }
+
+    private fun prepareMediaFromUri(uri: Uri): Result<PreparedMedia> = runCatching {
+        val resolver = appContext.contentResolver
+        val rawMime = resolver.getType(uri).orEmpty().lowercase()
+        val displayName = resolveDisplayName(uri)
+        val isVideo = rawMime.startsWith("video/") ||
+            displayName.endsWith(".mp4", ignoreCase = true) ||
+            displayName.endsWith(".mov", ignoreCase = true) ||
+            displayName.endsWith(".webm", ignoreCase = true)
+
+        if (isVideo) {
+            val outMime = rawMime.ifBlank { "video/mp4" }
+            val out = ByteArrayOutputStream()
+            resolver.openInputStream(uri)?.use { input ->
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_VIDEO_BYTES) {
+                        throw IllegalArgumentException("Vídeo muito grande (máx. 12 MB)")
+                    }
+                    out.write(buf, 0, read)
+                }
+            } ?: throw IllegalStateException("Não foi possível ler o vídeo selecionado.")
+            val bytes = out.toByteArray()
+
+            var durationMs = 0L
+            var width = 0
+            var height = 0
+            var thumbBase64: String? = null
+            val retriever = MediaMetadataRetriever()
+            try {
+                runCatching {
+                    retriever.setDataSource(appContext, uri)
+                    durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                    height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    val frame = retriever.getFrameAtTime(0L)
+                    if (frame != null) {
+                        val thumb = scaleDownBitmap(frame, THUMB_MAX_DIM)
+                        thumbBase64 = encodeBitmapThumbDataUrl(thumb)
+                        if (thumb !== frame) thumb.recycle()
+                        frame.recycle()
+                    }
+                }
+            } finally {
+                runCatching { retriever.release() }
+            }
+
+            PreparedMedia(
+                kind = MediaKind.VIDEO,
+                mime = outMime,
+                name = displayName.ifBlank { "video.mp4" },
+                bytes = bytes,
+                width = width,
+                height = height,
+                durationMs = durationMs,
+                thumbBase64 = thumbBase64
+            )
+        } else {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, boundsOpts)
+            }
+            val srcW = boundsOpts.outWidth.coerceAtLeast(1)
+            val srcH = boundsOpts.outHeight.coerceAtLeast(1)
+            var sampleSize = 1
+            while ((srcW / sampleSize) > IMAGE_MAX_DIM * 2 || (srcH / sampleSize) > IMAGE_MAX_DIM * 2) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = resolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, decodeOpts)
+            } ?: throw IllegalStateException("Não foi possível ler a imagem selecionada.")
+
+            val rotated = rotateBitmapIfNeeded(uri, decoded)
+            val scaled = scaleDownBitmap(rotated, IMAGE_MAX_DIM)
+            val outWidth = scaled.width
+            val outHeight = scaled.height
+
+            val jpegStream = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, IMAGE_JPEG_QUALITY, jpegStream)
+            val jpegBytes = jpegStream.toByteArray()
+
+            val thumb = scaleDownBitmap(scaled, THUMB_MAX_DIM)
+            val thumbDataUrl = encodeBitmapThumbDataUrl(thumb)
+
+            if (thumb !== scaled) thumb.recycle()
+            if (scaled !== rotated) scaled.recycle()
+            if (rotated !== decoded) rotated.recycle()
+            decoded.recycle()
+
+            PreparedMedia(
+                kind = MediaKind.IMAGE,
+                mime = "image/jpeg",
+                name = displayName.ifBlank { "foto.jpg" }.substringBeforeLast('.') + ".jpg",
+                bytes = jpegBytes,
+                width = outWidth,
+                height = outHeight,
+                durationMs = 0L,
+                thumbBase64 = thumbDataUrl
+            )
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        return runCatching {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else ""
+            }.orEmpty()
+        }.getOrDefault("")
+    }
+
+    private fun rotateBitmapIfNeeded(uri: Uri, bitmap: Bitmap): Bitmap {
+        val orientation = runCatching {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                ExifInterface(input).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val degrees = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (degrees == 0f) return bitmap
+        val matrix = Matrix().apply { postRotate(degrees) }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    private fun scaleDownBitmap(source: Bitmap, maxDim: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        val longest = max(w, h)
+        if (longest <= maxDim || longest <= 0) return source
+        val ratio = maxDim.toFloat() / longest.toFloat()
+        val targetW = (w * ratio).roundToInt().coerceAtLeast(1)
+        val targetH = (h * ratio).roundToInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(source, targetW, targetH, true)
+    }
+
+    private fun encodeBitmapThumbDataUrl(bitmap: Bitmap): String {
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, THUMB_JPEG_QUALITY, out)
+        val b64 = Base64.getEncoder().encodeToString(out.toByteArray())
+        return "data:image/jpeg;base64,$b64"
+    }
+
+    private fun handleDmAck(ack: DirectMessageAck) {
+        viewModelScope.launch {
+            val activeId = _uiState.value.activeDmConversationId
+            val updatedMsgs = withContext(Dispatchers.IO) {
+                localDb.updateMessageDelivery(ack.messageId, ChatDelivery.DELIVERED)
+                if (activeId != null) localDb.getMessages(activeId) else null
+            }
+            if (updatedMsgs != null && _uiState.value.activeDmConversationId == activeId) {
+                _uiState.update { it.copy(activeDmMessages = updatedMsgs) }
+            }
+        }
+    }
+
+    fun toggleMuteConversation(conversationId: String) {
+        if (conversationId.isBlank()) return
+        val current = _uiState.value.mutedConversationIds
+        val nowMuted = conversationId !in current
+        val updated = if (nowMuted) current + conversationId else current - conversationId
+        preferences.saveMutedConversations(updated)
+        _uiState.update { it.copy(mutedConversationIds = updated) }
+        showStatusNotice(if (nowMuted) "Conversa silenciada." else "Som ativado.")
+    }
+
+    fun clearDirectConversation(conversationId: String) {
+        viewModelScope.launch {
+            val shouldRefreshStats = _uiState.value.settingsOpen
+            val (convs, stats) = withContext(Dispatchers.IO) {
+                localDb.clearConversation(conversationId)
+                val updatedConvs = localDb.listConversations()
+                val updatedStats = if (shouldRefreshStats) localDb.getStorageStats() else null
+                updatedConvs to updatedStats
+            }
+            _uiState.update { state ->
+                state.copy(
+                    conversations = convs,
+                    storageStats = stats ?: state.storageStats,
+                    activeDmMessages = if (state.activeDmConversationId == conversationId) emptyList() else state.activeDmMessages
+                )
+            }
+            if (shouldRefreshStats) {
+                showStatusNotice("Conversa limpa localmente.")
+            }
+        }
+    }
+
+    fun openSettings() {
+        _uiState.update { it.copy(settingsOpen = true) }
+        refreshStorageStats()
+    }
+
+    fun closeSettings() {
+        _uiState.update { it.copy(settingsOpen = false) }
+    }
+
+    fun refreshStorageStats() {
+        viewModelScope.launch {
+            val stats = withContext(Dispatchers.IO) { localDb.getStorageStats() }
+            _uiState.update { it.copy(storageStats = stats) }
+        }
+    }
+
+    fun showStatusNotice(message: String) {
+        if (message.isBlank()) return
+        noticeJob?.cancel()
+        _uiState.update { it.copy(statusNotice = message) }
+        noticeJob = viewModelScope.launch {
+            delay(3_200L)
+            _uiState.update { if (it.statusNotice == message) it.copy(statusNotice = "") else it }
+        }
+    }
+
+    fun clearConversationMedia(conversationId: String) {
+        viewModelScope.launch {
+            val activeId = _uiState.value.activeDmConversationId
+            val (result, convs, activeMsgs, stats) = withContext(Dispatchers.IO) {
+                val pair = localDb.clearConversationMedia(conversationId)
+                val updatedConvs = localDb.listConversations()
+                val updatedMsgs = if (activeId == conversationId) localDb.getMessages(conversationId) else null
+                val updatedStats = localDb.getStorageStats()
+                Quad(pair, updatedConvs, updatedMsgs, updatedStats)
+            }
+            _uiState.update { state ->
+                state.copy(
+                    conversations = convs,
+                    storageStats = stats,
+                    activeDmMessages = if (activeMsgs != null && state.activeDmConversationId == conversationId) {
+                        activeMsgs
+                    } else {
+                        state.activeDmMessages
+                    }
+                )
+            }
+            val (removed, freed) = result
+            val message = if (removed > 0) {
+                val noun = if (removed == 1) "mídia removida" else "mídias removidas"
+                "$removed $noun (${formatStorageBytes(freed)} liberados)"
+            } else {
+                "Nenhuma mídia local nesta conversa."
+            }
+            showStatusNotice(message)
+        }
+    }
+
+    fun clearAllLocalMedia() {
+        viewModelScope.launch {
+            val activeId = _uiState.value.activeDmConversationId
+            val (result, convs, activeMsgs, stats) = withContext(Dispatchers.IO) {
+                val pair = localDb.clearAllMedia()
+                val updatedConvs = localDb.listConversations()
+                val updatedMsgs = if (activeId != null) localDb.getMessages(activeId) else null
+                val updatedStats = localDb.getStorageStats()
+                Quad(pair, updatedConvs, updatedMsgs, updatedStats)
+            }
+            _uiState.update { state ->
+                state.copy(
+                    conversations = convs,
+                    storageStats = stats,
+                    activeDmMessages = if (activeMsgs != null && state.activeDmConversationId == activeId) {
+                        activeMsgs
+                    } else {
+                        state.activeDmMessages
+                    }
+                )
+            }
+            val (removed, freed) = result
+            val message = if (removed > 0) {
+                val noun = if (removed == 1) "mídia removida" else "mídias removidas"
+                "$removed $noun (${formatStorageBytes(freed)} liberados)"
+            } else {
+                "Nenhuma mídia local para remover."
+            }
+            showStatusNotice(message)
+        }
+    }
+
+    fun clearAllLocalData() {
+        viewModelScope.launch {
+            incomingMediaBuffers.clear()
+            mediaMetaById.clear()
+            mediaRequestTimeoutJobs.values.forEach { it.cancel() }
+            mediaRequestTimeoutJobs.clear()
+            mediaRequestConversationIds.clear()
+            seenChatIds.clear()
+            val (convs, stats) = withContext(Dispatchers.IO) {
+                localDb.clearAllLocalData()
+                localDb.listConversations() to localDb.getStorageStats()
+            }
+            _uiState.update { state ->
+                state.copy(
+                    conversations = convs,
+                    storageStats = stats,
+                    activeDmConversationId = null,
+                    activeDmMessages = emptyList(),
+                    mediaTransferProgress = emptyMap()
+                )
+            }
+            showStatusNotice("Todos os dados locais foram apagados.")
+        }
+    }
+
+    fun vacuumLocalDatabase() {
+        viewModelScope.launch {
+            val (freed, stats) = withContext(Dispatchers.IO) {
+                val beforeBytes = localDb.getStorageStats().dbBytes
+                localDb.vacuumDatabase()
+                val afterStats = localDb.getStorageStats()
+                (beforeBytes - afterStats.dbBytes).coerceAtLeast(0L) to afterStats
+            }
+            _uiState.update { it.copy(storageStats = stats) }
+            val notice = if (freed > 0L) {
+                "Banco compactado (${formatStorageBytes(freed)} liberados)"
+            } else {
+                "Banco de dados já está otimizado."
+            }
+            showStatusNotice(notice)
+        }
+    }
+
+    fun exportMediaToPublicFolderAsync() {
+        viewModelScope.launch {
+            exportMediaToPublicFolder()
+        }
+    }
+
+    suspend fun exportMediaToPublicFolder(): Int {
+        val (exported, skipped, total) = withContext(Dispatchers.IO) {
+            val files = localDb.listLocalMediaFiles()
+            if (files.isEmpty()) return@withContext Triple(0, 0, 0)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                return@withContext Triple(0, 0, -1)
+            }
+
+            val resolver = appContext.contentResolver
+            var exportedCount = 0
+            var skippedCount = 0
+
+            for ((file, mime, displayName) in files) {
+                val isVideo = mime.startsWith("video/", ignoreCase = true)
+                val isAudio = mime.startsWith("audio/", ignoreCase = true)
+                val collection = when {
+                    isVideo -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    isAudio -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    else -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                }
+                val relativePath = when {
+                    isVideo -> "${Environment.DIRECTORY_MOVIES}/ScreenLink"
+                    isAudio -> "${Environment.DIRECTORY_MUSIC}/ScreenLink"
+                    else -> "${Environment.DIRECTORY_PICTURES}/ScreenLink"
+                }
+
+                val exists = runCatching {
+                    resolver.query(
+                        collection,
+                        arrayOf(MediaStore.MediaColumns._ID),
+                        "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                        arrayOf(displayName, "$relativePath/"),
+                        null
+                    )?.use { cursor -> cursor.moveToFirst() } ?: false
+                }.getOrDefault(false)
+
+                if (exists) {
+                    skippedCount += 1
+                    continue
+                }
+
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+
+                val insertedUri = runCatching { resolver.insert(collection, values) }.getOrNull()
+                if (insertedUri != null) {
+                    val copied = runCatching {
+                        resolver.openOutputStream(insertedUri)?.use { output ->
+                            file.inputStream().use { input -> input.copyTo(output) }
+                        } ?: error("OutputStream unavailable")
+                        val finalize = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                        resolver.update(insertedUri, finalize, null, null)
+                        true
+                    }.getOrDefault(false)
+
+                    if (copied) {
+                        exportedCount += 1
+                    } else {
+                        runCatching { resolver.delete(insertedUri, null, null) }
+                    }
+                }
+            }
+            Triple(exportedCount, skippedCount, files.size)
+        }
+
+        val notice = when {
+            total == -1 -> "Exportação automática requer Android 10 ou superior."
+            total == 0 -> "Nenhuma mídia local para salvar na galeria."
+            exported > 0 -> {
+                val noun = if (exported == 1) "arquivo salvo" else "arquivos salvos"
+                "$exported $noun em Pictures/Movies/Music › ScreenLink"
+            }
+            skipped > 0 -> "Todas as mídias já estão salvas na galeria."
+            else -> "Não foi possível salvar as mídias na galeria."
+        }
+        showStatusNotice(notice)
+        return exported
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
     private fun bootstrapSignedInSocial() {
+        supabaseRepo.currentUserId?.let { dmClient.connect(it) }
         viewModelScope.launch {
             val local = _uiState.value.profile
             val cloud = supabaseRepo.ensureOwnProfile(
@@ -171,9 +1793,15 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 statusText = local.status
             )
             if (cloud != null) {
+                dmClient.connect(cloud.id)
+                val resolvedAvatar = if (local.avatar.startsWith("data:image/", ignoreCase = true)) {
+                    local.avatar
+                } else {
+                    ScreenLinkProtocol.normalizeAvatar(cloud.avatar)
+                }
                 val synced = RoomProfile(
                     name = ScreenLinkProtocol.normalizeName(cloud.displayName),
-                    avatar = ScreenLinkProtocol.normalizeAvatar(cloud.avatar),
+                    avatar = resolvedAvatar,
                     status = ScreenLinkProtocol.normalizeStatus(cloud.statusText),
                     device = "mobile"
                 )
@@ -214,16 +1842,75 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 playCue(CallSoundCue.PARTICIPANT_JOINED)
             }
         }
+        val syncedConversations = withContext(Dispatchers.IO) {
+            for (friend in snap.friends) {
+                localDb.upsertConversation(
+                    id = LocalMessageDatabase.dmConversationId(friend.profile.id),
+                    kind = "dm",
+                    peerUserId = friend.profile.id,
+                    title = friend.profile.displayName,
+                    handle = friend.profile.username,
+                    avatar = friend.profile.avatar
+                )
+            }
+            localDb.listConversations()
+        }
+        for (conv in syncedConversations) {
+            val peerId = conv.peerUserId ?: continue
+            if (conv.avatar.startsWith("data:image/", ignoreCase = true)) {
+                localPeerAvatars[peerId] = conv.avatar
+            }
+        }
+        val mergedFriends = snap.friends.map(::mergePeerAvatar)
         _uiState.update { state ->
             state.copy(
+                conversations = syncedConversations,
                 friendsState = state.friendsState.copy(
                     signedIn = supabaseRepo.isSignedIn,
-                    friends = snap.friends,
+                    friends = mergedFriends,
                     incomingRequests = snap.incomingRequests,
                     outgoingRequests = snap.outgoingRequests,
                     incomingInvites = snap.incomingInvites
                 )
             )
+        }
+        val selfId = supabaseRepo.currentUserId
+        if (!selfId.isNullOrBlank()) {
+            val onlineIds = mergedFriends.filter { it.online }.map { it.profile.id }.toSet()
+            avatarBroadcastedToPeers.retainAll(onlineIds)
+            avatarRequestedPeers.retainAll(onlineIds)
+            val ownAvatar = _uiState.value.profile.avatar
+            val hasOwnPhoto = ownAvatar.startsWith("data:image/", ignoreCase = true)
+            val peersToSendAvatar = if (hasOwnPhoto) {
+                onlineIds.filter { avatarBroadcastedToPeers.add(it) }
+            } else {
+                emptyList()
+            }
+            val peersToRequestAvatar = mergedFriends.filter { friend ->
+                friend.online &&
+                    !friend.profile.avatar.startsWith("data:image/", ignoreCase = true) &&
+                    avatarRequestedPeers.add(friend.profile.id)
+            }.map { it.profile.id }
+            if (peersToSendAvatar.isNotEmpty() || peersToRequestAvatar.isNotEmpty()) {
+                val token = supabaseRepo.currentAccessToken()
+                if (!token.isNullOrBlank()) {
+                    for (peerId in peersToSendAvatar) {
+                        dmClient.sendAvatarBroadcast(
+                            recipientId = peerId,
+                            senderId = selfId,
+                            avatar = ownAvatar,
+                            accessToken = token
+                        )
+                    }
+                    for (peerId in peersToRequestAvatar) {
+                        dmClient.sendAvatarRequest(
+                            recipientId = peerId,
+                            senderId = selfId,
+                            accessToken = token
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -283,11 +1970,24 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     fun signOutAccount() {
         friendsPollingJob?.cancel()
         friendsPollingJob = null
+        dmClient.disconnect()
         seenIncomingInviteIds.clear()
         pendingFriendInviteIds.clear()
+        localPeerAvatars.clear()
+        avatarBroadcastedToPeers.clear()
+        avatarRequestedPeers.clear()
+        mediaRequestTimeoutJobs.values.forEach { it.cancel() }
+        mediaRequestTimeoutJobs.clear()
+        mediaRequestConversationIds.clear()
         viewModelScope.launch {
             supabaseRepo.signOut()
-            _uiState.update { it.copy(friendsState = FriendsUiState(signedIn = false)) }
+            _uiState.update {
+                it.copy(
+                    friendsState = FriendsUiState(signedIn = false),
+                    activeDmConversationId = null,
+                    activeDmMessages = emptyList()
+                )
+            }
         }
     }
 
@@ -428,6 +2128,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateProfile(name: String, avatar: String, status: String) {
+        val previousAvatar = _uiState.value.profile.avatar
         val updated = RoomProfile(
             name = ScreenLinkProtocol.normalizeName(name),
             avatar = ScreenLinkProtocol.normalizeAvatar(avatar),
@@ -447,6 +2148,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 publishParticipants()
             }
             sendSelfMediaState()
+        }
+        if (previousAvatar != updated.avatar && supabaseRepo.isSignedIn) {
+            avatarBroadcastedToPeers.clear()
+            broadcastOwnAvatarToFriends(updated.avatar)
         }
         if (supabaseRepo.isSignedIn) {
             viewModelScope.launch {
@@ -536,6 +2241,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 mode = RoomMode.CONNECTING,
+                settingsOpen = false,
                 session = session,
                 selfId = "",
                 leaderId = "",
@@ -655,12 +2361,38 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(playbackMuted = next) }
     }
 
-    fun setOutputVolume(percent: Int) {
-        val clamped = percent.coerceIn(0, 100)
-        val updated = _uiState.value.audioSettings.copy(outputVolume = clamped)
+    fun updateAudioSettings(
+        outputVolume: Int = _uiState.value.audioSettings.outputVolume,
+        echoCancellation: Boolean = _uiState.value.audioSettings.echoCancellation,
+        noiseSuppression: Boolean = _uiState.value.audioSettings.noiseSuppression,
+        autoGainControl: Boolean = _uiState.value.audioSettings.autoGainControl,
+        interfaceSoundsEnabled: Boolean = _uiState.value.audioSettings.interfaceSoundsEnabled,
+        keepScreenAwake: Boolean = _uiState.value.audioSettings.keepScreenAwake
+    ) {
+        val prev = _uiState.value.audioSettings
+        val updated = AudioSettings(
+            outputVolume = outputVolume.coerceIn(0, 150),
+            echoCancellation = echoCancellation,
+            noiseSuppression = noiseSuppression,
+            autoGainControl = autoGainControl,
+            interfaceSoundsEnabled = interfaceSoundsEnabled,
+            keepScreenAwake = keepScreenAwake
+        )
         preferences.saveAudioSettings(updated)
-        webRtcManager.setOutputVolume(clamped)
+        webRtcManager.setOutputVolume(updated.outputVolume)
+        webRtcManager.updateVoiceProcessing(
+            echoCancellation = updated.echoCancellation,
+            noiseSuppression = updated.noiseSuppression,
+            autoGainControl = updated.autoGainControl
+        )
         _uiState.update { it.copy(audioSettings = updated) }
+        if (!prev.interfaceSoundsEnabled && updated.interfaceSoundsEnabled) {
+            playCue(CallSoundCue.CALL_CONNECTED, force = true)
+        }
+    }
+
+    fun setOutputVolume(percent: Int) {
+        updateAudioSettings(outputVolume = percent)
     }
 
     fun setParticipantVolume(peerId: String, percent: Int) {
@@ -684,21 +2416,15 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         noiseSuppression: Boolean = _uiState.value.audioSettings.noiseSuppression,
         autoGainControl: Boolean = _uiState.value.audioSettings.autoGainControl
     ) {
-        val updated = _uiState.value.audioSettings.copy(
+        updateAudioSettings(
             echoCancellation = echoCancellation,
             noiseSuppression = noiseSuppression,
             autoGainControl = autoGainControl
         )
-        preferences.saveAudioSettings(updated)
-        webRtcManager.updateVoiceProcessing(echoCancellation, noiseSuppression, autoGainControl)
-        _uiState.update { it.copy(audioSettings = updated) }
     }
 
     fun setInterfaceSoundsEnabled(enabled: Boolean) {
-        val updated = _uiState.value.audioSettings.copy(interfaceSoundsEnabled = enabled)
-        preferences.saveAudioSettings(updated)
-        _uiState.update { it.copy(audioSettings = updated) }
-        if (enabled) playCue(CallSoundCue.CALL_CONNECTED, force = true)
+        updateAudioSettings(interfaceSoundsEnabled = enabled)
     }
 
     fun testInterfaceSound() {
@@ -706,9 +2432,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setKeepScreenAwake(enabled: Boolean) {
-        val updated = _uiState.value.audioSettings.copy(keepScreenAwake = enabled)
-        preferences.saveAudioSettings(updated)
-        _uiState.update { it.copy(audioSettings = updated) }
+        updateAudioSettings(keepScreenAwake = enabled)
     }
 
     fun markScreenSharePending(pending: Boolean) {
@@ -935,6 +2659,36 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 publishParticipants()
 
+                val roomId = event.invite.roomId
+                if (roomId.isNotBlank()) {
+                    val roomConvId = LocalMessageDatabase.roomConversationId(roomId)
+                    val roomTitle = if (event.joinCode.isNotBlank()) "Sala ${event.joinCode.uppercase()}" else "Sala"
+                    viewModelScope.launch {
+                        val stored = withContext(Dispatchers.IO) {
+                            localDb.upsertConversation(
+                                id = roomConvId,
+                                kind = "room",
+                                peerUserId = null,
+                                title = roomTitle,
+                                handle = event.joinCode.uppercase(),
+                                avatar = "orbit"
+                            )
+                            localDb.getMessages(roomConvId)
+                        }
+                        if (stored.isNotEmpty() && _uiState.value.session?.invite?.roomId == roomId) {
+                            val fresh = stored.filter { seenChatIds.add(it.id) }
+                            if (fresh.isNotEmpty()) {
+                                _uiState.update { state ->
+                                    val merged = (state.chatMessages + fresh)
+                                        .sortedWith(compareBy<ChatMessage> { it.sentAt }.thenBy { it.id })
+                                        .takeLast(ScreenLinkProtocol.CHAT_LIMIT)
+                                    state.copy(chatMessages = merged)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (event.resumed) {
                     val activeRemoteIds = event.participants
                         .filter { it.id != event.selfId && it.connected }
@@ -1125,6 +2879,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
             )
         }
+        if (delivery != ChatDelivery.PENDING) {
+            viewModelScope.launch(Dispatchers.IO) {
+                localDb.updateMessageDelivery(messageId, delivery)
+            }
+        }
     }
 
     private fun appendSystemMessage(text: String) {
@@ -1143,6 +2902,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private fun appendChatMessage(message: ChatMessage) {
         if (!seenChatIds.add(message.id)) return
         val isOwn = message.senderId == _uiState.value.selfId
+        val activeSession = _uiState.value.session
         _uiState.update { state ->
             val nextMessages = (state.chatMessages + message)
                 .sortedWith(compareBy<ChatMessage> { it.sentAt }.thenBy { it.id })
@@ -1153,6 +2913,25 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 state.unreadMessages
             }
             state.copy(chatMessages = nextMessages, unreadMessages = nextUnread)
+        }
+        val roomId = activeSession?.invite?.roomId
+        if (!roomId.isNullOrBlank() && !message.system) {
+            val roomConvId = LocalMessageDatabase.roomConversationId(roomId)
+            val roomTitle = activeSession.joinCode.uppercase().takeIf { it.isNotBlank() }?.let { "Sala $it" } ?: "Sala"
+            viewModelScope.launch(Dispatchers.IO) {
+                localDb.saveMessage(
+                    conversationId = roomConvId,
+                    message = message,
+                    incrementUnread = false,
+                    conversationMeta = ConversationMeta(
+                        kind = "room",
+                        peerUserId = null,
+                        title = roomTitle,
+                        handle = activeSession.joinCode.uppercase(),
+                        avatar = "orbit"
+                    )
+                )
+            }
         }
     }
 
@@ -1199,10 +2978,34 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         friendsPollingJob?.cancel()
+        typingClearJobs.values.forEach { it.cancel() }
+        typingClearJobs.clear()
+        mediaRequestTimeoutJobs.values.forEach { it.cancel() }
+        mediaRequestTimeoutJobs.clear()
+        mediaRequestConversationIds.clear()
+        incomingMediaBuffers.clear()
+        mediaMetaById.clear()
+        dmClient.release()
         signalingClient.release()
         webRtcManager.release()
         soundPlayer.release()
+        localDb.close()
         CallForegroundService.stop(appContext)
         super.onCleared()
+    }
+
+    companion object {
+        private const val IMAGE_MAX_DIM = 1600
+        private const val IMAGE_JPEG_QUALITY = 82
+        private const val THUMB_MAX_DIM = 120
+        private const val THUMB_JPEG_QUALITY = 45
+        private const val MAX_VIDEO_BYTES = 12 * 1024 * 1024
+        private const val MAX_AUDIO_BYTES = 6 * 1024 * 1024
+        private const val MAX_AUDIO_DURATION_MS = 300_000L
+        private const val PROFILE_PHOTO_DIM = 256
+        private const val PROFILE_PHOTO_QUALITY = 80
+        private const val PROFILE_PHOTO_FALLBACK_QUALITY = 65
+        private const val PROFILE_PHOTO_MAX_BYTES = 80 * 1024
+        private const val MEDIA_REQUEST_TIMEOUT_MS = 12_000L
     }
 }

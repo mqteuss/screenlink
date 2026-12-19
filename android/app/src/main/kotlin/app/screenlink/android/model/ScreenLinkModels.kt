@@ -2,6 +2,11 @@ package app.screenlink.android.model
 
 import androidx.compose.runtime.Immutable
 
+enum class HomeTab {
+    CHATS,
+    CALLS
+}
+
 enum class RoomMode {
     LANDING,
     CONNECTING,
@@ -15,6 +20,41 @@ enum class ChatDelivery {
     DELIVERED,
     FAILED
 }
+
+enum class MediaKind {
+    IMAGE,
+    VIDEO,
+    AUDIO
+}
+
+enum class MediaStatus {
+    READY,
+    TRANSFERRING,
+    MISSING
+}
+
+@Immutable
+data class MediaAttachment(
+    val id: String,
+    val kind: MediaKind,
+    val mime: String,
+    val localPath: String? = null,
+    val name: String = "",
+    val size: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val durationMs: Long = 0L,
+    val thumbBase64: String? = null,
+    val status: MediaStatus = MediaStatus.READY,
+    val totalChunks: Int = 0
+)
+
+@Immutable
+data class ReplyPreview(
+    val id: String,
+    val senderName: String,
+    val text: String
+)
 
 enum class VideoResolution(val label: String, val height: Int, val width: Int, val baseBitrateBps: Int) {
     P360("360p", 360, 640, 900_000),
@@ -126,7 +166,24 @@ data class ChatMessage(
     val text: String,
     val sentAt: Long,
     val system: Boolean = false,
-    val delivery: ChatDelivery? = null
+    val delivery: ChatDelivery? = null,
+    val media: MediaAttachment? = null,
+    val replyTo: ReplyPreview? = null,
+    val reactions: Map<String, List<String>> = emptyMap()
+)
+
+@Immutable
+data class LocalConversation(
+    val id: String,
+    val kind: String,
+    val peerUserId: String? = null,
+    val title: String,
+    val handle: String = "",
+    val avatar: String = "orbit",
+    val lastMessageText: String = "",
+    val lastMessageAt: Long = 0L,
+    val unreadCount: Int = 0,
+    val updatedAt: Long = 0L
 )
 
 @Immutable
@@ -216,8 +273,57 @@ data class NetworkTelemetry(
 )
 
 @Immutable
+data class ConversationStorageSummary(
+    val id: String,
+    val title: String,
+    val handle: String,
+    val avatar: String,
+    val kind: String,
+    val messageCount: Int,
+    val mediaCount: Int,
+    val mediaBytes: Long
+)
+
+@Immutable
+data class LocalStorageStats(
+    val dbPath: String,
+    val mediaDirPath: String,
+    val dbBytes: Long,
+    val photoCount: Int,
+    val photoBytes: Long,
+    val videoCount: Int,
+    val videoBytes: Long,
+    val audioCount: Int = 0,
+    val audioBytes: Long = 0L,
+    val messageCount: Int,
+    val conversationCount: Int,
+    val conversations: List<ConversationStorageSummary>
+) {
+    val totalMediaCount: Int get() = photoCount + videoCount + audioCount
+    val totalMediaBytes: Long get() = photoBytes + videoBytes + audioBytes
+    val totalBytes: Long get() = dbBytes + totalMediaBytes
+}
+
+fun formatStorageBytes(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    return when {
+        safe < 1024L -> "$safe B"
+        safe < 1024L * 1024L -> {
+            val kb = safe / 1024.0
+            if (kb >= 100.0) "${kb.toInt()} KB" else String.format(java.util.Locale.US, "%.1f KB", kb)
+        }
+        safe < 1024L * 1024L * 1024L -> {
+            val mb = safe / (1024.0 * 1024.0)
+            if (mb >= 100.0) "${mb.toInt()} MB" else String.format(java.util.Locale.US, "%.1f MB", mb)
+        }
+        else -> String.format(java.util.Locale.US, "%.2f GB", safe / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+@Immutable
 data class RoomUiState(
     val mode: RoomMode = RoomMode.LANDING,
+    val homeTab: HomeTab = HomeTab.CHATS,
     val serverOrigin: String = "https://screenlink-jgnx.onrender.com",
     val profile: RoomProfile = RoomProfile(),
     val savedOwnerSession: OwnedRoomSession? = null,
@@ -241,10 +347,18 @@ data class RoomUiState(
     val telemetry: NetworkTelemetry = NetworkTelemetry(),
     val chatMessages: List<ChatMessage> = emptyList(),
     val unreadMessages: Int = 0,
+    val conversations: List<LocalConversation> = emptyList(),
+    val mutedConversationIds: Set<String> = emptySet(),
+    val activeDmConversationId: String? = null,
+    val activeDmMessages: List<ChatMessage> = emptyList(),
+    val typingPeerIds: Set<String> = emptySet(),
+    val mediaTransferProgress: Map<String, Float> = emptyMap(),
     val focusedScreenPeerId: String? = null,
     val isFullscreen: Boolean = false,
     val copiedFeedback: String? = null,
     val friendsState: FriendsUiState = FriendsUiState(),
+    val settingsOpen: Boolean = false,
+    val storageStats: LocalStorageStats? = null,
     val errorMessage: String = "",
     val statusNotice: String = ""
 ) {
@@ -254,4 +368,5 @@ data class RoomUiState(
     val remoteParticipants: List<RoomParticipant> get() = connectedParticipants.filter { it.id != selfId }
     val sharingParticipants: List<RoomParticipant> get() = connectedParticipants.filter { it.sharing }
     val remoteSharingParticipants: List<RoomParticipant> get() = remoteParticipants.filter { it.sharing }
+    val totalUnreadDms: Int get() = conversations.filter { it.kind == "dm" }.sumOf { it.unreadCount }
 }

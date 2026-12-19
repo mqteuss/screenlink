@@ -383,7 +383,7 @@ class WebRtcManager(
     }
 
     fun setOutputVolume(percent: Int) {
-        outputVolumePercent = percent.coerceIn(0, 100)
+        outputVolumePercent = percent.coerceIn(0, 150)
         runRtc {
             peers.values.forEach { applySessionVolumes(it) }
         }
@@ -404,7 +404,7 @@ class WebRtcManager(
     }
 
     private fun applySessionVolumes(session: PeerSession) {
-        val master = outputVolumePercent.coerceIn(0, 100) / 100.0
+        val master = outputVolumePercent.coerceIn(0, 150) / 100.0
         val voice = (participantVolumes[session.peerId] ?: 100).coerceIn(0, 100) / 100.0
         val screen = (screenVolumes[session.peerId] ?: 100).coerceIn(0, 100) / 100.0
         runCatching { session.remoteCallAudioTrack?.setVolume(if (playbackMuted) 0.0 else master * voice) }

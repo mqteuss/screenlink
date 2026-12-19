@@ -17,11 +17,16 @@ export type IconName =
   | 'close'
   | 'chevron'
   | 'chevronDown'
+  | 'chevronUp'
   | 'smile'
   | 'keyboard'
   | 'search'
   | 'qr'
   | 'more'
+  | 'moreVertical'
+  | 'bell'
+  | 'bellOff'
+  | 'userCircle'
   | 'expand'
   | 'compress'
   | 'pip'
@@ -37,7 +42,21 @@ export type IconName =
   | 'userPlus'
   | 'logout'
   | 'palette'
-  | 'panelRight';
+  | 'panelRight'
+  | 'panelLeft'
+  | 'plus'
+  | 'arrowLeft'
+  | 'arrowDown'
+  | 'phone'
+  | 'trash'
+  | 'image'
+  | 'reply'
+  | 'play'
+  | 'pause'
+  | 'folder'
+  | 'hardDrive'
+  | 'externalLink'
+  | 'x';
 
 const ICON_PATHS: Record<IconName, ReactNode> = {
   screen: <><rect x="3" y="4" width="18" height="13" rx="2.5" /><path d="M8 21h8M12 17v4" /></>,
@@ -56,11 +75,16 @@ const ICON_PATHS: Record<IconName, ReactNode> = {
   close: <path d="m6 6 12 12M18 6 6 18" />,
   chevron: <path d="m9 6 6 6-6 6" />,
   chevronDown: <path d="m6 9 6 6 6-6" />,
+  chevronUp: <path d="m6 15 6-6 6 6" />,
   smile: <><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c2 2 5 2 7 0M9 9.5h.01M15 9.5h.01" /></>,
   keyboard: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M6.5 9h.01M10.2 9h.01M13.8 9h.01M17.5 9h.01M6.5 12.5h.01M10.2 12.5h.01M13.8 12.5h.01M17.5 12.5h.01M8 16h8" /></>,
   search: <><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.2 4.2" /></>,
   qr: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><path d="M14 14h3v3h-3zM18 14h3M21 14v3M14 19h3v2M19 18h2v3" /></>,
   more: <><circle cx="5" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1" fill="currentColor" stroke="none" /></>,
+  moreVertical: <><circle cx="12" cy="5.5" r="1.35" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.35" fill="currentColor" stroke="none" /><circle cx="12" cy="18.5" r="1.35" fill="currentColor" stroke="none" /></>,
+  bell: <><path d="M18 8.5a6 6 0 0 0-12 0c0 6.5-2.5 8-2.5 8h17s-2.5-1.5-2.5-8Z" /><path d="M10.2 19.5a2 2 0 0 0 3.6 0" /></>,
+  bellOff: <><path d="m3.5 3.5 17 17" /><path d="M8.6 5.4A6 6 0 0 1 18 8.5c0 2.5.4 4.3.9 5.5" /><path d="M6.2 8.9c-.2 5.4-2.7 7.6-2.7 7.6h12.8" /><path d="M10.2 19.5a2 2 0 0 0 3.6 0" /></>,
+  userCircle: <><circle cx="12" cy="12" r="9" /><circle cx="12" cy="9.5" r="3" /><path d="M6.8 18.2a6.4 6.4 0 0 1 10.4 0" /></>,
   expand: <><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5" /></>,
   compress: <><path d="M8 3v5H3M16 3v5h5M21 16h-5v5M3 16h5v5" /></>,
   pip: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><rect x="12" y="11" width="7" height="6" rx="1.2" /></>,
@@ -76,7 +100,21 @@ const ICON_PATHS: Record<IconName, ReactNode> = {
   userPlus: <><circle cx="9.5" cy="8.5" r="3.5" /><path d="M3.5 20c.5-3.8 2.8-5.8 6-5.8s5.5 2 6 5.8M18.5 8v6M15.5 11h6" /></>,
   logout: <><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" /></>,
   palette: <><circle cx="12" cy="12" r="9" /><circle cx="9" cy="10" r="1" fill="currentColor" stroke="none" /><circle cx="12.5" cy="8" r="1" fill="currentColor" stroke="none" /><circle cx="16" cy="10.5" r="1" fill="currentColor" stroke="none" /><circle cx="15" cy="14.5" r="1" fill="currentColor" stroke="none" /></>,
-  panelRight: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M15 4v16" /></>
+  panelRight: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M15 4v16" /></>,
+  panelLeft: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M9 4v16" /></>,
+  plus: <path d="M12 5v14M5 12h14" />,
+  arrowLeft: <><path d="M19 12H5" /><path d="m11 6-6 6 6 6" /></>,
+  arrowDown: <><path d="M12 5v14" /><path d="m6 13 6 6 6-6" /></>,
+  phone: <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92Z" />,
+  trash: <><path d="M3 6h18" /><path d="M8 6V4h8v2" /><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /><path d="M10 11v6M14 11v6" /></>,
+  image: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m21 15-4.5-4.5a1.5 1.5 0 0 0-2.12 0L6 19" /></>,
+  reply: <><path d="M9 17 4 12l5-5" /><path d="M20 18v-2a4 4 0 0 0-4-4H4" /></>,
+  play: <path d="M7 5.5v13l11-6.5-11-6.5Z" fill="currentColor" stroke="none" />,
+  pause: <><rect x="6.5" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" /><rect x="13.5" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" /></>,
+  folder: <path d="M3 7.5A2 2 0 0 1 5 5.5h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-10Z" />,
+  hardDrive: <><path d="M3.5 14h17M5.5 6.5h13l2 7.5v3.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V14l2-7.5Z" /><circle cx="7.5" cy="17" r="0.8" fill="currentColor" stroke="none" /><circle cx="10.5" cy="17" r="0.8" fill="currentColor" stroke="none" /></>,
+  externalLink: <><path d="M14 4h6v6M20 4l-9.5 9.5" /><path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" /></>,
+  x: <path d="m6 6 12 12M18 6 6 18" />
 };
 
 export const Icon = memo(function Icon({ name }: { name: IconName }) {

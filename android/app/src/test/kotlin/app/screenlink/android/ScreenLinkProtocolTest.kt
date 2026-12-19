@@ -132,6 +132,24 @@ class ScreenLinkProtocolTest {
     }
 
     @Test
+    fun normalizeAvatarAcceptsPresetsAndValidBoundedDataUrls() {
+        assertEquals("nova", ScreenLinkProtocol.normalizeAvatar("nova"))
+        assertEquals("orbit", ScreenLinkProtocol.normalizeAvatar("unknown"))
+
+        val validJpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+        assertEquals(validJpeg, ScreenLinkProtocol.normalizeAvatar(validJpeg))
+        assertEquals(validJpeg, ScreenLinkProtocol.normalizeAvatar("  $validJpeg  "))
+
+        val validWebp = "data:image/webp;base64,UklGRh4AAABXRUJQ"
+        assertEquals(validWebp, ScreenLinkProtocol.normalizeAvatar(validWebp))
+
+        assertEquals("orbit", ScreenLinkProtocol.normalizeAvatar("data:image/svg+xml;base64,PHN2Zz4="))
+        assertEquals("orbit", ScreenLinkProtocol.normalizeAvatar("data:image/jpeg;base64,abc def"))
+        val oversized = "data:image/jpeg;base64," + "A".repeat(ScreenLinkProtocol.MAX_AVATAR_DATA_URL_LENGTH)
+        assertEquals("orbit", ScreenLinkProtocol.normalizeAvatar(oversized))
+    }
+
+    @Test
     fun sdpCodecHelperPrioritizesH264Mode1AndRtx() {
         val sampleSdp = listOf(
             "v=0",
