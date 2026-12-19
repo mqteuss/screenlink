@@ -79,6 +79,7 @@ object ScreenLinkProtocol {
     const val MIN_BITRATE_MBPS = 0.5
     const val MAX_BITRATE_MBPS = 20.0
     const val P2P_TOTAL_UPLOAD_BUDGET_MBPS = 18.0
+    const val MAX_AVATAR_DATA_URL_LENGTH = 120_000
     const val CHAT_LIMIT = 160
 
     val ADAPTIVE_PROFILES = listOf(
@@ -94,6 +95,7 @@ object ScreenLinkProtocol {
     private val EMBEDDED_URL_REGEX = Regex("https?://[^\\s<>\"'\\)\\]]+", RegexOption.IGNORE_CASE)
     private val EMBEDDED_CODE_REGEX = Regex("(?:c[oó]digo|code|sala)\\s*[:#\\-]?\\s*([A-Z2-9]{6,8})\\b", RegexOption.IGNORE_CASE)
     private val CHAT_ID_REGEX = Regex("^[a-zA-Z0-9._:-]{1,200}$")
+    private val DATA_URL_AVATAR_REGEX = Regex("^data:image/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$", RegexOption.IGNORE_CASE)
     private val secureRandom = SecureRandom()
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -209,8 +211,16 @@ object ScreenLinkProtocol {
     fun normalizeStatus(value: String): String =
         value.replace(Regex("[\\u0000-\\u001f\\u007f]"), "").trim().take(64).ifBlank { "Disponível" }
 
-    fun normalizeAvatar(value: String): String =
-        if (AVATAR_PRESETS.any { it.id == value }) value else "orbit"
+    fun normalizeAvatar(value: String): String {
+        val trimmed = value.trim()
+        if (AVATAR_PRESETS.any { it.id == trimmed }) return trimmed
+        if (trimmed.length <= MAX_AVATAR_DATA_URL_LENGTH &&
+            DATA_URL_AVATAR_REGEX.matches(trimmed)
+        ) {
+            return trimmed
+        }
+        return "orbit"
+    }
 
     fun normalizeChatText(value: String): String =
         value.replace("\r\n", "\n")
@@ -524,7 +534,7 @@ object ScreenLinkProtocol {
         return RoomParticipant(
             id = id,
             name = normalizeName(obj.str("name") ?: "Participante"),
-            avatar = obj.str("avatar") ?: "orbit",
+            avatar = normalizeAvatar(obj.str("avatar") ?: "orbit"),
             status = normalizeStatus(obj.str("status") ?: "Disponível"),
             device = obj.str("device") ?: "desktop",
             joinedAt = obj.long("joinedAt") ?: System.currentTimeMillis(),

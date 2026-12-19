@@ -69,6 +69,10 @@ class SupabaseRepository(context: Context) {
     val isSignedIn: Boolean get() = session != null
     val currentUserId: String? get() = session?.userId
 
+    suspend fun currentAccessToken(): String? = withContext(Dispatchers.IO) {
+        validSession()?.accessToken
+    }
+
     fun normalizeUsername(raw: String): String =
         raw.trim().removePrefix("@").lowercase().replace(Regex("[^a-z0-9._]"), "").take(24)
 
@@ -100,7 +104,7 @@ class SupabaseRepository(context: Context) {
             put("data", buildJsonObject {
                 put("username", cleanUser)
                 put("display_name", displayName.trim().take(28).ifBlank { cleanUser })
-                put("avatar", avatar)
+                put("avatar", sanitizeCloudAvatar(avatar))
                 put("status_text", statusText.trim().take(64).ifBlank { "Disponível" })
             })
         }.toString()
@@ -165,7 +169,7 @@ class SupabaseRepository(context: Context) {
             put("id", active.userId)
             put("username", candidate)
             put("display_name", displayName.trim().take(28).ifBlank { candidate })
-            put("avatar", avatar)
+            put("avatar", sanitizeCloudAvatar(avatar))
             put("status_text", statusText.trim().take(64).ifBlank { "Disponível" })
             put("last_seen_at", Instant.now().toString())
         }.toString()
@@ -186,7 +190,7 @@ class SupabaseRepository(context: Context) {
         val active = validSession() ?: return@withContext null
         val body = buildJsonObject {
             put("display_name", displayName.trim().take(28).ifBlank { "Você" })
-            put("avatar", avatar)
+            put("avatar", sanitizeCloudAvatar(avatar))
             put("status_text", statusText.trim().take(64).ifBlank { "Disponível" })
             put("last_seen_at", Instant.now().toString())
         }.toString()
@@ -522,6 +526,9 @@ class SupabaseRepository(context: Context) {
             else -> message.ifBlank { "Não foi possível concluir agora." }
         }
     }
+
+    private fun sanitizeCloudAvatar(avatar: String): String =
+        if (avatar.trim().startsWith("data:image/", ignoreCase = true)) "orbit" else avatar.trim().ifBlank { "orbit" }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 

@@ -32,6 +32,10 @@ export interface TopBarProps {
   speaking: boolean;
   isLeader: boolean;
   animationsEnabled: boolean;
+  showSidebarToggle?: boolean;
+  sidebarOpen?: boolean;
+  dmUnreadTotal?: number;
+  onToggleSidebar?: () => void;
   onCopy: (kind: 'code' | 'link') => void;
   onOpenQr: () => void;
   onToggleDrawer: (tab: DrawerTab) => void;
@@ -65,6 +69,10 @@ export const TopBar = memo(function TopBar({
   speaking,
   isLeader,
   animationsEnabled,
+  showSidebarToggle = false,
+  sidebarOpen = false,
+  dmUnreadTotal = 0,
+  onToggleSidebar,
   onCopy,
   onOpenQr,
   onToggleDrawer,
@@ -73,6 +81,20 @@ export const TopBar = memo(function TopBar({
   return (
     <header className={`app-topbar ${desktopApp ? 'is-electron' : ''} ${inCall ? 'is-in-call' : ''}`}>
       <div className="topbar-left">
+        {showSidebarToggle && onToggleSidebar && (
+          <button
+            type="button"
+            className={`topbar-icon-btn topbar-sidebar-toggle ${sidebarOpen ? 'is-active' : ''}`}
+            onClick={onToggleSidebar}
+            aria-label={sidebarOpen ? 'Ocultar conversas' : 'Mostrar conversas'}
+            title={sidebarOpen ? 'Ocultar conversas' : 'Conversas'}
+          >
+            <Icon name="panelLeft" />
+            {!sidebarOpen && dmUnreadTotal > 0 && (
+              <span className="topbar-sidebar-badge">{dmUnreadTotal > 99 ? '99+' : dmUnreadTotal}</span>
+            )}
+          </button>
+        )}
         <div className="topbar-brand">
           <BrandMark />
           <strong>{desktopApp ? (inCall ? 'Chamada' : 'Início') : 'ScreenLink'}</strong>

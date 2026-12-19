@@ -7,25 +7,71 @@ import { BrandMark, Icon, MotionIcon } from './components/Icons';
 import { AVATARS, Avatar, normalizeAvatar } from './components/Avatar';
 import { FriendsPanel, IncomingInviteBanner } from './components/FriendsPanel';
 import { LobbyStage } from './components/LobbyStage';
+import { DirectChatPane, type SendDmOptions } from './components/DirectChatPane';
+import { MessagingSidebar, type ActiveAppView, type MergedConversationItem } from './components/MessagingSidebar';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { TopBar, type DrawerTab } from './components/TopBar';
 import { InlineDeviceSelector, MotionSwitch, MotionText, motionMilliseconds, reducedInterfaceMotion } from './components/UiControls';
+import {
+  clearConversation,
+  clearLocalConversationMedia,
+  deleteLocalMessage,
+  dmConversationId,
+  getMessages,
+  listConversations,
+  markRead,
+  readLocalMediaBytes,
+  roomConversationId,
+  saveLocalMedia,
+  saveMessage,
+  toggleMessageReaction,
+  updateDelivery,
+  updateMessageMedia,
+  upsertConversation,
+  type LocalConversation,
+  type LocalMediaAttachment,
+  type LocalMessage,
+  type LocalMessageDelivery,
+  type LocalReactionsMap,
+  type LocalReplyPreview
+} from './localMessageStore';
+import {
+  assembleMediaChunks,
+  MEDIA_CHUNK_BYTES,
+  MEDIA_CHUNK_PACING_MS,
+  prepareAudioFileForSend,
+  prepareAudioForSend,
+  preparePhotoForSend,
+  prepareVideoForSend,
+  sliceMediaIntoChunks
+} from './mediaHelpers';
 import {
   acceptFriendRequest,
   ensureOwnProfile,
   fetchFriendsSnapshot,
   removeFriendship,
   respondToRoomInvite,
+  sendDirectAvatarBroadcast,
+  sendDirectAvatarRequest,
+  sendDirectMediaChunk,
+  sendDirectMediaRequest,
+  sendDirectMessageAck,
+  sendDirectMessageBroadcast,
+  sendDirectReaction,
   sendDirectRoomInvite,
+  sendDirectTyping,
   sendFriendRequestByUsername,
   signInAccount,
   signOutAccount,
   signUpAccount,
+  subscribeDirectMessages,
   subscribeFriendsRealtime,
   supabase,
   syncCloudProfile,
   touchPresenceHeartbeat,
   type CloudProfile,
+  type EphemeralDmPayload,
+  type EphemeralMediaMeta,
   type FriendsSnapshot,
   type IncomingRoomInvite
 } from './supabaseClient';
@@ -137,6 +183,7 @@ const CHAT_APPEARANCE_KEY = 'screenlink-chat-appearance-v2';
 const CHAT_OWN_IDS_PREFIX = 'screenlink-chat-own:';
 const PEER_KEY_PREFIX = 'screenlink-room-peer:';
 const COMPACT_LAYOUT_QUERY = '(max-width: 900px)';
+const SIDEBAR_DESKTOP_QUERY = '(min-width: 1024px)';
 const WIDE_DESKTOP_QUERY = '(min-width: 1200px)';
 const PHONE_LAYOUT_QUERY = '(max-width: 760px), (pointer: coarse) and (max-width: 980px)';
 const MOBILE_DEVICE_QUERY = '(pointer: coarse) and (max-width: 980px)';
@@ -1181,8 +1228,28 @@ export default function RoomApp() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(() => {
     if (usesCompactLayout()) return null;
     if (initialInvite || initialOwner) return usesWideDesktop() ? 'chat' : null;
-    return usesWideDesktop() ? 'friends' : null;
+    return null;
   });
+  const [activeView, setActiveView] = useState<ActiveAppView>(() => (initialInvite || initialOwner ? 'room' : 'lobby'));
+  const [activeDmId, setActiveDmId] = useState<string | null>(null);
+  const [mobileCallsOpen, setMobileCallsOpen] = useState(false);
+  const [sidebarOpenInRoom, setSidebarOpenInRoom] = useState<boolean>(() => window.matchMedia(SIDEBAR_DESKTOP_QUERY).matches);
+  const [localConversations, setLocalConversations] = useState<LocalConversation[]>([]);
+  const [activeDmMessages, setActiveDmMessages] = useState<LocalMessage[]>([]);
+  const [typingPeerIds, setTypingPeerIds] = useState<Set<string>>(() => new Set());
+  const [mutedConversationIds, setMutedConversationIds] = useState<Set<string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('screenlink:muted-conversations:v1');
+      if (!raw) return new Set();
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? new Set(parsed.filter((item): item is string => typeof item === 'string')) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+  const mutedConversationIdsRef = useRef<Set<string>>(mutedConversationIds);
+  const [mediaTransferProgress, setMediaTransferProgress] = useState<Record<string, number>>({});
+  const [dmNotice, setDmNotice] = useState<{ id: number; text: string } | null>(null);
   const chatOpen = drawerTab === 'chat';
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('profile');
@@ -1254,9 +1321,29 @@ export default function RoomApp() {
   const [copiedUsername, setCopiedUsername] = useState(false);
 
   const authUserIdRef = useRef<string | null>(null);
+  const cloudProfileRef = useRef<CloudProfile | null>(null);
+  const activeViewRef = useRef<ActiveAppView>(activeView);
+  const activeDmIdRef = useRef<string | null>(activeDmId);
+  const friendsSnapshotRef = useRef<FriendsSnapshot>(friendsSnapshot);
+  const localConversationsRef = useRef<LocalConversation[]>(localConversations);
+  const activeDmMessagesRef = useRef<LocalMessage[]>(activeDmMessages);
   const onlinePresenceIdsRef = useRef<Set<string>>(new Set());
   const seenRoomInviteIdsRef = useRef<Set<string>>(new Set());
   const pendingFriendInviteIdsRef = useRef<Set<string>>(new Set());
+  const typingTimersRef = useRef<Map<string, number>>(new Map());
+  const mediaRequestTimersRef = useRef<Map<string, number>>(new Map());
+  const sentAvatarPeersRef = useRef<Set<string>>(new Set());
+  const requestedAvatarPeersRef = useRef<Set<string>>(new Set());
+  const dmNoticeSeqRef = useRef(0);
+  const incomingMediaChunksRef = useRef<Map<string, {
+    messageId: string;
+    senderId: string;
+    total: number;
+    received: number;
+    chunks: Array<string | undefined>;
+    mime?: string;
+    finalizing?: boolean;
+  }>>(new Map());
 
   const socketRef = useRef<WebSocket | null>(null);
   const iceServersRef = useRef<IceServerConfig[]>([]);
@@ -1560,7 +1647,7 @@ export default function RoomApp() {
 
   useEffect(() => {
     if (!session && (drawerTab === 'chat' || drawerTab === 'room')) {
-      setDrawerTab(usesWideDesktop() ? 'friends' : null);
+      setDrawerTab(null);
     }
   }, [drawerTab, session]);
 
@@ -1742,7 +1829,7 @@ export default function RoomApp() {
     scrollChatToLatest(false);
   }, [chatMessages.length, chatOpen, scrollChatToLatest]);
 
-  const appendMessage = useCallback((message: ChatMessage) => {
+  const appendMessage = useCallback((message: ChatMessage, options?: { persist?: boolean }) => {
     if (seenMessageIdsRef.current.has(message.id)) return;
     seenMessageIdsRef.current.add(message.id);
     const own = isOwnChatMessage(message);
@@ -1759,6 +1846,28 @@ export default function RoomApp() {
       }
       return next;
     });
+    const roomId = sessionRef.current?.invite.roomId;
+    if (options?.persist !== false && !message.system && roomId) {
+      const code = sessionRef.current?.joinCode;
+      void saveMessage(
+        {
+          id: message.id,
+          conversationId: roomConversationId(roomId),
+          senderId: message.senderId,
+          senderName: message.senderName || 'Participante',
+          text: message.text,
+          sentAt: message.sentAt,
+          system: false,
+          delivery: message.delivery ?? null
+        },
+        {
+          conversationMeta: {
+            kind: 'room',
+            title: code ? `Sala ${code}` : 'Sala'
+          }
+        }
+      ).catch(() => undefined);
+    }
   }, [isOwnChatMessage]);
 
   const mergeChatHistory = useCallback((history: ChatMessage[]) => {
@@ -1766,7 +1875,7 @@ export default function RoomApp() {
     if (!incoming.length) return;
     for (const message of incoming) seenMessageIdsRef.current.add(message.id);
     setChatMessages(current => {
-      const merged = [...current, ...incoming.map(message => isOwnChatMessage(message) ? { ...message, delivery: 'delivered' as const } : message)]
+      const merged = [...current, ...incoming.map(message => isOwnChatMessage(message) ? { ...message, delivery: message.delivery ?? ('delivered' as const) } : message)]
         .sort((left, right) => left.sentAt - right.sentAt || left.id.localeCompare(right.id))
         .slice(-CHAT_LIMIT);
       chatMessagesRef.current = merged;
@@ -1787,6 +1896,7 @@ export default function RoomApp() {
       if (changed) chatMessagesRef.current = next;
       return changed ? next : current;
     });
+    void updateDelivery(messageId, delivery).catch(() => undefined);
   }, []);
 
   const acknowledgeChatDelivery = useCallback((messageId: string, peerId: string) => {
@@ -2226,6 +2336,22 @@ export default function RoomApp() {
         ...ownChatMessageIdsRef.current,
         ...loadOwnChatMessageIds(message.roomId)
       ]);
+      void getMessages(roomConversationId(message.roomId), CHAT_LIMIT)
+        .then(stored => {
+          if (!stored.length || sessionRef.current?.invite.roomId !== message.roomId) return;
+          const hydrated: ChatMessage[] = stored
+            .filter(item => !item.system && item.text.trim())
+            .map(item => ({
+              id: item.id,
+              senderId: item.senderId,
+              senderName: item.senderName,
+              text: item.text,
+              sentAt: item.sentAt,
+              delivery: item.delivery ?? undefined
+            }));
+          if (hydrated.length) mergeChatHistory(hydrated);
+        })
+        .catch(() => undefined);
       setLeaderId(message.leaderId);
       if (message.maxParticipants) setMaxParticipants(message.maxParticipants);
       const next = Object.fromEntries(message.participants.map(participant => [participant.id, participant]));
@@ -3075,6 +3201,983 @@ export default function RoomApp() {
     authUserIdRef.current = authUserId;
   }, [authUserId]);
 
+  useEffect(() => {
+    cloudProfileRef.current = cloudProfile;
+  }, [cloudProfile]);
+
+  useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
+
+  useEffect(() => {
+    activeDmIdRef.current = activeDmId;
+  }, [activeDmId]);
+
+  useEffect(() => {
+    friendsSnapshotRef.current = friendsSnapshot;
+  }, [friendsSnapshot]);
+
+  useEffect(() => {
+    localConversationsRef.current = localConversations;
+  }, [localConversations]);
+
+  useEffect(() => {
+    activeDmMessagesRef.current = activeDmMessages;
+  }, [activeDmMessages]);
+
+  useEffect(() => {
+    mutedConversationIdsRef.current = mutedConversationIds;
+    try {
+      window.localStorage.setItem('screenlink:muted-conversations:v1', JSON.stringify([...mutedConversationIds]));
+    } catch {
+      // Ignora erro de cota ou modo privado no localStorage.
+    }
+  }, [mutedConversationIds]);
+
+  const handleToggleMuteConversation = useCallback((conversationId: string) => {
+    if (!conversationId) return;
+    setMutedConversationIds(prev => {
+      const next = new Set(prev);
+      if (next.has(conversationId)) next.delete(conversationId);
+      else next.add(conversationId);
+      mutedConversationIdsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const refreshLocalConversations = useCallback(async () => {
+    try {
+      const list = await listConversations();
+      localConversationsRef.current = list;
+      setLocalConversations(list);
+    } catch {
+      // Storage indisponível não interrompe chamadas ou mensagens.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLocalConversations();
+  }, [refreshLocalConversations]);
+
+  useEffect(() => {
+    if (!authUserId || friendsSnapshot.friends.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        await Promise.all(
+          friendsSnapshot.friends.map(friend =>
+            upsertConversation({
+              id: dmConversationId(friend.profile.id),
+              kind: 'dm',
+              peerUserId: friend.profile.id,
+              title: friend.profile.display_name || friend.profile.username,
+              handle: friend.profile.username,
+              avatar: friend.profile.avatar || 'orbit'
+            })
+          )
+        );
+        if (!cancelled) await refreshLocalConversations();
+      } catch {
+        // Ignora erro silencioso de sincronização local.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authUserId, friendsSnapshot.friends, refreshLocalConversations]);
+
+  useEffect(() => {
+    if (!authUserId || friendsSnapshot.friends.length === 0) return;
+    const ownAvatar = profile.avatar;
+    const hasCustomOwnAvatar = ownAvatar.startsWith('data:image/');
+    const ownKey = `${ownAvatar.length}:${ownAvatar.slice(-16)}`;
+
+    for (const friend of friendsSnapshot.friends) {
+      if (!friend.online) continue;
+      const peerId = friend.profile.id;
+      if (peerId === authUserId) continue;
+
+      if (hasCustomOwnAvatar) {
+        const sendKey = `${peerId}:${ownKey}`;
+        if (!sentAvatarPeersRef.current.has(sendKey)) {
+          sentAvatarPeersRef.current.add(sendKey);
+          void sendDirectAvatarBroadcast({
+            senderId: authUserId,
+            recipientId: peerId,
+            avatar: ownAvatar,
+            updatedAt: Date.now()
+          }).catch(() => undefined);
+        }
+      }
+
+      const cachedPeerConv = localConversationsRef.current.find(c => c.id === dmConversationId(peerId));
+      const hasCachedPeerPhoto = Boolean(cachedPeerConv?.avatar?.startsWith('data:image/'));
+      if (!hasCachedPeerPhoto && !requestedAvatarPeersRef.current.has(peerId)) {
+        requestedAvatarPeersRef.current.add(peerId);
+        void sendDirectAvatarRequest({
+          senderId: authUserId,
+          recipientId: peerId
+        }).catch(() => undefined);
+      }
+    }
+  }, [authUserId, friendsSnapshot.friends, profile.avatar]);
+
+  const showDmNotice = useCallback((text: string) => {
+    dmNoticeSeqRef.current += 1;
+    setDmNotice({ id: dmNoticeSeqRef.current, text });
+  }, []);
+
+  const clearMediaRequestTimer = useCallback((messageId: string) => {
+    const existing = mediaRequestTimersRef.current.get(messageId);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      mediaRequestTimersRef.current.delete(messageId);
+    }
+  }, []);
+
+  const armMediaRequestTimer = useCallback((messageId: string) => {
+    clearMediaRequestTimer(messageId);
+    const timer = window.setTimeout(() => {
+      mediaRequestTimersRef.current.delete(messageId);
+      setMediaTransferProgress(prev => {
+        if (!(messageId in prev)) return prev;
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+      setActiveDmMessages(prev =>
+        prev.map(m => (m.id === messageId && m.media && m.media.status === 'transferring'
+          ? { ...m, media: { ...m.media, status: 'missing' } }
+          : m))
+      );
+      void updateMessageMedia(messageId, { status: 'missing' }).catch(() => undefined);
+      showDmNotice('Amigo offline — tente baixar quando ele estiver online.');
+    }, 12_000);
+    mediaRequestTimersRef.current.set(messageId, timer);
+  }, [clearMediaRequestTimer, showDmNotice]);
+
+  useEffect(() => {
+    if (!authUserId) return undefined;
+
+    const clearTypingTimer = (peerId: string) => {
+      const existing = typingTimersRef.current.get(peerId);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+        typingTimersRef.current.delete(peerId);
+      }
+    };
+
+    const setPeerTyping = (peerId: string, typing: boolean) => {
+      clearTypingTimer(peerId);
+      if (typing) {
+        setTypingPeerIds(prev => {
+          if (prev.has(peerId)) return prev;
+          const next = new Set(prev);
+          next.add(peerId);
+          return next;
+        });
+        const timer = window.setTimeout(() => {
+          typingTimersRef.current.delete(peerId);
+          setTypingPeerIds(prev => {
+            if (!prev.has(peerId)) return prev;
+            const next = new Set(prev);
+            next.delete(peerId);
+            return next;
+          });
+        }, 3500);
+        typingTimersRef.current.set(peerId, timer);
+      } else {
+        setTypingPeerIds(prev => {
+          if (!prev.has(peerId)) return prev;
+          const next = new Set(prev);
+          next.delete(peerId);
+          return next;
+        });
+      }
+    };
+
+    const streamLocalMediaToPeer = async (
+      messageId: string,
+      mediaId: string,
+      mediaPath: string,
+      recipientId: string
+    ) => {
+      try {
+        const bytes = await readLocalMediaBytes(mediaPath);
+        if (!bytes || bytes.byteLength === 0) return;
+        const chunks = sliceMediaIntoChunks(bytes);
+        const total = chunks.length;
+        for (let i = 0; i < total; i += 1) {
+          await sendDirectMediaChunk({
+            messageId,
+            mediaId,
+            senderId: authUserId,
+            recipientId,
+            index: i,
+            total,
+            dataBase64: chunks[i]!
+          });
+          if (i < total - 1) {
+            await new Promise<void>(resolve => window.setTimeout(resolve, MEDIA_CHUNK_PACING_MS));
+          }
+        }
+      } catch {
+        // Ignora falha efêmera de retransmissão.
+      }
+    };
+
+    const unsubscribeDm = subscribeDirectMessages(authUserId, {
+      onMessage: payload => {
+        if (!payload.senderId || payload.senderId === authUserId) return;
+        setPeerTyping(payload.senderId, false);
+        const convId = dmConversationId(payload.senderId);
+        const friendMatch = friendsSnapshotRef.current.friends.find(f => f.profile.id === payload.senderId);
+        const cachedConvAvatar = localConversationsRef.current.find(c => c.id === convId)?.avatar || '';
+        const title = friendMatch?.profile.display_name || payload.senderName || payload.senderHandle || 'Amigo';
+        const handle = friendMatch?.profile.username || payload.senderHandle || '';
+        const avatar = cachedConvAvatar.startsWith('data:image/')
+          ? cachedConvAvatar
+          : friendMatch?.profile.avatar || payload.senderAvatar || 'orbit';
+        const isOpenHere = activeViewRef.current === 'dm' && activeDmIdRef.current === convId;
+
+        const mediaAttachment: LocalMediaAttachment | undefined = payload.media
+          ? {
+              id: payload.media.id,
+              kind: payload.media.kind,
+              mime: payload.media.mime,
+              name: payload.media.name,
+              size: payload.media.size,
+              width: payload.media.width,
+              height: payload.media.height,
+              durationMs: payload.media.durationMs,
+              thumbBase64: payload.media.thumbBase64,
+              totalChunks: payload.media.totalChunks,
+              status: 'missing'
+            }
+          : undefined;
+
+        const msg: LocalMessage = {
+          id: payload.id,
+          conversationId: convId,
+          senderId: payload.senderId,
+          senderName: title,
+          text: payload.text,
+          sentAt: payload.sentAt,
+          system: false,
+          delivery: null,
+          ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+          ...(mediaAttachment ? { media: mediaAttachment } : {})
+        };
+
+        void saveMessage(msg, {
+          incrementUnread: !isOpenHere,
+          conversationMeta: {
+            kind: 'dm',
+            peerUserId: payload.senderId,
+            title,
+            handle,
+            avatar
+          }
+        })
+          .then(result => {
+            if (isOpenHere && result.inserted) {
+              setActiveDmMessages(prev => {
+                if (prev.some(item => item.id === result.message.id)) return prev;
+                return [...prev, result.message].sort((a, b) => a.sentAt - b.sentAt);
+              });
+            }
+            if (!isOpenHere && result.inserted && !mutedConversationIdsRef.current.has(convId)) {
+              playSound('participantJoined');
+            }
+            void refreshLocalConversations();
+          })
+          .catch(() => undefined);
+
+        void sendDirectMessageAck({
+          messageId: payload.id,
+          senderId: authUserId,
+          recipientId: payload.senderId
+        }).catch(() => undefined);
+      },
+      onAck: ack => {
+        if (!ack.messageId) return;
+        void updateDelivery(ack.messageId, 'delivered').catch(() => undefined);
+        setActiveDmMessages(prev => {
+          let changed = false;
+          const next = prev.map(item => {
+            if (item.id !== ack.messageId || item.delivery === 'delivered') return item;
+            changed = true;
+            return { ...item, delivery: 'delivered' as LocalMessageDelivery };
+          });
+          return changed ? next : prev;
+        });
+      },
+      onMediaChunk: chunk => {
+        if (!chunk.senderId || chunk.senderId === authUserId) return;
+        let entry = incomingMediaChunksRef.current.get(chunk.mediaId);
+        if (!entry) {
+          entry = {
+            messageId: chunk.messageId,
+            senderId: chunk.senderId,
+            total: chunk.total,
+            received: 0,
+            chunks: new Array<string | undefined>(chunk.total)
+          };
+          incomingMediaChunksRef.current.set(chunk.mediaId, entry);
+        }
+        if (entry.finalizing || chunk.index < 0 || chunk.index >= entry.total) return;
+        if (entry.chunks[chunk.index] === undefined) {
+          entry.chunks[chunk.index] = chunk.dataBase64;
+          entry.received += 1;
+        }
+        const progress = Math.min(1, entry.received / Math.max(1, entry.total));
+        setMediaTransferProgress(prev => ({ ...prev, [chunk.messageId]: progress }));
+        setActiveDmMessages(prev =>
+          prev.map(m => (m.id === chunk.messageId && m.media && m.media.status !== 'transferring'
+            ? { ...m, media: { ...m.media, status: 'transferring' } }
+            : m))
+        );
+        if (entry.received < entry.total) {
+          armMediaRequestTimer(chunk.messageId);
+        } else {
+          clearMediaRequestTimer(chunk.messageId);
+        }
+
+        if (entry.received >= entry.total) {
+          entry.finalizing = true;
+          const completeChunks = entry.chunks.map(part => part ?? '');
+          const resolvedMsgId = entry.messageId;
+          const resolvedSenderId = entry.senderId;
+          const knownMime = entry.mime;
+          incomingMediaChunksRef.current.delete(chunk.mediaId);
+
+          void (async () => {
+            try {
+              const bytes = assembleMediaChunks(completeChunks);
+              if (bytes.byteLength === 0) return;
+
+              let mime = knownMime;
+              if (!mime) {
+                const openMatch = activeDmMessagesRef.current.find(m => m.id === resolvedMsgId);
+                mime = openMatch?.media?.mime;
+              }
+              if (!mime) {
+                const convMsgs = await getMessages(dmConversationId(resolvedSenderId), 300).catch(() => []);
+                mime = convMsgs.find(m => m.id === resolvedMsgId)?.media?.mime;
+              }
+              const finalMime = mime || 'application/octet-stream';
+              const saved = await saveLocalMedia(chunk.mediaId, bytes, finalMime);
+              if (!saved) return;
+
+              await updateMessageMedia(resolvedMsgId, {
+                path: saved.mediaPath,
+                size: saved.size,
+                status: 'ready'
+              });
+
+              setActiveDmMessages(prev =>
+                prev.map(m =>
+                  m.id === resolvedMsgId && m.media
+                    ? {
+                        ...m,
+                        media: {
+                          ...m.media,
+                          path: saved.mediaPath,
+                          size: saved.size,
+                          status: 'ready'
+                        }
+                      }
+                    : m
+                )
+              );
+
+              void sendDirectMessageAck({
+                messageId: resolvedMsgId,
+                senderId: authUserId,
+                recipientId: resolvedSenderId
+              }).catch(() => undefined);
+
+              void refreshLocalConversations();
+            } finally {
+              setMediaTransferProgress(prev => {
+                if (!(resolvedMsgId in prev)) return prev;
+                const next = { ...prev };
+                delete next[resolvedMsgId];
+                return next;
+              });
+            }
+          })();
+        }
+      },
+      onMediaRequest: req => {
+        if (!req.senderId || req.senderId === authUserId) return;
+        void (async () => {
+          let target = activeDmMessagesRef.current.find(m => m.id === req.messageId);
+          if (!target) {
+            const convMsgs = await getMessages(dmConversationId(req.senderId), 300).catch(() => []);
+            target = convMsgs.find(m => m.id === req.messageId);
+          }
+          if (!target?.media?.path || target.media.id !== req.mediaId) return;
+          await streamLocalMediaToPeer(req.messageId, req.mediaId, target.media.path, req.senderId);
+        })();
+      },
+      onReaction: react => {
+        if (!react.senderId || react.senderId === authUserId) return;
+        void toggleMessageReaction(react.messageId, react.emoji, react.senderId)
+          .then((reactions: LocalReactionsMap) => {
+            setActiveDmMessages(prev =>
+              prev.map(m => {
+                if (m.id !== react.messageId) return m;
+                const nextMsg = { ...m };
+                if (Object.keys(reactions).length > 0) nextMsg.reactions = reactions;
+                else delete nextMsg.reactions;
+                return nextMsg;
+              })
+            );
+          })
+          .catch(() => undefined);
+      },
+      onTyping: typing => {
+        if (!typing.senderId || typing.senderId === authUserId) return;
+        setPeerTyping(typing.senderId, typing.typing);
+      },
+      onAvatar: avatarPayload => {
+        if (!avatarPayload.senderId || avatarPayload.senderId === authUserId) return;
+        const friendMatch = friendsSnapshotRef.current.friends.find(f => f.profile.id === avatarPayload.senderId);
+        void upsertConversation({
+          id: dmConversationId(avatarPayload.senderId),
+          kind: 'dm',
+          peerUserId: avatarPayload.senderId,
+          ...(friendMatch
+            ? {
+                title: friendMatch.profile.display_name || friendMatch.profile.username,
+                handle: friendMatch.profile.username
+              }
+            : {}),
+          avatar: avatarPayload.avatar,
+          forceAvatar: true
+        })
+          .then(() => refreshLocalConversations())
+          .catch(() => undefined);
+      },
+      onAvatarRequest: req => {
+        if (!req.senderId || req.senderId === authUserId) return;
+        const ownAvatar = profileRef.current.avatar;
+        if (!ownAvatar.startsWith('data:image/')) return;
+        void sendDirectAvatarBroadcast({
+          senderId: authUserId,
+          recipientId: req.senderId,
+          avatar: ownAvatar,
+          updatedAt: Date.now()
+        }).catch(() => undefined);
+      }
+    });
+
+    return () => {
+      unsubscribeDm();
+      for (const timer of typingTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      typingTimersRef.current.clear();
+      for (const timer of mediaRequestTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      mediaRequestTimersRef.current.clear();
+      setTypingPeerIds(new Set());
+    };
+  }, [armMediaRequestTimer, authUserId, clearMediaRequestTimer, playSound, refreshLocalConversations]);
+
+  const handleSelectDm = useCallback((item: MergedConversationItem) => {
+    const convId = item.conversationId;
+    activeDmIdRef.current = convId;
+    activeViewRef.current = 'dm';
+    setActiveDmId(convId);
+    setActiveView('dm');
+    setMobileCallsOpen(false);
+    void upsertConversation({
+      id: convId,
+      kind: 'dm',
+      peerUserId: item.peerUserId,
+      title: item.title,
+      handle: item.handle,
+      avatar: item.avatar
+    })
+      .then(() => markRead(convId))
+      .then(() => refreshLocalConversations())
+      .catch(() => undefined);
+    void getMessages(convId, 300)
+      .then(msgs => {
+        if (activeDmIdRef.current === convId) {
+          setActiveDmMessages(msgs);
+        }
+      })
+      .catch(() => {
+        if (activeDmIdRef.current === convId) setActiveDmMessages([]);
+      });
+  }, [refreshLocalConversations]);
+
+  const handleSendDm = useCallback(async (
+    peerUserId: string,
+    rawText: string,
+    options?: SendDmOptions
+  ): Promise<boolean> => {
+    const uid = authUserIdRef.current;
+    const text = rawText.replace(/\r\n?/g, '\n').trim().slice(0, 4_000);
+    const mediaFile = options?.mediaFile;
+    if (!uid || !peerUserId || (!text && !mediaFile)) return false;
+
+    const convId = dmConversationId(peerUserId);
+    const friend = friendsSnapshotRef.current.friends.find(f => f.profile.id === peerUserId);
+    const existingConv = localConversationsRef.current.find(c => c.id === convId);
+    const title = friend?.profile.display_name || existingConv?.title || 'Amigo';
+    const handle = friend?.profile.username || existingConv?.handle || '';
+    const avatar = friend?.profile.avatar || existingConv?.avatar || 'orbit';
+    const id = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `dm-${Date.now()}-${randomSecret(6)}`;
+    const sentAt = Date.now();
+    const replyTo = options?.replyTo;
+
+    let localMedia: LocalMediaAttachment | undefined;
+    let ephemeralMedia: EphemeralMediaMeta | undefined;
+
+    if (mediaFile) {
+      const isVideo = mediaFile.type.startsWith('video/');
+      const isAudio = mediaFile.type.startsWith('audio/');
+      const prepared = isVideo
+        ? await prepareVideoForSend(mediaFile)
+        : isAudio
+          ? await prepareAudioFileForSend(mediaFile)
+          : await preparePhotoForSend(mediaFile, mediaFile.name);
+      const mediaKind: 'image' | 'video' | 'audio' = isVideo ? 'video' : isAudio ? 'audio' : 'image';
+      const mediaId = `m_${Date.now()}_${randomSecret(6).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+      const saved = await saveLocalMedia(mediaId, prepared.bytes, prepared.mime);
+      if (!saved) {
+        throw new Error('Não foi possível salvar a mídia neste dispositivo.');
+      }
+      const totalChunks = Math.max(1, Math.ceil(saved.size / MEDIA_CHUNK_BYTES));
+      const durationMs = 'durationMs' in prepared ? prepared.durationMs : undefined;
+      const width = 'width' in prepared ? prepared.width : undefined;
+      const height = 'height' in prepared ? prepared.height : undefined;
+      const thumbBase64 = 'thumbBase64' in prepared ? prepared.thumbBase64 : undefined;
+
+      localMedia = {
+        id: mediaId,
+        kind: mediaKind,
+        mime: prepared.mime,
+        path: saved.mediaPath,
+        name: prepared.name,
+        size: saved.size,
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(thumbBase64 ? { thumbBase64 } : {}),
+        totalChunks,
+        status: 'ready'
+      };
+
+      ephemeralMedia = {
+        id: mediaId,
+        kind: mediaKind,
+        mime: prepared.mime,
+        name: prepared.name,
+        size: saved.size,
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        totalChunks,
+        ...(thumbBase64 ? { thumbBase64 } : {})
+      };
+    }
+
+    const localMsg: LocalMessage = {
+      id,
+      conversationId: convId,
+      senderId: uid,
+      senderName: profileRef.current.name,
+      text,
+      sentAt,
+      system: false,
+      delivery: 'pending',
+      ...(replyTo ? { replyTo } : {}),
+      ...(localMedia ? { media: localMedia } : {})
+    };
+
+    setActiveDmMessages(prev => {
+      if (activeDmIdRef.current !== convId) return prev;
+      return [...prev, localMsg];
+    });
+
+    try {
+      await saveMessage(localMsg, {
+        incrementUnread: false,
+        conversationMeta: {
+          kind: 'dm',
+          peerUserId,
+          title,
+          handle,
+          avatar
+        }
+      });
+      void refreshLocalConversations();
+    } catch {
+      setActiveDmMessages(prev => prev.map(m => (m.id === id ? { ...m, delivery: 'failed' } : m)));
+      return false;
+    }
+
+    const ownAvatar = AVATARS.some(item => item.id === profileRef.current.avatar) ? profileRef.current.avatar : 'orbit';
+    const payload: EphemeralDmPayload = {
+      id,
+      senderId: uid,
+      senderName: profileRef.current.name,
+      senderHandle: cloudProfileRef.current?.username || '',
+      senderAvatar: ownAvatar,
+      recipientId: peerUserId,
+      text,
+      sentAt,
+      ...(replyTo ? { replyTo } : {}),
+      ...(ephemeralMedia ? { media: ephemeralMedia } : {})
+    };
+
+    const sentOk = await sendDirectMessageBroadcast(payload);
+    if (!sentOk) {
+      setActiveDmMessages(prev => prev.map(m => (m.id === id && m.delivery !== 'delivered' ? { ...m, delivery: 'failed' } : m)));
+      void updateDelivery(id, 'failed').catch(() => undefined);
+      return true;
+    }
+
+    let alreadyDelivered = false;
+    setActiveDmMessages(prev =>
+      prev.map(m => {
+        if (m.id !== id) return m;
+        if (m.delivery === 'delivered') {
+          alreadyDelivered = true;
+          return m;
+        }
+        return { ...m, delivery: 'sent' };
+      })
+    );
+    if (!alreadyDelivered) {
+      void updateDelivery(id, 'sent').catch(() => undefined);
+    }
+    return true;
+  }, [refreshLocalConversations]);
+
+  const handleSendAudio = useCallback(async (
+    peerUserId: string,
+    blob: Blob,
+    durationMs: number,
+    replyTo?: LocalReplyPreview
+  ): Promise<boolean> => {
+    const uid = authUserIdRef.current;
+    if (!uid || !peerUserId || blob.size === 0) return false;
+
+    const prepared = await prepareAudioForSend(blob, durationMs);
+    const convId = dmConversationId(peerUserId);
+    const friend = friendsSnapshotRef.current.friends.find(f => f.profile.id === peerUserId);
+    const existingConv = localConversationsRef.current.find(c => c.id === convId);
+    const title = friend?.profile.display_name || existingConv?.title || 'Amigo';
+    const handle = friend?.profile.username || existingConv?.handle || '';
+    const avatar = friend?.profile.avatar || existingConv?.avatar || 'orbit';
+    const id = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `dm-${Date.now()}-${randomSecret(6)}`;
+    const sentAt = Date.now();
+    const mediaId = `a_${Date.now()}_${randomSecret(6).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    const saved = await saveLocalMedia(mediaId, prepared.bytes, prepared.mime);
+    if (!saved) {
+      throw new Error('Não foi possível salvar o áudio neste dispositivo.');
+    }
+    const totalChunks = Math.max(1, Math.ceil(saved.size / MEDIA_CHUNK_BYTES));
+
+    const localMedia: LocalMediaAttachment = {
+      id: mediaId,
+      kind: 'audio',
+      mime: prepared.mime,
+      path: saved.mediaPath,
+      name: prepared.name,
+      size: saved.size,
+      durationMs: prepared.durationMs,
+      totalChunks,
+      status: 'ready'
+    };
+
+    const ephemeralMedia: EphemeralMediaMeta = {
+      id: mediaId,
+      kind: 'audio',
+      mime: prepared.mime,
+      name: prepared.name,
+      size: saved.size,
+      durationMs: prepared.durationMs,
+      totalChunks
+    };
+
+    const localMsg: LocalMessage = {
+      id,
+      conversationId: convId,
+      senderId: uid,
+      senderName: profileRef.current.name,
+      text: '',
+      sentAt,
+      system: false,
+      delivery: 'pending',
+      ...(replyTo ? { replyTo } : {}),
+      media: localMedia
+    };
+
+    setActiveDmMessages(prev => {
+      if (activeDmIdRef.current !== convId) return prev;
+      return [...prev, localMsg];
+    });
+
+    try {
+      await saveMessage(localMsg, {
+        incrementUnread: false,
+        conversationMeta: {
+          kind: 'dm',
+          peerUserId,
+          title,
+          handle,
+          avatar
+        }
+      });
+      void refreshLocalConversations();
+    } catch {
+      setActiveDmMessages(prev => prev.map(m => (m.id === id ? { ...m, delivery: 'failed' } : m)));
+      return false;
+    }
+
+    const ownAvatar = AVATARS.some(item => item.id === profileRef.current.avatar) ? profileRef.current.avatar : 'orbit';
+    const sentOk = await sendDirectMessageBroadcast({
+      id,
+      senderId: uid,
+      senderName: profileRef.current.name,
+      senderHandle: cloudProfileRef.current?.username || '',
+      senderAvatar: ownAvatar,
+      recipientId: peerUserId,
+      text: '',
+      sentAt,
+      ...(replyTo ? { replyTo } : {}),
+      media: ephemeralMedia
+    });
+
+    if (!sentOk) {
+      setActiveDmMessages(prev => prev.map(m => (m.id === id && m.delivery !== 'delivered' ? { ...m, delivery: 'failed' } : m)));
+      void updateDelivery(id, 'failed').catch(() => undefined);
+      return true;
+    }
+
+    let alreadyDelivered = false;
+    setActiveDmMessages(prev =>
+      prev.map(m => {
+        if (m.id !== id) return m;
+        if (m.delivery === 'delivered') {
+          alreadyDelivered = true;
+          return m;
+        }
+        return { ...m, delivery: 'sent' };
+      })
+    );
+    if (!alreadyDelivered) {
+      void updateDelivery(id, 'sent').catch(() => undefined);
+    }
+    return true;
+  }, [refreshLocalConversations]);
+
+  const handleRetryDm = useCallback((message: LocalMessage) => {
+    const uid = authUserIdRef.current;
+    const conv = localConversationsRef.current.find(c => c.id === message.conversationId);
+    const peerUserId = conv?.peerUserId;
+    if (!uid || !peerUserId) return;
+
+    setActiveDmMessages(prev => prev.map(m => (m.id === message.id ? { ...m, delivery: 'pending' } : m)));
+    void updateDelivery(message.id, 'pending').catch(() => undefined);
+
+    const ownAvatar = AVATARS.some(item => item.id === profileRef.current.avatar) ? profileRef.current.avatar : 'orbit';
+    void (async () => {
+      let ephemeralMedia: EphemeralMediaMeta | undefined;
+      if (message.media) {
+        const size = message.media.size ?? 0;
+        const totalChunks = message.media.totalChunks && message.media.totalChunks > 0
+          ? message.media.totalChunks
+          : size > 0
+            ? Math.max(1, Math.ceil(size / MEDIA_CHUNK_BYTES))
+            : 1;
+        ephemeralMedia = {
+          id: message.media.id,
+          kind: message.media.kind,
+          mime: message.media.mime,
+          name: message.media.name || (message.media.kind === 'video' ? 'video.mp4' : message.media.kind === 'audio' ? 'audio.m4a' : 'foto.jpg'),
+          size,
+          ...(message.media.width !== undefined ? { width: message.media.width } : {}),
+          ...(message.media.height !== undefined ? { height: message.media.height } : {}),
+          ...(message.media.durationMs !== undefined ? { durationMs: message.media.durationMs } : {}),
+          totalChunks,
+          ...(message.media.thumbBase64 ? { thumbBase64: message.media.thumbBase64 } : {})
+        };
+      }
+
+      const ok = await sendDirectMessageBroadcast({
+        id: message.id,
+        senderId: uid,
+        senderName: profileRef.current.name,
+        senderHandle: cloudProfileRef.current?.username || '',
+        senderAvatar: ownAvatar,
+        recipientId: peerUserId,
+        text: message.text,
+        sentAt: message.sentAt,
+        ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+        ...(ephemeralMedia ? { media: ephemeralMedia } : {})
+      });
+
+      if (ok) {
+        let alreadyDelivered = false;
+        setActiveDmMessages(prev =>
+          prev.map(m => {
+            if (m.id !== message.id) return m;
+            if (m.delivery === 'delivered') {
+              alreadyDelivered = true;
+              return m;
+            }
+            return { ...m, delivery: 'sent' };
+          })
+        );
+        if (!alreadyDelivered) void updateDelivery(message.id, 'sent').catch(() => undefined);
+      } else {
+        setActiveDmMessages(prev => prev.map(m => (m.id === message.id && m.delivery !== 'delivered' ? { ...m, delivery: 'failed' } : m)));
+        void updateDelivery(message.id, 'failed').catch(() => undefined);
+      }
+    })();
+  }, []);
+
+  const handleToggleDmReaction = useCallback((message: LocalMessage, emoji: string) => {
+    const uid = authUserIdRef.current;
+    const conv = localConversationsRef.current.find(c => c.id === message.conversationId);
+    const peerUserId = conv?.peerUserId || (message.conversationId.startsWith('dm:') ? message.conversationId.slice(3) : '');
+    if (!uid || !emoji) return;
+
+    void toggleMessageReaction(message.id, emoji, uid)
+      .then((reactions: LocalReactionsMap) => {
+        setActiveDmMessages(prev =>
+          prev.map(m => {
+            if (m.id !== message.id) return m;
+            const nextMsg = { ...m };
+            if (Object.keys(reactions).length > 0) nextMsg.reactions = reactions;
+            else delete nextMsg.reactions;
+            return nextMsg;
+          })
+        );
+      })
+      .catch(() => undefined);
+
+    if (peerUserId) {
+      void sendDirectReaction({
+        messageId: message.id,
+        senderId: uid,
+        recipientId: peerUserId,
+        emoji
+      }).catch(() => undefined);
+    }
+  }, []);
+
+  const handleDeleteDmMessage = useCallback((message: LocalMessage) => {
+    void deleteLocalMessage(message.id)
+      .then(result => {
+        if (result.deleted) {
+          setActiveDmMessages(prev => prev.filter(m => m.id !== message.id));
+          void refreshLocalConversations();
+        }
+      })
+      .catch(() => undefined);
+  }, [refreshLocalConversations]);
+
+  const handleRequestMissingMedia = useCallback((message: LocalMessage) => {
+    const uid = authUserIdRef.current;
+    const media = message.media;
+    const conv = localConversationsRef.current.find(c => c.id === message.conversationId);
+    const peerUserId = conv?.peerUserId || (message.conversationId.startsWith('dm:') ? message.conversationId.slice(3) : '');
+    if (!uid || !peerUserId || !media) return;
+
+    setActiveDmMessages(prev =>
+      prev.map(m => (m.id === message.id && m.media ? { ...m, media: { ...m.media, status: 'transferring' } } : m))
+    );
+    setMediaTransferProgress(prev => ({ ...prev, [message.id]: 0.02 }));
+    void updateMessageMedia(message.id, { status: 'transferring' }).catch(() => undefined);
+    armMediaRequestTimer(message.id);
+
+    void sendDirectMediaRequest({
+      messageId: message.id,
+      mediaId: media.id,
+      senderId: uid,
+      recipientId: peerUserId
+    }).catch(() => undefined);
+  }, [armMediaRequestTimer]);
+
+  const handleDmTypingChange = useCallback((peerUserId: string, typing: boolean) => {
+    const uid = authUserIdRef.current;
+    if (!uid || !peerUserId) return;
+    void sendDirectTyping({
+      senderId: uid,
+      recipientId: peerUserId,
+      typing
+    }).catch(() => undefined);
+  }, []);
+
+  const handleClearDm = useCallback(async (convId: string) => {
+    await clearConversation(convId).catch(() => undefined);
+    if (activeDmIdRef.current === convId) {
+      setActiveDmMessages([]);
+    }
+    await refreshLocalConversations();
+  }, [refreshLocalConversations]);
+
+  const handleClearDmMedia = useCallback(async (convId: string) => {
+    try {
+      const res = await clearLocalConversationMedia(convId);
+      await refreshLocalConversations();
+      if (activeDmIdRef.current === convId) {
+        const msgs = await getMessages(convId).catch(() => []);
+        if (activeDmIdRef.current === convId) {
+          setActiveDmMessages(msgs);
+        }
+      }
+      if (res.removedFiles > 0) {
+        const mb = res.freedBytes >= 1024 * 1024
+          ? `${(res.freedBytes / (1024 * 1024)).toFixed(1)} MB`
+          : `${Math.max(1, Math.round(res.freedBytes / 1024))} KB`;
+        showDmNotice(`${res.removedFiles} ${res.removedFiles === 1 ? 'mídia removida' : 'mídias removidas'} (${mb} liberados).`);
+      } else {
+        showDmNotice('Nenhuma mídia local para remover.');
+      }
+    } catch {
+      showDmNotice('Não foi possível apagar as mídias locais.');
+    }
+  }, [refreshLocalConversations, showDmNotice]);
+
+  const handleLocalStorageChanged = useCallback(async () => {
+    await refreshLocalConversations();
+    const activeId = activeDmIdRef.current;
+    if (!activeId) return;
+    const msgs = await getMessages(activeId).catch(() => []);
+    if (activeDmIdRef.current === activeId) {
+      setActiveDmMessages(msgs);
+    }
+  }, [refreshLocalConversations]);
+
+  const handleOpenLobby = useCallback(() => {
+    if (phone) {
+      setActiveView('lobby');
+      setMobileCallsOpen(true);
+    } else {
+      setActiveView('lobby');
+    }
+  }, [phone]);
+
+  const handleOpenAuth = useCallback(() => {
+    setSettingsTab('profile');
+    setSettingsOpen(true);
+  }, []);
+
   const refreshFriends = useCallback(async (uid: string | null = authUserIdRef.current) => {
     if (!uid) return;
     const snap = await fetchFriendsSnapshot(uid, onlinePresenceIdsRef.current);
@@ -3097,6 +4200,8 @@ export default function RoomApp() {
         setCloudProfile(null);
         setFriendsSnapshot({ friends: [], incomingRequests: [], outgoingRequests: [], incomingInvites: [] });
         seenRoomInviteIdsRef.current.clear();
+        sentAvatarPeersRef.current.clear();
+        requestedAvatarPeersRef.current.clear();
         return;
       }
       const ensured = await ensureOwnProfile(
@@ -3112,7 +4217,11 @@ export default function RoomApp() {
         const synced: RoomProfile = {
           ...profileRef.current,
           name: normalizeName(ensured.display_name),
-          avatar: AVATARS.some(item => item.id === ensured.avatar) ? ensured.avatar : profileRef.current.avatar,
+          avatar: profileRef.current.avatar.startsWith('data:image/')
+            ? profileRef.current.avatar
+            : AVATARS.some(item => item.id === ensured.avatar)
+              ? ensured.avatar
+              : profileRef.current.avatar,
           status: normalizeStatus(ensured.status_text)
         };
         profileRef.current = synced;
@@ -3236,6 +4345,8 @@ export default function RoomApp() {
     markFriendInvitedTemporarily(friendId);
     const active = sessionRef.current;
     if (active && active.invite.token && mode === 'connected') {
+      setActiveView('room');
+      setMobileCallsOpen(false);
       await sendDirectRoomInvite({
         senderId: uid,
         recipientId: friendId,
@@ -3269,6 +4380,8 @@ export default function RoomApp() {
     history.replaceState(null, '', `${location.pathname}#${new URLSearchParams({ room: invite.roomId, key: invite.roomToken })}`);
     setSession(nextSession);
     setMode('connecting');
+    setActiveView('room');
+    setMobileCallsOpen(false);
     setSettingsOpen(false);
     setDrawerTab(usesWideDesktop() ? 'chat' : null);
     void acquireMicrophone();
@@ -3288,8 +4401,35 @@ export default function RoomApp() {
     window.setTimeout(() => setCopiedUsername(false), 1_800);
   }
 
+  function broadcastOwnAvatarToFriends(avatar: string) {
+    const uid = authUserIdRef.current;
+    if (!uid) return;
+    const payloadAvatar = avatar.startsWith('data:image/')
+      ? avatar
+      : AVATARS.some(item => item.id === avatar)
+        ? avatar
+        : 'orbit';
+    sentAvatarPeersRef.current.clear();
+    const avatarKey = `${payloadAvatar.length}:${payloadAvatar.slice(-16)}`;
+    const now = Date.now();
+    for (const friend of friendsSnapshotRef.current.friends) {
+      const peerId = friend.profile.id;
+      if (!peerId || peerId === uid) continue;
+      if (payloadAvatar.startsWith('data:image/') && friend.online) {
+        sentAvatarPeersRef.current.add(`${peerId}:${avatarKey}`);
+      }
+      void sendDirectAvatarBroadcast({
+        senderId: uid,
+        recipientId: peerId,
+        avatar: payloadAvatar,
+        updatedAt: now
+      }).catch(() => undefined);
+    }
+  }
+
   function updateProfile(next: Partial<RoomProfile>) {
     profileEditRevisionRef.current += 1;
+    const prevAvatar = profileRef.current.avatar;
     const updated = { ...profileRef.current, ...next, name: normalizeName(next.name ?? profileRef.current.name), avatar: normalizeAvatar(next.avatar ?? profileRef.current.avatar), status: normalizeStatus(next.status ?? profileRef.current.status), device: isMobileDevice() ? 'mobile' : 'desktop' } as RoomProfile;
     profileRef.current = updated;
     setProfile(updated);
@@ -3305,6 +4445,9 @@ export default function RoomApp() {
       }).then(({ profile: saved }) => {
         if (saved) setCloudProfile(saved);
       });
+      if (next.avatar !== undefined && updated.avatar !== prevAvatar) {
+        broadcastOwnAvatarToFriends(updated.avatar);
+      }
     }
   }
 
@@ -3359,6 +4502,8 @@ export default function RoomApp() {
     history.replaceState(null, '', location.pathname);
     setSession(next);
     setMode('connecting');
+    setActiveView('room');
+    setMobileCallsOpen(false);
     setDrawerTab(usesWideDesktop() ? 'chat' : null);
     void acquireMicrophone();
   }
@@ -3388,6 +4533,8 @@ export default function RoomApp() {
     sessionRef.current = nextSession;
     setSession(nextSession);
     setMode('connecting');
+    setActiveView('room');
+    setMobileCallsOpen(false);
     setSettingsOpen(false);
     setDrawerTab(usesWideDesktop() ? 'chat' : null);
     void acquireMicrophone();
@@ -3451,7 +4598,10 @@ export default function RoomApp() {
     setSession(null);
     setMode('landing');
     setSettingsOpen(false);
-    setDrawerTab(usesWideDesktop() ? 'friends' : null);
+    setDrawerTab(null);
+    if (activeViewRef.current === 'room') {
+      setActiveView('lobby');
+    }
     setLeaveMenuOpen(false);
     setQrOpen(false);
     history.replaceState(null, '', location.pathname);
@@ -4141,6 +5291,48 @@ export default function RoomApp() {
     () => friendsSnapshot.friends.filter(friend => friend.online).length,
     [friendsSnapshot.friends]
   );
+  const dmUnreadTotal = useMemo(
+    () => localConversations.reduce((sum, conv) => sum + (conv.kind === 'dm' ? conv.unreadCount : 0), 0),
+    [localConversations]
+  );
+  const localPeerAvatars = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const conv of localConversations) {
+      if (conv.peerUserId && conv.avatar.startsWith('data:image/')) {
+        map.set(conv.peerUserId, conv.avatar);
+      }
+    }
+    return map;
+  }, [localConversations]);
+  const friendsSnapshotWithAvatars = useMemo<FriendsSnapshot>(() => ({
+    ...friendsSnapshot,
+    friends: friendsSnapshot.friends.map(friend => {
+      const localAvatar = localPeerAvatars.get(friend.profile.id);
+      if (!localAvatar || friend.profile.avatar.startsWith('data:image/')) return friend;
+      return { ...friend, profile: { ...friend.profile, avatar: localAvatar } };
+    }),
+    incomingInvites: friendsSnapshot.incomingInvites.map(inv => {
+      const localAvatar = localPeerAvatars.get(inv.senderId);
+      if (!localAvatar || !inv.senderProfile || inv.senderProfile.avatar.startsWith('data:image/')) return inv;
+      return { ...inv, senderProfile: { ...inv.senderProfile, avatar: localAvatar } };
+    })
+  }), [friendsSnapshot, localPeerAvatars]);
+  const activeDmPeer = useMemo(() => {
+    if (!activeDmId) return null;
+    const conv = localConversations.find(c => c.id === activeDmId);
+    const peerUserId = conv?.peerUserId || (activeDmId.startsWith('dm:') ? activeDmId.slice(3) : '');
+    if (!peerUserId) return null;
+    const friend = friendsSnapshotWithAvatars.friends.find(f => f.profile.id === peerUserId);
+    const localAvatar = localPeerAvatars.get(peerUserId);
+    return {
+      conversationId: activeDmId,
+      peerUserId,
+      name: friend?.profile.display_name || conv?.title || 'Amigo',
+      handle: friend?.profile.username || conv?.handle || '',
+      avatar: localAvatar || friend?.profile.avatar || conv?.avatar || 'orbit',
+      online: Boolean(friend?.online)
+    };
+  }, [activeDmId, friendsSnapshotWithAvatars.friends, localConversations, localPeerAvatars]);
   const hasDesktopUpdateBadge = Boolean(
     desktopApp && (desktopUpdate?.status === 'available' || desktopUpdate?.status === 'downloaded')
   );
@@ -5102,7 +6294,7 @@ export default function RoomApp() {
         embedded
         signedIn={Boolean(authUserId)}
         cloudProfile={cloudProfile}
-        snapshot={friendsSnapshot}
+        snapshot={friendsSnapshotWithAvatars}
         inRoom={Boolean(session && mode === 'connected')}
         invitedFriendIds={invitedFriendIds}
         authBusy={authBusy}
@@ -5305,7 +6497,8 @@ export default function RoomApp() {
       invalidEntryMessage={INVALID_ROOM_ENTRY_ERROR}
       joinInputShellRef={joinInputShellRef}
       hasSavedOwnerSession={Boolean(savedOwnerSession)}
-      maxParticipants={maxParticipants}
+      savedRoomLabel={savedOwnerSession?.joinCode || undefined}
+      signedIn={Boolean(authUserId)}
       activeResolution={activeResolution}
       activeFps={activeFps}
       adaptiveBitrate={adaptiveBitrate}
@@ -5326,10 +6519,12 @@ export default function RoomApp() {
         if (!savedOwnerSession) return;
         setSession(savedOwnerSession);
         setMode('connecting');
+        setActiveView('room');
+        setMobileCallsOpen(false);
         setDrawerTab(usesWideDesktop() ? 'chat' : null);
       }}
       onOpenVideoSettings={() => openSettings('video')}
-      onOpenFriendsMobile={() => setDrawerTab('friends')}
+      onOpenAuth={handleOpenAuth}
     />
   ) : (
     <div className={`stage-call-shell ${screenTiles.length ? 'has-screens' : ''}`}>
@@ -5522,160 +6717,293 @@ export default function RoomApp() {
   const drawerVisible = drawerTab !== null;
   const drawerHeadingTitle = drawerTab === 'chat' ? 'Chat' : drawerTab === 'room' ? 'Sala' : 'Amigos';
 
+  const effectiveView: ActiveAppView = activeView === 'room' && !session ? 'lobby' : activeView;
+  const showSidebarInShell = effectiveView === 'room' ? sidebarOpenInRoom : true;
+
   return (
     <div
       ref={roomAppRef}
-      className={`app room-app unified-room-app ${desktopApp ? 'is-electron-shell' : ''} ${mobile ? 'viewer-mode is-mobile-room' : ''} ${phone ? 'is-phone-room' : ''} ${drawerVisible ? 'is-drawer-open' : ''} ${activeChat ? 'is-chat-open' : ''} ${chatInputFocused ? 'is-chat-input-focused' : ''} ${emojiOpen ? 'is-emoji-open' : ''} ${drawerSheetOpen ? 'is-drawer-sheet-open' : ''} ${mobilePresentationOpen ? 'has-mobile-overlay' : ''} ${animationsEnabled ? '' : 'animations-disabled'}`}
+      className={`app room-app unified-room-app sl-shell view-${effectiveView} ${mobileCallsOpen ? 'is-mobile-calls-open' : ''} ${showSidebarInShell ? 'has-sidebar' : 'sidebar-hidden'} ${desktopApp ? 'is-electron-shell' : ''} ${mobile ? 'viewer-mode is-mobile-room' : ''} ${phone ? 'is-phone-room' : ''} ${drawerVisible ? 'is-drawer-open' : ''} ${activeChat ? 'is-chat-open' : ''} ${chatInputFocused ? 'is-chat-input-focused' : ''} ${emojiOpen ? 'is-emoji-open' : ''} ${drawerSheetOpen ? 'is-drawer-sheet-open' : ''} ${mobilePresentationOpen ? 'has-mobile-overlay' : ''} ${animationsEnabled ? '' : 'animations-disabled'}`}
     >
-      <TopBar
-        inCall={Boolean(session)}
-        desktopApp={desktopApp}
-        phone={phone}
-        roomLabel={roomLabel}
-        hasJoinCode={Boolean(session?.joinCode)}
-        hasInviteToken={Boolean(session?.invite.token)}
-        copied={copied}
-        connectionQuality={connectionQuality}
-        connectionStatusLabel={connectionStatusLabel}
-        signalingConnected={signalingConnected}
-        mediaLatency={mediaLatency}
-        latencyLabel={latencyLabel}
-        packetLossLabel={packetLossLabel}
-        connectedPeerCount={connectedPeerCount}
-        turnAvailable={turnAvailable}
-        participantCount={connectedParticipants.length}
-        unreadMessages={unreadMessages}
-        incomingFriendRequests={friendsSnapshot.incomingRequests.length}
-        onlineFriendsCount={onlineFriendsCount}
-        drawerTab={drawerTab}
-        hasUpdateBadge={hasDesktopUpdateBadge}
-        profileName={profile.name}
-        profileAvatar={profile.avatar}
-        speaking={speakingIds.has(selfId)}
-        isLeader={Boolean(selfId && selfId === leaderId)}
-        animationsEnabled={animationsEnabled}
-        onCopy={kind => void copyValue(kind)}
-        onOpenQr={() => setQrOpen(true)}
-        onToggleDrawer={toggleDrawer}
-        onOpenSettings={openSettings}
-      />
+      {showSidebarInShell && (
+        <MessagingSidebar
+          activeView={effectiveView}
+          activeDmId={activeDmId}
+          signedIn={Boolean(authUserId)}
+          cloudProfile={cloudProfile}
+          profileName={profile.name}
+          profileAvatar={profile.avatar}
+          friends={friendsSnapshotWithAvatars.friends}
+          incomingRequests={friendsSnapshot.incomingRequests}
+          conversations={localConversations}
+          typingPeerIds={typingPeerIds}
+          mutedConversationIds={mutedConversationIds}
+          inRoom={Boolean(session)}
+          roomLabel={roomLabel}
+          participantCount={connectedParticipants.length}
+          hasUpdateBadge={hasDesktopUpdateBadge}
+          speaking={speakingIds.has(selfId)}
+          isLeader={Boolean(selfId && selfId === leaderId)}
+          desktopApp={desktopApp}
+          onSelectLobby={handleOpenLobby}
+          onSelectDm={handleSelectDm}
+          onJumpToRoom={() => {
+            if (sessionRef.current) {
+              setActiveView('room');
+              setMobileCallsOpen(false);
+            }
+          }}
+          onLeaveRoom={leaveRoom}
+          onOpenAuth={handleOpenAuth}
+          onOpenSettings={openSettings}
+          onSendFriendRequest={handleSendFriendRequest}
+          onAcceptRequest={handleAcceptFriendRequest}
+          onRejectRequest={handleRemoveFriendship}
+        />
+      )}
 
-      <main className="host-main app-workspace">
-        <section
-          ref={stageRef}
-          className={`share-stage unified-room-stage ${sharingParticipants.length ? 'has-screens' : ''} ${effectiveFullscreen ? 'is-fullscreen' : ''} ${effectiveFullscreen && !fullscreenControlsVisible ? 'is-hud-hidden' : ''}`}
-          onPointerDown={effectiveFullscreen ? handleStagePointerDown : undefined}
-          onPointerMove={effectiveFullscreen ? handleStagePointerMove : undefined}
-          onClick={effectiveFullscreen ? handleStageClick : undefined}
-        >
-          {stageMainArea}
-        </section>
+      <div className="sl-main-area">
+        {effectiveView === 'room' && session ? (
+          <>
+            <TopBar
+              inCall
+              desktopApp={desktopApp}
+              phone={phone}
+              roomLabel={roomLabel}
+              hasJoinCode={Boolean(session.joinCode)}
+              hasInviteToken={Boolean(session.invite.token)}
+              copied={copied}
+              connectionQuality={connectionQuality}
+              connectionStatusLabel={connectionStatusLabel}
+              signalingConnected={signalingConnected}
+              mediaLatency={mediaLatency}
+              latencyLabel={latencyLabel}
+              packetLossLabel={packetLossLabel}
+              connectedPeerCount={connectedPeerCount}
+              turnAvailable={turnAvailable}
+              participantCount={connectedParticipants.length}
+              unreadMessages={unreadMessages}
+              incomingFriendRequests={friendsSnapshot.incomingRequests.length}
+              onlineFriendsCount={onlineFriendsCount}
+              drawerTab={drawerTab}
+              hasUpdateBadge={hasDesktopUpdateBadge}
+              profileName={profile.name}
+              profileAvatar={profile.avatar}
+              speaking={speakingIds.has(selfId)}
+              isLeader={Boolean(selfId && selfId === leaderId)}
+              animationsEnabled={animationsEnabled}
+              showSidebarToggle
+              sidebarOpen={sidebarOpenInRoom}
+              dmUnreadTotal={dmUnreadTotal}
+              onToggleSidebar={() => setSidebarOpenInRoom(open => !open)}
+              onCopy={kind => void copyValue(kind)}
+              onOpenQr={() => setQrOpen(true)}
+              onToggleDrawer={toggleDrawer}
+              onOpenSettings={openSettings}
+            />
 
-        <aside
-          className={`app-drawer ${drawerVisible ? 'is-open' : 'is-closed'} ${drawerTab ? `tab-${drawerTab}` : ''}`}
-          role={phone && drawerVisible ? 'dialog' : undefined}
-          aria-modal={(phone && drawerVisible) || undefined}
-          aria-label={drawerHeadingTitle}
-          aria-hidden={!drawerVisible}
-          {...(drawerSheetOpen ? drawerSheetGesture : {})}
-        >
-          <header className="app-drawer-header">
-            {phone && session ? (
-              <div className="drawer-tab-bar" role="tablist" aria-label="Abas do painel lateral">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === 'chat'}
-                  className={drawerTab === 'chat' ? 'is-active' : ''}
-                  onClick={() => {
-                    chatStickToBottomRef.current = true;
-                    setDrawerTab('chat');
-                  }}
-                >
-                  <span>Chat</span>
-                  {unreadMessages > 0 && drawerTab !== 'chat' && (
-                    <span className="drawer-tab-badge">{unreadMessages > 99 ? '99+' : unreadMessages}</span>
+            <main className="host-main app-workspace">
+              <section
+                ref={stageRef}
+                className={`share-stage unified-room-stage ${sharingParticipants.length ? 'has-screens' : ''} ${effectiveFullscreen ? 'is-fullscreen' : ''} ${effectiveFullscreen && !fullscreenControlsVisible ? 'is-hud-hidden' : ''}`}
+                onPointerDown={effectiveFullscreen ? handleStagePointerDown : undefined}
+                onPointerMove={effectiveFullscreen ? handleStagePointerMove : undefined}
+                onClick={effectiveFullscreen ? handleStageClick : undefined}
+              >
+                {stageMainArea}
+              </section>
+
+              <aside
+                className={`app-drawer ${drawerVisible ? 'is-open' : 'is-closed'} ${drawerTab ? `tab-${drawerTab}` : ''}`}
+                role={phone && drawerVisible ? 'dialog' : undefined}
+                aria-modal={(phone && drawerVisible) || undefined}
+                aria-label={drawerHeadingTitle}
+                aria-hidden={!drawerVisible}
+                {...(drawerSheetOpen ? drawerSheetGesture : {})}
+              >
+                <header className="app-drawer-header">
+                  {phone && session ? (
+                    <div className="drawer-tab-bar" role="tablist" aria-label="Abas do painel lateral">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={drawerTab === 'chat'}
+                        className={drawerTab === 'chat' ? 'is-active' : ''}
+                        onClick={() => {
+                          chatStickToBottomRef.current = true;
+                          setDrawerTab('chat');
+                        }}
+                      >
+                        <span>Chat</span>
+                        {unreadMessages > 0 && drawerTab !== 'chat' && (
+                          <span className="drawer-tab-badge">{unreadMessages > 99 ? '99+' : unreadMessages}</span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={drawerTab === 'room'}
+                        className={drawerTab === 'room' ? 'is-active' : ''}
+                        onClick={() => setDrawerTab('room')}
+                      >
+                        <span>Sala</span>
+                        <span className="drawer-tab-count">{connectedParticipants.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={drawerTab === 'friends'}
+                        className={drawerTab === 'friends' ? 'is-active' : ''}
+                        onClick={() => setDrawerTab('friends')}
+                      >
+                        <span>Amigos</span>
+                        {friendsSnapshot.incomingRequests.length > 0 && (
+                          <span className="drawer-tab-badge is-alert">{friendsSnapshot.incomingRequests.length}</span>
+                        )}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="drawer-single-title">
+                      <strong>{drawerHeadingTitle}</strong>
+                      <small>
+                        {drawerTab === 'chat'
+                          ? `Sala ${roomLabel}`
+                          : drawerTab === 'room'
+                            ? `${connectedParticipants.length} conectado${connectedParticipants.length === 1 ? '' : 's'}`
+                            : authUserId
+                              ? `${onlineFriendsCount} online`
+                              : 'Convide em 1 clique'}
+                      </small>
+                    </div>
                   )}
-                </button>
+                  <div className="drawer-header-actions">
+                    {!phone && drawerTab === 'chat' && (
+                      <div className="unified-chat-settings-anchor" ref={chatSettingsRef}>
+                        <button
+                          className={`drawer-header-icon-btn ${chatSettingsOpen ? 'is-open' : ''}`}
+                          type="button"
+                          aria-label="Personalizar aparência do chat"
+                          aria-expanded={chatSettingsOpen}
+                          title="Aparência do chat"
+                          onClick={() => setChatSettingsOpen(open => !open)}
+                        >
+                          <Icon name="palette" />
+                        </button>
+                        {chatSettingsPresence.present && chatSettingsPopover}
+                      </div>
+                    )}
+                    <button
+                      className="drawer-close-btn"
+                      type="button"
+                      onClick={() => {
+                        if (drawerSheetOpen) dismissDrawerSheet();
+                        else {
+                          setDrawerTab(null);
+                          setChatSettingsOpen(false);
+                          setEmojiOpen(false);
+                        }
+                      }}
+                      aria-label="Recolher painel lateral"
+                      title="Recolher painel"
+                    >
+                      <Icon name="close" />
+                    </button>
+                  </div>
+                </header>
+
+                <div className="app-drawer-content">
+                  {drawerTab === 'chat' && chatPanel}
+                  {drawerTab === 'room' && roomDrawerContent}
+                  {drawerTab === 'friends' && friendsDrawerContent}
+                </div>
+              </aside>
+            </main>
+          </>
+        ) : effectiveView === 'dm' && activeDmPeer ? (
+          <DirectChatPane
+            conversationId={activeDmPeer.conversationId}
+            peerUserId={activeDmPeer.peerUserId}
+            peerName={activeDmPeer.name}
+            peerHandle={activeDmPeer.handle}
+            peerAvatar={activeDmPeer.avatar}
+            peerOnline={activeDmPeer.online}
+            peerTyping={typingPeerIds.has(activeDmPeer.peerUserId)}
+            selfUserId={authUserId || ''}
+            messages={activeDmMessages}
+            transferProgress={mediaTransferProgress}
+            externalNotice={dmNotice}
+            inRoom={Boolean(session && mode === 'connected')}
+            phone={phone}
+            isMuted={mutedConversationIds.has(activeDmPeer.conversationId)}
+            onBack={() => {
+              setActiveView('lobby');
+              setMobileCallsOpen(false);
+            }}
+            onCallPeer={peerId => void handleInviteFriend(peerId)}
+            onSendMessage={handleSendDm}
+            onSendAudio={handleSendAudio}
+            onRetryMessage={handleRetryDm}
+            onClearHistory={handleClearDm}
+            onClearConversationMedia={handleClearDmMedia}
+            onToggleMute={() => handleToggleMuteConversation(activeDmPeer.conversationId)}
+            onToggleReaction={handleToggleDmReaction}
+            onDeleteMessage={handleDeleteDmMessage}
+            onRequestMedia={handleRequestMissingMedia}
+            onTypingChange={handleDmTypingChange}
+          />
+        ) : (
+          <main className="sl-lobby-pane">
+            {phone && mobileCallsOpen && (
+              <div className="sl-mobile-pane-bar">
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={drawerTab === 'room'}
-                  className={drawerTab === 'room' ? 'is-active' : ''}
-                  onClick={() => setDrawerTab('room')}
+                  className="sl-dm-back-btn"
+                  onClick={() => setMobileCallsOpen(false)}
+                  aria-label="Voltar para conversas"
                 >
-                  <span>Sala</span>
-                  <span className="drawer-tab-count">{connectedParticipants.length}</span>
+                  <Icon name="arrowLeft" />
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === 'friends'}
-                  className={drawerTab === 'friends' ? 'is-active' : ''}
-                  onClick={() => setDrawerTab('friends')}
-                >
-                  <span>Amigos</span>
-                  {friendsSnapshot.incomingRequests.length > 0 && (
-                    <span className="drawer-tab-badge is-alert">{friendsSnapshot.incomingRequests.length}</span>
-                  )}
-                </button>
-              </div>
-            ) : (
-              <div className="drawer-single-title">
-                <strong>{drawerHeadingTitle}</strong>
-                <small>
-                  {drawerTab === 'chat'
-                    ? `Sala ${roomLabel}`
-                    : drawerTab === 'room'
-                      ? `${connectedParticipants.length} conectado${connectedParticipants.length === 1 ? '' : 's'}`
-                      : authUserId
-                        ? `${onlineFriendsCount} online`
-                        : 'Convide em 1 clique'}
-                </small>
+                <strong>Chamadas</strong>
               </div>
             )}
-            <div className="drawer-header-actions">
-              {!phone && drawerTab === 'chat' && (
-                <div className="unified-chat-settings-anchor" ref={chatSettingsRef}>
-                  <button
-                    className={`drawer-header-icon-btn ${chatSettingsOpen ? 'is-open' : ''}`}
-                    type="button"
-                    aria-label="Personalizar aparência do chat"
-                    aria-expanded={chatSettingsOpen}
-                    title="Aparência do chat"
-                    onClick={() => setChatSettingsOpen(open => !open)}
-                  >
-                    <Icon name="palette" />
-                  </button>
-                  {chatSettingsPresence.present && chatSettingsPopover}
-                </div>
-              )}
-              <button
-                className="drawer-close-btn"
-                type="button"
-                onClick={() => {
-                  if (drawerSheetOpen) dismissDrawerSheet();
-                  else {
-                    setDrawerTab(null);
-                    setChatSettingsOpen(false);
-                    setEmojiOpen(false);
-                  }
-                }}
-                aria-label="Recolher painel lateral"
-                title="Recolher painel"
-              >
-                <Icon name="close" />
-              </button>
-            </div>
-          </header>
-
-          <div className="app-drawer-content">
-            {drawerTab === 'chat' && chatPanel}
-            {drawerTab === 'room' && roomDrawerContent}
-            {drawerTab === 'friends' && friendsDrawerContent}
-          </div>
-        </aside>
-      </main>
+            <LobbyStage
+              joinValue={joinValue}
+              joinEntryError={joinEntryError}
+              invalidEntryMessage={INVALID_ROOM_ENTRY_ERROR}
+              joinInputShellRef={joinInputShellRef}
+              hasSavedOwnerSession={Boolean(savedOwnerSession)}
+              savedRoomLabel={savedOwnerSession?.joinCode || undefined}
+              signedIn={Boolean(authUserId)}
+              activeResolution={activeResolution}
+              activeFps={activeFps}
+              adaptiveBitrate={adaptiveBitrate}
+              bitrateLabel={formatBitrate(effectiveBitrateMbps)}
+              showWindowsDownload={showWindowsDownload}
+              showAndroidDownload={showAndroidDownload}
+              windowsInstallerUrl={WINDOWS_INSTALLER_URL}
+              androidApkUrl={ANDROID_APK_URL}
+              phone={phone}
+              onJoinValueChange={value => {
+                setJoinValue(value);
+                joinInputShellRef.current?.classList.remove('is-shaking');
+                if (error) setError('');
+              }}
+              onJoinSubmit={joinRoom}
+              onCreateRoom={() => void createRoom()}
+              onResumeOwnerSession={() => {
+                if (!savedOwnerSession) return;
+                setSession(savedOwnerSession);
+                setMode('connecting');
+                setActiveView('room');
+                setMobileCallsOpen(false);
+                setDrawerTab(usesWideDesktop() ? 'chat' : null);
+              }}
+              onOpenVideoSettings={() => openSettings('video')}
+              onOpenAuth={handleOpenAuth}
+            />
+          </main>
+        )}
+      </div>
 
       {phone && (drawerSheetOpen || chatSettingsOpen) && (
         <button
@@ -5799,6 +7127,7 @@ export default function RoomApp() {
           onCheckForDesktopUpdate={() => void checkForDesktopUpdate()}
           onDownloadDesktopUpdate={() => void downloadDesktopUpdate()}
           onInstallDesktopUpdate={() => void installDesktopUpdate()}
+          onLocalStorageChanged={handleLocalStorageChanged}
         />
       )}
 
@@ -5997,9 +7326,9 @@ export default function RoomApp() {
         </Suspense>
       )}
 
-      {friendsSnapshot.incomingInvites[0] && (
+      {friendsSnapshotWithAvatars.incomingInvites[0] && (
         <IncomingInviteBanner
-          invite={friendsSnapshot.incomingInvites[0]}
+          invite={friendsSnapshotWithAvatars.incomingInvites[0]}
           onAccept={inv => void handleAcceptIncomingInvite(inv)}
           onDecline={handleDeclineIncomingInvite}
         />

@@ -75,7 +75,7 @@ class ProfilePreferences(context: Context) {
     }
 
     fun loadAudioSettings(): AudioSettings = AudioSettings(
-        outputVolume = prefs.getInt(KEY_AUDIO_OUTPUT_VOL, 100).coerceIn(0, 100),
+        outputVolume = prefs.getInt(KEY_AUDIO_OUTPUT_VOL, 100).coerceIn(0, 150),
         echoCancellation = prefs.getBoolean(KEY_AUDIO_ECHO, true),
         noiseSuppression = prefs.getBoolean(KEY_AUDIO_NOISE, true),
         autoGainControl = prefs.getBoolean(KEY_AUDIO_AGC, true),
@@ -85,7 +85,7 @@ class ProfilePreferences(context: Context) {
 
     fun saveAudioSettings(settings: AudioSettings) {
         prefs.edit()
-            .putInt(KEY_AUDIO_OUTPUT_VOL, settings.outputVolume.coerceIn(0, 100))
+            .putInt(KEY_AUDIO_OUTPUT_VOL, settings.outputVolume.coerceIn(0, 150))
             .putBoolean(KEY_AUDIO_ECHO, settings.echoCancellation)
             .putBoolean(KEY_AUDIO_NOISE, settings.noiseSuppression)
             .putBoolean(KEY_AUDIO_AGC, settings.autoGainControl)
@@ -121,6 +121,17 @@ class ProfilePreferences(context: Context) {
             .apply()
     }
 
+    fun loadMutedConversations(): Set<String> {
+        val stored = prefs.getStringSet(KEY_MUTED_CONVS, null) ?: return emptySet()
+        return stored.filter { it.isNotBlank() }.toSet()
+    }
+
+    fun saveMutedConversations(ids: Set<String>) {
+        prefs.edit()
+            .putStringSet(KEY_MUTED_CONVS, HashSet(ids))
+            .apply()
+    }
+
     private companion object {
         const val PREFS_NAME = "screenlink_android_prefs"
         const val KEY_NAME = "profile_name"
@@ -144,5 +155,6 @@ class ProfilePreferences(context: Context) {
         const val KEY_VIDEO_ADAPTIVE_BITRATE = "video_adaptive_bitrate"
         const val KEY_VIDEO_MANUAL_MBPS = "video_manual_mbps"
         const val KEY_VIDEO_SYSTEM_AUDIO = "video_system_audio"
+        const val KEY_MUTED_CONVS = "muted_conversation_ids"
     }
 }

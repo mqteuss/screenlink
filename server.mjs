@@ -495,7 +495,7 @@ function setSecurityHeaders(response) {
   response.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   response.setHeader('Referrer-Policy', 'no-referrer');
   response.setHeader('Permissions-Policy', 'camera=(), microphone=(self), display-capture=(self)');
-  response.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self' ws: wss: https://xpvlhnjjgkxcxmxeklwk.supabase.co; img-src 'self' data:; media-src 'self' blob:; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
+  response.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self' ws: wss: https://xpvlhnjjgkxcxmxeklwk.supabase.co; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
 }
 
 function websocketOriginAllowed(request) {

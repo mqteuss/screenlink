@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { registerDisplayMedia } from './display-picker.mjs';
 import { mediaPermissionKind } from './media-permissions.mjs';
 import { registerProfileIpc } from './profile-store.mjs';
+import { registerMessagesDbIpc } from './messages-db.mjs';
 import { registerAutoUpdates } from './update-manager.mjs';
 
 const ELECTRON_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -23,6 +24,7 @@ let mainWindow = null;
 let trustedOrigin = '';
 let appUrlToLoad = '';
 let disposeProfileIpc = null;
+let disposeMessagesDbIpc = null;
 let disposeDisplayMedia = null;
 let updateManager = null;
 let powerSaveBlockerId = null;
@@ -298,6 +300,13 @@ async function bootstrap() {
     userDataDirectory: app.getPath('userData'),
     isTrustedSender
   });
+  disposeMessagesDbIpc = registerMessagesDbIpc({
+    ipcMain,
+    getDbPath: () => path.join(app.getPath('userData'), 'screenlink-messages.sqlite'),
+    isTrustedSender,
+    openPath: targetPath => shell.openPath(targetPath),
+    showItemInFolder: targetPath => shell.showItemInFolder(targetPath)
+  });
   updateManager = registerAutoUpdates({
     ipcMain,
     app,
@@ -356,6 +365,8 @@ app.on('will-quit', () => {
   disposeDisplayMedia = null;
   disposeProfileIpc?.();
   disposeProfileIpc = null;
+  disposeMessagesDbIpc?.();
+  disposeMessagesDbIpc = null;
   updateManager?.dispose();
   updateManager = null;
 });

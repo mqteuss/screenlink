@@ -63,6 +63,23 @@ export type FriendsSnapshot = {
 
 const USERNAME_REGEX = /^[a-z0-9._]{3,24}$/;
 const ONLINE_WINDOW_MS = 95_000;
+const PRESET_AVATAR_REGEX = /^[a-z0-9-]{1,24}$/i;
+const CUSTOM_AVATAR_DATA_URL_REGEX = /^data:image\/(?:jpeg|png|webp|gif);base64,[a-z0-9+/=]+$/i;
+const MAX_EPHEMERAL_AVATAR_LENGTH = 128_000;
+
+export function sanitizeCloudAvatar(avatar?: string): string {
+  const trimmed = (avatar || '').trim();
+  if (!trimmed || trimmed.startsWith('data:image/')) return 'orbit';
+  return PRESET_AVATAR_REGEX.test(trimmed) ? trimmed : 'orbit';
+}
+
+function isValidEphemeralAvatar(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (PRESET_AVATAR_REGEX.test(trimmed)) return true;
+  return trimmed.length <= MAX_EPHEMERAL_AVATAR_LENGTH && CUSTOM_AVATAR_DATA_URL_REGEX.test(trimmed);
+}
 
 export function normalizeUsername(raw: string): string {
   return raw.trim().replace(/^@+/, '').toLowerCase().replace(/[^a-z0-9._]/g, '').slice(0, 24);
@@ -123,7 +140,7 @@ export async function signUpAccount(params: {
       data: {
         username: cleanUsername,
         display_name: params.displayName.trim().slice(0, 28) || cleanUsername,
-        avatar: params.avatar || 'orbit',
+        avatar: sanitizeCloudAvatar(params.avatar),
         status_text: params.statusText.trim().slice(0, 64) || 'Disponível'
       }
     }
@@ -178,7 +195,7 @@ export async function ensureOwnProfile(
       id: userId,
       username: candidate,
       display_name: (displayName || candidate).trim().slice(0, 28) || candidate,
-      avatar: avatar || 'orbit',
+      avatar: sanitizeCloudAvatar(avatar),
       status_text: (statusText || 'Disponível').trim().slice(0, 64) || 'Disponível',
       last_seen_at: new Date().toISOString()
     }, { onConflict: 'id' })
@@ -195,7 +212,7 @@ export async function syncCloudProfile(
     last_seen_at: new Date().toISOString()
   };
   if (updates.display_name !== undefined) payload.display_name = updates.display_name.trim().slice(0, 28) || 'Você';
-  if (updates.avatar !== undefined) payload.avatar = updates.avatar;
+  if (updates.avatar !== undefined) payload.avatar = sanitizeCloudAvatar(updates.avatar);
   if (updates.status_text !== undefined) payload.status_text = updates.status_text.trim().slice(0, 64) || 'Disponível';
   if (updates.username !== undefined) {
     const clean = normalizeUsername(updates.username);
@@ -441,4 +458,459 @@ export function subscribeFriendsRealtime(
       void supabase.removeChannel(ch);
     }
   };
+}
+
+export type EphemeralReplyMeta = {
+  id: string;
+  senderName: string;
+  text: string;
+};
+
+export type EphemeralMediaMeta = {
+  id: string;
+  kind: 'image' | 'video' | 'audio';
+  mime: string;
+  name: string;
+  size: number;
+  width?: number;
+  height?: number;
+  durationMs?: number;
+  totalChunks: number;
+  thumbBase64?: string;
+};
+
+export type EphemeralDmPayload = {
+  id: string;
+  senderId: string;
+  senderName: string;
+  senderHandle: string;
+  senderAvatar: string;
+  recipientId: string;
+  text: string;
+  sentAt: number;
+  replyTo?: EphemeralReplyMeta;
+  media?: EphemeralMediaMeta;
+};
+
+export type EphemeralMediaChunkPayload = {
+  messageId: string;
+  mediaId: string;
+  senderId: string;
+  recipientId: string;
+  index: number;
+  total: number;
+  dataBase64: string;
+};
+
+export type EphemeralMediaReqPayload = {
+  messageId: string;
+  mediaId: string;
+  senderId: string;
+  recipientId: string;
+};
+
+export type EphemeralDmReactionPayload = {
+  messageId: string;
+  senderId: string;
+  recipientId: string;
+  emoji: string;
+};
+
+export type EphemeralDmTypingPayload = {
+  senderId: string;
+  recipientId: string;
+  typing: boolean;
+};
+
+export type EphemeralDmAckPayload = {
+  messageId: string;
+  senderId: string;
+  recipientId: string;
+};
+
+export type EphemeralDmAvatarPayload = {
+  senderId: string;
+  recipientId: string;
+  avatar: string;
+  updatedAt: number;
+};
+
+export type EphemeralDmAvatarReqPayload = {
+  senderId: string;
+  recipientId: string;
+};
+
+type EphemeralDmEventName =
+  | 'dm'
+  | 'dm-ack'
+  | 'dm-media-chunk'
+  | 'dm-media-req'
+  | 'dm-react'
+  | 'dm-typing'
+  | 'dm-avatar'
+  | 'dm-avatar-req';
+
+type EphemeralDmEventPayload =
+  | EphemeralDmPayload
+  | EphemeralDmAckPayload
+  | EphemeralMediaChunkPayload
+  | EphemeralMediaReqPayload
+  | EphemeralDmReactionPayload
+  | EphemeralDmTypingPayload
+  | EphemeralDmAvatarPayload
+  | EphemeralDmAvatarReqPayload;
+
+const SAFE_MEDIA_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const MEDIA_THUMB_REGEX = /^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+$/i;
+const MAX_MEDIA_SIZE_BYTES = 20 * 1024 * 1024;
+const MAX_MEDIA_CHUNKS = 1024;
+const MAX_CHUNK_BASE64_LENGTH = 128_000;
+const MAX_THUMB_LENGTH = 64_000;
+
+export function dmInboxTopic(userId: string): string {
+  return `screenlink-dm-inbox:${userId}`;
+}
+
+function isValidMediaMeta(raw: unknown): raw is EphemeralMediaMeta {
+  if (!raw || typeof raw !== 'object') return false;
+  const m = raw as Record<string, unknown>;
+  return (
+    typeof m.id === 'string' && SAFE_MEDIA_ID_REGEX.test(m.id) &&
+    (m.kind === 'image' || m.kind === 'video' || m.kind === 'audio') &&
+    typeof m.mime === 'string' && m.mime.length > 0 && m.mime.length <= 64 &&
+    typeof m.name === 'string' && m.name.length <= 160 &&
+    typeof m.size === 'number' && Number.isFinite(m.size) && m.size >= 0 && m.size <= MAX_MEDIA_SIZE_BYTES &&
+    typeof m.totalChunks === 'number' && Number.isInteger(m.totalChunks) && m.totalChunks >= 0 && m.totalChunks <= MAX_MEDIA_CHUNKS
+  );
+}
+
+function sanitizeMediaMeta(raw: unknown): EphemeralMediaMeta | undefined {
+  if (!isValidMediaMeta(raw)) return undefined;
+  const m = raw as Record<string, unknown>;
+  const out: EphemeralMediaMeta = {
+    id: (m.id as string).slice(0, 128),
+    kind: m.kind as 'image' | 'video' | 'audio',
+    mime: (m.mime as string).trim().toLowerCase().slice(0, 64),
+    name: (m.name as string).slice(0, 160),
+    size: Math.trunc(m.size as number),
+    totalChunks: Math.trunc(m.totalChunks as number)
+  };
+  if (typeof m.width === 'number' && Number.isFinite(m.width) && m.width >= 0) {
+    out.width = Math.trunc(m.width);
+  }
+  if (typeof m.height === 'number' && Number.isFinite(m.height) && m.height >= 0) {
+    out.height = Math.trunc(m.height);
+  }
+  if (typeof m.durationMs === 'number' && Number.isFinite(m.durationMs) && m.durationMs >= 0) {
+    out.durationMs = Math.trunc(m.durationMs);
+  }
+  if (typeof m.thumbBase64 === 'string' && m.thumbBase64.length <= MAX_THUMB_LENGTH && MEDIA_THUMB_REGEX.test(m.thumbBase64)) {
+    out.thumbBase64 = m.thumbBase64;
+  }
+  return out;
+}
+
+function sanitizeReplyMeta(raw: unknown): EphemeralReplyMeta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.id !== 'string' || r.id.trim().length === 0) return undefined;
+  return {
+    id: r.id.trim().slice(0, 128),
+    senderName: typeof r.senderName === 'string' ? r.senderName.slice(0, 64) : 'Participante',
+    text: typeof r.text === 'string' ? r.text.slice(0, 240) : ''
+  };
+}
+
+function isValidDmPayload(raw: unknown): raw is EphemeralDmPayload {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Record<string, unknown>;
+  const hasText = typeof p.text === 'string' && p.text.trim().length > 0;
+  const hasMedia = isValidMediaMeta(p.media);
+  return (
+    typeof p.id === 'string' && p.id.length > 0 &&
+    typeof p.senderId === 'string' && p.senderId.length > 0 &&
+    typeof p.recipientId === 'string' && p.recipientId.length > 0 &&
+    typeof p.text === 'string' && (hasText || hasMedia) &&
+    typeof p.sentAt === 'number' && Number.isFinite(p.sentAt)
+  );
+}
+
+function isValidDmAckPayload(raw: unknown): raw is EphemeralDmAckPayload {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Record<string, unknown>;
+  return (
+    typeof p.messageId === 'string' && p.messageId.length > 0 &&
+    typeof p.senderId === 'string' && p.senderId.length > 0 &&
+    typeof p.recipientId === 'string' && p.recipientId.length > 0
+  );
+}
+
+function isValidMediaChunkPayload(raw: unknown): raw is EphemeralMediaChunkPayload {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Record<string, unknown>;
+  return (
+    typeof p.messageId === 'string' && p.messageId.length > 0 &&
+    typeof p.mediaId === 'string' && SAFE_MEDIA_ID_REGEX.test(p.mediaId) &&
+    typeof p.senderId === 'string' && p.senderId.length > 0 &&
+    typeof p.recipientId === 'string' && p.recipientId.length > 0 &&
+    typeof p.index === 'number' && Number.isInteger(p.index) && p.index >= 0 &&
+    typeof p.total === 'number' && Number.isInteger(p.total) && p.total >= 1 && p.total <= MAX_MEDIA_CHUNKS &&
+    p.index < p.total &&
+    typeof p.dataBase64 === 'string' && p.dataBase64.length > 0 && p.dataBase64.length <= MAX_CHUNK_BASE64_LENGTH
+  );
+}
+
+function isValidMediaReqPayload(raw: unknown): raw is EphemeralMediaReqPayload {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Record<string, unknown>;
+  return (
+    typeof p.messageId === 'string' && p.messageId.length > 0 &&
+    typeof p.mediaId === 'string' && SAFE_MEDIA_ID_REGEX.test(p.mediaId) &&
+    typeof p.senderId === 'string' && p.senderId.length > 0 &&
+    typeof p.recipientId === 'string' && p.recipientId.length > 0
+  );
+}
+
+function isValidReactionPayload(raw: unknown): raw is EphemeralDmReactionPayload {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Record<string, unknown>;
+  return (
+    typeof p.messageId === 'string' && p.messageId.length > 0 &&
+    typeof p.senderId === 'string' && p.senderId.length > 0 &&
+    typeof p.recipientId === 'string' && p.recipientId.length > 0 &&
+    typeof p.emoji === 'string' && p.emoji.trim().length > 0 && p.emoji.trim().length <= 16
+  );
+}
+
+function isValidTypingPayload(raw: unknown): raw is EphemeralDmTypingPayload {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Record<string, unknown>;
+  return (
+    typeof p.senderId === 'string' && p.senderId.length > 0 &&
+    typeof p.recipientId === 'string' && p.recipientId.length > 0 &&
+    typeof p.typing === 'boolean'
+  );
+}
+
+function isValidAvatarPayload(raw: unknown): raw is EphemeralDmAvatarPayload {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Record<string, unknown>;
+  return (
+    typeof p.senderId === 'string' && p.senderId.length > 0 &&
+    typeof p.recipientId === 'string' && p.recipientId.length > 0 &&
+    isValidEphemeralAvatar(p.avatar) &&
+    typeof p.updatedAt === 'number' && Number.isFinite(p.updatedAt)
+  );
+}
+
+function isValidAvatarReqPayload(raw: unknown): raw is EphemeralDmAvatarReqPayload {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Record<string, unknown>;
+  return (
+    typeof p.senderId === 'string' && p.senderId.length > 0 &&
+    typeof p.recipientId === 'string' && p.recipientId.length > 0
+  );
+}
+
+export function subscribeDirectMessages(
+  userId: string,
+  callbacks: {
+    onMessage: (msg: EphemeralDmPayload) => void;
+    onAck: (ack: EphemeralDmAckPayload) => void;
+    onMediaChunk?: (chunk: EphemeralMediaChunkPayload) => void;
+    onMediaRequest?: (req: EphemeralMediaReqPayload) => void;
+    onReaction?: (react: EphemeralDmReactionPayload) => void;
+    onTyping?: (typing: EphemeralDmTypingPayload) => void;
+    onAvatar?: (avatar: EphemeralDmAvatarPayload) => void;
+    onAvatarRequest?: (req: EphemeralDmAvatarReqPayload) => void;
+  }
+): () => void {
+  const topic = dmInboxTopic(userId);
+  const channel = supabase.channel(topic, {
+    config: { broadcast: { self: false, ack: false } }
+  });
+
+  channel
+    .on('broadcast', { event: 'dm' }, ({ payload }) => {
+      if (!isValidDmPayload(payload)) return;
+      const replyTo = sanitizeReplyMeta(payload.replyTo);
+      const media = sanitizeMediaMeta(payload.media);
+      callbacks.onMessage({
+        id: payload.id.slice(0, 128),
+        senderId: payload.senderId.slice(0, 128),
+        senderName: typeof payload.senderName === 'string' ? payload.senderName.slice(0, 64) : 'Participante',
+        senderHandle: typeof payload.senderHandle === 'string' ? payload.senderHandle.slice(0, 40) : '',
+        senderAvatar: typeof payload.senderAvatar === 'string' ? payload.senderAvatar : '',
+        recipientId: payload.recipientId.slice(0, 128),
+        text: payload.text.slice(0, 4_000),
+        sentAt: payload.sentAt,
+        ...(replyTo ? { replyTo } : {}),
+        ...(media ? { media } : {})
+      });
+    })
+    .on('broadcast', { event: 'dm-ack' }, ({ payload }) => {
+      if (!isValidDmAckPayload(payload)) return;
+      callbacks.onAck({
+        messageId: payload.messageId.slice(0, 128),
+        senderId: payload.senderId.slice(0, 128),
+        recipientId: payload.recipientId.slice(0, 128)
+      });
+    })
+    .on('broadcast', { event: 'dm-media-chunk' }, ({ payload }) => {
+      if (!callbacks.onMediaChunk || !isValidMediaChunkPayload(payload)) return;
+      callbacks.onMediaChunk({
+        messageId: payload.messageId.slice(0, 128),
+        mediaId: payload.mediaId.slice(0, 128),
+        senderId: payload.senderId.slice(0, 128),
+        recipientId: payload.recipientId.slice(0, 128),
+        index: payload.index,
+        total: payload.total,
+        dataBase64: payload.dataBase64
+      });
+    })
+    .on('broadcast', { event: 'dm-media-req' }, ({ payload }) => {
+      if (!callbacks.onMediaRequest || !isValidMediaReqPayload(payload)) return;
+      callbacks.onMediaRequest({
+        messageId: payload.messageId.slice(0, 128),
+        mediaId: payload.mediaId.slice(0, 128),
+        senderId: payload.senderId.slice(0, 128),
+        recipientId: payload.recipientId.slice(0, 128)
+      });
+    })
+    .on('broadcast', { event: 'dm-react' }, ({ payload }) => {
+      if (!callbacks.onReaction || !isValidReactionPayload(payload)) return;
+      callbacks.onReaction({
+        messageId: payload.messageId.slice(0, 128),
+        senderId: payload.senderId.slice(0, 128),
+        recipientId: payload.recipientId.slice(0, 128),
+        emoji: payload.emoji.trim().slice(0, 16)
+      });
+    })
+    .on('broadcast', { event: 'dm-typing' }, ({ payload }) => {
+      if (!callbacks.onTyping || !isValidTypingPayload(payload)) return;
+      callbacks.onTyping({
+        senderId: payload.senderId.slice(0, 128),
+        recipientId: payload.recipientId.slice(0, 128),
+        typing: payload.typing
+      });
+    })
+    .on('broadcast', { event: 'dm-avatar' }, ({ payload }) => {
+      if (!callbacks.onAvatar || !isValidAvatarPayload(payload)) return;
+      callbacks.onAvatar({
+        senderId: payload.senderId.slice(0, 128),
+        recipientId: payload.recipientId.slice(0, 128),
+        avatar: payload.avatar.trim(),
+        updatedAt: payload.updatedAt
+      });
+    })
+    .on('broadcast', { event: 'dm-avatar-req' }, ({ payload }) => {
+      if (!callbacks.onAvatarRequest || !isValidAvatarReqPayload(payload)) return;
+      callbacks.onAvatarRequest({
+        senderId: payload.senderId.slice(0, 128),
+        recipientId: payload.recipientId.slice(0, 128)
+      });
+    })
+    .subscribe();
+
+  return () => {
+    void supabase.removeChannel(channel);
+  };
+}
+
+async function sendEphemeralBroadcast(
+  topic: string,
+  event: EphemeralDmEventName,
+  payload: EphemeralDmEventPayload
+): Promise<boolean> {
+  const realtimeTopic = `realtime:${topic}`;
+  const existingChannel = supabase.getChannels().find(ch => ch.topic === realtimeTopic);
+  const channel = existingChannel ?? supabase.channel(topic);
+  const createdTemp = !existingChannel;
+
+  try {
+    if (typeof channel.httpSend === 'function') {
+      const result = await channel.httpSend(event, payload);
+      if (result?.success) return true;
+    }
+  } catch {
+    // Fallback para o endpoint REST de broadcast efêmero abaixo.
+  } finally {
+    if (createdTemp) {
+      await supabase.removeChannel(channel).catch(() => undefined);
+    }
+  }
+
+  try {
+    const { data } = await supabase.auth.getSession();
+    const accessToken = data.session?.access_token;
+    const headers: Record<string, string> = {
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+      'Content-Type': 'application/json'
+    };
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
+
+    const response = await fetch(`${SUPABASE_URL}/realtime/v1/api/broadcast`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        messages: [{ topic, event, payload }]
+      })
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function sendDirectMessageBroadcast(payload: EphemeralDmPayload): Promise<boolean> {
+  if (!payload.recipientId || !payload.id) return false;
+  const hasText = typeof payload.text === 'string' && payload.text.trim().length > 0;
+  const hasMedia = isValidMediaMeta(payload.media);
+  if (!hasText && !hasMedia) return false;
+  return sendEphemeralBroadcast(dmInboxTopic(payload.recipientId), 'dm', payload);
+}
+
+export async function sendDirectMessageAck(payload: EphemeralDmAckPayload): Promise<boolean> {
+  if (!payload.recipientId || !payload.messageId || !payload.senderId) return false;
+  return sendEphemeralBroadcast(dmInboxTopic(payload.recipientId), 'dm-ack', payload);
+}
+
+export async function sendDirectMediaChunk(payload: EphemeralMediaChunkPayload): Promise<boolean> {
+  if (!isValidMediaChunkPayload(payload)) return false;
+  return sendEphemeralBroadcast(dmInboxTopic(payload.recipientId), 'dm-media-chunk', payload);
+}
+
+export async function sendDirectMediaRequest(payload: EphemeralMediaReqPayload): Promise<boolean> {
+  if (!isValidMediaReqPayload(payload)) return false;
+  return sendEphemeralBroadcast(dmInboxTopic(payload.recipientId), 'dm-media-req', payload);
+}
+
+export async function sendDirectReaction(payload: EphemeralDmReactionPayload): Promise<boolean> {
+  if (!isValidReactionPayload(payload)) return false;
+  return sendEphemeralBroadcast(dmInboxTopic(payload.recipientId), 'dm-react', payload);
+}
+
+export async function sendDirectTyping(payload: EphemeralDmTypingPayload): Promise<boolean> {
+  if (!isValidTypingPayload(payload)) return false;
+  return sendEphemeralBroadcast(dmInboxTopic(payload.recipientId), 'dm-typing', payload);
+}
+
+export async function sendDirectAvatarBroadcast(payload: EphemeralDmAvatarPayload): Promise<boolean> {
+  if (!isValidAvatarPayload(payload)) return false;
+  return sendEphemeralBroadcast(dmInboxTopic(payload.recipientId), 'dm-avatar', {
+    senderId: payload.senderId.slice(0, 128),
+    recipientId: payload.recipientId.slice(0, 128),
+    avatar: payload.avatar.trim(),
+    updatedAt: payload.updatedAt
+  });
+}
+
+export async function sendDirectAvatarRequest(payload: EphemeralDmAvatarReqPayload): Promise<boolean> {
+  if (!isValidAvatarReqPayload(payload)) return false;
+  return sendEphemeralBroadcast(dmInboxTopic(payload.recipientId), 'dm-avatar-req', {
+    senderId: payload.senderId.slice(0, 128),
+    recipientId: payload.recipientId.slice(0, 128)
+  });
 }

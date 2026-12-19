@@ -1,5 +1,7 @@
 package app.screenlink.android.ui.components
 
+import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -14,6 +16,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,6 +49,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -58,10 +62,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -72,11 +79,25 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.screenlink.android.model.AVATAR_PRESETS
 import app.screenlink.android.ui.theme.ScreenLinkColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
+import java.util.Base64
 import kotlin.math.roundToInt
+
+private val avatarBitmapCache = LruCache<String, ImageBitmap>(64)
+
+private fun decodeAvatarDataUrl(dataUrl: String): ImageBitmap? {
+    return runCatching {
+        val raw = dataUrl.substringAfter("base64,", "").trim()
+        if (raw.isEmpty()) return null
+        val bytes = Base64.getDecoder().decode(raw)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+    }.getOrNull()
+}
 
 @Composable
 fun ScreenLinkBrandMark(
@@ -87,8 +108,7 @@ fun ScreenLinkBrandMark(
         modifier = modifier
             .size(size)
             .clip(RoundedCornerShape(size * 0.27f))
-            .background(ScreenLinkColors.SurfaceSecondary)
-            .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(size * 0.27f)),
+            .background(ScreenLinkColors.SurfaceFloatingHigh),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.size(size * 0.72f)) {
@@ -109,8 +129,8 @@ fun ScreenLinkBrandMark(
             val eyeRadius = w * 0.17f
             val leftEye = Offset(w * 0.36f, h * 0.48f)
             val rightEye = Offset(w * 0.64f, h * 0.48f)
-            drawCircle(color = ScreenLinkColors.SurfaceSecondary, radius = eyeRadius, center = leftEye)
-            drawCircle(color = ScreenLinkColors.SurfaceSecondary, radius = eyeRadius, center = rightEye)
+            drawCircle(color = ScreenLinkColors.SurfaceFloatingHigh, radius = eyeRadius, center = leftEye)
+            drawCircle(color = ScreenLinkColors.SurfaceFloatingHigh, radius = eyeRadius, center = rightEye)
             drawCircle(color = ScreenLinkColors.PrimarySolid, radius = w * 0.055f, center = leftEye)
             drawCircle(color = ScreenLinkColors.PrimarySolid, radius = w * 0.055f, center = rightEye)
 
@@ -120,7 +140,7 @@ fun ScreenLinkBrandMark(
                 lineTo(w * 0.50f, h * 0.80f)
                 close()
             }
-            drawPath(beak, color = ScreenLinkColors.SurfaceSecondary)
+            drawPath(beak, color = ScreenLinkColors.SurfaceFloatingHigh)
         }
     }
 }
@@ -134,8 +154,31 @@ fun AvatarBadge(
     isLeader: Boolean = false,
     isActive: Boolean = false
 ) {
-    val preset = remember(avatarId) {
-        AVATAR_PRESETS.firstOrNull { it.id == avatarId } ?: AVATAR_PRESETS.first()
+    val isDataUrl = remember(avatarId) {
+        avatarId.startsWith("data:image/", ignoreCase = true)
+    }
+    val cachedBitmap = remember(avatarId, isDataUrl) {
+        if (isDataUrl) avatarBitmapCache.get(avatarId) else null
+    }
+    val decodedBitmap by produceState<ImageBitmap?>(initialValue = cachedBitmap, avatarId, isDataUrl) {
+        if (!isDataUrl) {
+            value = null
+            return@produceState
+        }
+        val hit = avatarBitmapCache.get(avatarId)
+        if (hit != null) {
+            value = hit
+            return@produceState
+        }
+        val decoded = withContext(Dispatchers.IO) { decodeAvatarDataUrl(avatarId) }
+        if (decoded != null) {
+            avatarBitmapCache.put(avatarId, decoded)
+        }
+        value = decoded
+    }
+    val preset = remember(avatarId, isDataUrl) {
+        if (isDataUrl) AVATAR_PRESETS.first()
+        else AVATAR_PRESETS.firstOrNull { it.id == avatarId } ?: AVATAR_PRESETS.first()
     }
     val initial = remember(name) {
         name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "S"
@@ -164,12 +207,27 @@ fun AvatarBadge(
                 .border(borderWidth, borderColor, CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = initial,
-                color = Color(0xFF0D0D0D),
-                fontWeight = FontWeight.Bold,
-                fontSize = (size.value * 0.42f).sp
-            )
+            val activeBitmap = if (isDataUrl) (decodedBitmap ?: cachedBitmap) else null
+            if (activeBitmap != null) {
+                Image(
+                    bitmap = activeBitmap,
+                    contentDescription = name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .border(borderWidth, borderColor, CircleShape)
+                )
+            } else {
+                Text(
+                    text = initial,
+                    color = Color(0xFF0D0D0D),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = (size.value * 0.42f).sp
+                )
+            }
         }
         if (isLeader) {
             Box(
@@ -222,11 +280,6 @@ fun ScreenLinkSwitch(
             .height(24.dp)
             .clip(CircleShape)
             .background(trackColor)
-            .border(
-                width = 1.dp,
-                color = if (checked) Color.Transparent else ScreenLinkColors.Border,
-                shape = CircleShape
-            )
             .clickable(
                 enabled = enabled,
                 interactionSource = remember { MutableInteractionSource() },
@@ -603,9 +656,8 @@ fun <T> SegmentedOptionRow(
         modifier = modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.45f)
-            .clip(RoundedCornerShape(10.dp))
-            .background(ScreenLinkColors.SurfaceSecondary)
-            .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .background(ScreenLinkColors.SurfaceTertiary)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
