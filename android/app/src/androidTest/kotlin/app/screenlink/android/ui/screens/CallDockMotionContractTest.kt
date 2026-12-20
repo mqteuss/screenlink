@@ -41,10 +41,13 @@ class CallDockMotionContractTest {
         compose.mainClock.advanceTimeByFrame()
         compose.onNodeWithContentDescription(pending).assertDoesNotExist()
         compose.onNodeWithContentDescription(stopped).assertIsEnabled().apply {
-            val bounds = getUnclippedBoundsInRoot()
-            assertTrue(bounds.right - bounds.left >= 48.dp)
-            assertTrue(bounds.bottom - bounds.top >= 48.dp)
-        }.performClick()
+            // Comparing rounded dp coordinates separately can turn an exact 144 px
+            // target at density 3 into 47.99999 dp after subtraction.
+            val node = fetchSemanticsNode()
+            val minPx = with(node.layoutInfo.density) { 48.dp.roundToPx() }
+            assertTrue("Touch target ${node.size} must be at least ${minPx}px on both axes",
+                node.size.width >= minPx && node.size.height >= minPx)
+        }.performTouchInput { click(center) }
         compose.onNodeWithContentDescription("Chat, 4 mensagens não lidas").assertIsEnabled()
         compose.runOnIdle { assertEquals(2, shareRequests) }
     }
