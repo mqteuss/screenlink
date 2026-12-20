@@ -171,6 +171,7 @@ function browserFixture() {
     ok: false,
     width: innerWidth,
     error: error.message,
+    formDiagnostic: { alertText: by('#join-room-error')?.textContent, className: by('#join-room-error')?.parentElement.className, invalid: by('[aria-label="Código ou link"]')?.getAttribute('aria-invalid'), readyState: document.readyState },
     buttons: [...document.querySelectorAll('button')].filter(visible).map(e => [label(e), e.tabIndex, e.getAttribute('aria-expanded')]).slice(0, 28)
   }));
 }

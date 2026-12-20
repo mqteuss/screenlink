@@ -352,3 +352,8 @@ input.sl-volume-slider::-moz-range-progress { background: var(--sl-volume-active
   .sl-password-control { border: 1px solid ButtonText; }
   .sl-auth-tabs button[aria-selected=true] { outline: 1px solid Highlight; }
 }
+/* A zero-duration approximation can leave a hidden error pending a compositor tick. */
+@media (prefers-reduced-motion: reduce) {
+  .unified-join-form .t-error-msg { transition: none !important; }
+}
+.animations-disabled .unified-join-form .t-error-msg { transition: none !important; }
