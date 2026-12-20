@@ -516,6 +516,8 @@ class MainActivity : ComponentActivity() {
             viewModel.stopScreenShare()
             return
         }
+        // Ignore a rapid second tap while the single ActivityResult belongs to this prompt.
+        if (pendingScreenShareToken != null) return
         val token = viewModel.beginScreenSharePreparation() ?: return
         pendingScreenShareToken = token
         // Social notification permission is independent of the mandatory system screen-consent prompt.

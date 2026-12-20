@@ -28,6 +28,17 @@ class ScreenShareSessionGuardTest {
     }
 
     @Test
+    fun duplicateTapDoesNotReplaceTheFirstPermissionRequest() {
+        val guard = ScreenShareSessionGuard()
+        val first = guard.beginPreparation(inRoom = true, roomId = "room-1")
+
+        assertNotNull(first)
+        assertNull(guard.beginPreparation(inRoom = true, roomId = "room-1"))
+        assertEquals(first, guard.currentToken())
+        assertTrue(guard.validateConsent(first, inRoom = true, currentRoomId = "room-1"))
+    }
+
+    @Test
     fun cannotBeginPreparationOutsideRoomOrWithBlankRoomId() {
         val guard = ScreenShareSessionGuard()
 

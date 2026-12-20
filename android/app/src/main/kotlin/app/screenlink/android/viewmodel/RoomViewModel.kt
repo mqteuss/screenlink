@@ -4152,6 +4152,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.value.mode == RoomMode.CONNECTED && hasJoinedRoom && currentRoomSessionId() != null
 
     fun beginScreenSharePreparation(): Long? {
+        if (screenShareGuard.isPending() || _uiState.value.sharingScreen) return null
         screenShareStartJob?.cancel()
         screenShareStartJob = null
         val token = screenShareGuard.beginPreparation(

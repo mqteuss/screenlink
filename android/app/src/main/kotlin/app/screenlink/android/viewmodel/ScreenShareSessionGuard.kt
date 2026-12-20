@@ -13,6 +13,9 @@ class ScreenShareSessionGuard {
     private var pending: Boolean = false
 
     fun beginPreparation(inRoom: Boolean, roomId: String?): Long? = synchronized(lock) {
+        // A single activity-result launcher must never be rebound to a second request.
+        // Changing rooms explicitly invalidates the first request before starting a new one.
+        if (pending) return null
         val cleanRoomId = roomId?.trim().orEmpty()
         if (!inRoom || cleanRoomId.isEmpty()) {
             activeToken = null
