@@ -9,12 +9,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
@@ -110,7 +112,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -120,6 +121,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -162,6 +164,8 @@ import app.screenlink.android.model.RoomUiState
 import app.screenlink.android.protocol.ScreenLinkProtocol
 import app.screenlink.android.ui.components.AvatarBadge
 import app.screenlink.android.ui.components.ScreenLinkBrandMark
+import app.screenlink.android.ui.motion.GlassNavMotion
+import app.screenlink.android.ui.motion.GlassHomePager
 import app.screenlink.android.ui.motion.LocalScreenBackEnabled
 import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
@@ -226,11 +230,10 @@ fun LandingScreen(
     val effectiveJoinError = joinLocalError.ifBlank { state.errorMessage }
     val tabState = rememberSaveableStateHolder()
     val reducedMotion = rememberReducedMotionEnabled()
-    val tabDirection = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1f else -1f
     val targetTabIndex = if (state.homeTab == HomeTab.CHATS) 0f else 1f
-    val activeFraction = animateFloatAsState(
+    val activeFraction = if (reducedMotion) rememberUpdatedState(targetTabIndex) else animateFloatAsState(
         targetValue = targetTabIndex,
-        animationSpec = if (reducedMotion) snap() else tween(220, easing = FastOutSlowInEasing),
+        animationSpec = spring(dampingRatio = 1f, stiffness = 580f, visibilityThreshold = 0.001f),
         label = "homeNavActivePill"
     )
     // A predictive-back underlay can render Home without owning any separate modal windows.
@@ -316,7 +319,7 @@ fun LandingScreen(
                 }
 
                 IconButton(
-                    onClick = onOpenSettings,
+                    onClick = { speedDialExpanded = false; onOpenSettings() },
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
@@ -331,7 +334,7 @@ fun LandingScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .clickable(role = Role.Button) { profileSheetOpen = true }
+                        .clickable(role = Role.Button) { speedDialExpanded = false; profileSheetOpen = true }
                         .semantics { contentDescription = "Abrir perfil" },
                     contentAlignment = Alignment.Center
                 ) {
@@ -346,36 +349,28 @@ fun LandingScreen(
             HorizontalDivider(color = ScreenLinkColors.HairlineSubtle)
         }
 
-        // Compact update banner pill on Conversas tab
-        AnimatedVisibility(
-            visible = state.homeTab == HomeTab.CHATS &&
-                state.appUpdateState.available != null &&
-                !state.appUpdateState.checking && !state.appUpdateState.updateOfferUnverified &&
-                !state.appUpdateState.dismissed,
-            enter = fadeIn(tween(180)) + expandVertically(tween(200, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing))
-        ) {
-            AppUpdateBanner(
-                updateState = state.appUpdateState,
-                onAction = onDownloadUpdate,
-                onDismiss = onDismissUpdateBanner
-            )
-        }
-
-        // Slide only the incoming page, in sync with the pill. No blank frame,
-        // second inbox tree, lost list position, or invisible tap/focus targets.
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .clipToBounds()
-        ) {
-            Box(Modifier.fillMaxSize().graphicsLayer {
-                val remaining = targetTabIndex - activeFraction.value
-                translationX = tabDirection * remaining * 36.dp.toPx()
-            }) {
-                tabState.SaveableStateProvider(state.homeTab.name) {
-                    when (state.homeTab) {
+        GlassHomePager(
+            selected = state.homeTab, progress = activeFraction,
+            modifier = Modifier.weight(1f).fillMaxWidth()
+        ) { shownTab ->
+            tabState.SaveableStateProvider(shownTab.name) {
+                Column(Modifier.fillMaxSize()) {
+                    if (shownTab == HomeTab.CHATS) {
+                        // The update banner travels as part of Conversations.
+                        AnimatedVisibility(
+                            visible = state.appUpdateState.available != null &&
+                                !state.appUpdateState.checking && !state.appUpdateState.updateOfferUnverified &&
+                                !state.appUpdateState.dismissed,
+                            enter = fadeIn(tween(180)) + expandVertically(tween(200, easing = FastOutSlowInEasing)),
+                            exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing))
+                        ) {
+                            AppUpdateBanner(
+                                updateState = state.appUpdateState, onAction = onDownloadUpdate,
+                                onDismiss = onDismissUpdateBanner
+                            )
+                        }
+                    }
+                    when (shownTab) {
                         HomeTab.CHATS -> ChatsTabContent(
                             signedIn = state.friendsState.signedIn,
                             incomingRequests = state.friendsState.incomingRequests,
@@ -1372,14 +1367,15 @@ private fun CallsTabContent(
     onInviteFriend: (String) -> Unit,
     onOpenAuth: () -> Unit
 ) {
-    val fabRotation by animateFloatAsState(
-        targetValue = if (speedDialExpanded) 45f else 0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "callsFabRotation"
-    )
+    val reduced = rememberReducedMotionEnabled()
+    val menu = updateTransition(speedDialExpanded, label = "callActionsMorph")
+    // One retargetable spring owns both pills, the + glyph and scrim, including reversal.
+    val reveal = menu.animateFloat(
+        transitionSpec = { if (reduced) snap() else spring(dampingRatio = 1f, stiffness = 650f) },
+        label = "sourceToActions"
+    ) { if (it) 1f else 0f }
+    val stillPresent by remember(reveal) { derivedStateOf { reveal.value > 0.001f } }
+    val endRight = LocalLayoutDirection.current == LayoutDirection.Ltr
     val fabInteraction = remember { MutableInteractionSource() }
     val fabFocusRequester = remember { FocusRequester() }
     val firstActionFocusRequester = remember { FocusRequester() }
@@ -1394,9 +1390,9 @@ private fun CallsTabContent(
     }
 
     val fabPressed by fabInteraction.collectIsPressedAsState()
-    val fabScale by animateFloatAsState(
-        targetValue = if (fabPressed) 0.92f else 1f,
-        animationSpec = tween(110, easing = FastOutSlowInEasing),
+    val fabScale = animateFloatAsState(
+        targetValue = if (fabPressed && !reduced) 0.94f else 1f,
+        animationSpec = if (reduced) snap() else spring(dampingRatio = 0.9f, stiffness = 780f),
         label = "callsFabScale"
     )
 
@@ -1591,86 +1587,39 @@ private fun CallsTabContent(
             }
         }
 
-        // Subtle dark scrim when speed-dial is expanded
-        AnimatedVisibility(
-            visible = speedDialExpanded,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(140)),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.56f))
-                    .then(
-                        if (speedDialExpanded) {
-                            Modifier.pointerInput(Unit) { detectTapGestures { dismissSpeedDial() } }
-                        } else {
-                            Modifier
-                        }
-                    )
-            )
+        // Draw an inert dim, never a blur or a full-screen transparency layer.
+        if (speedDialExpanded || stillPresent) {
+            Spacer(Modifier.fillMaxSize().drawWithCache {
+                onDrawBehind { drawRect(Color.Black, alpha = 0.52f * reveal.value.coerceIn(0f, 1f)) }
+            }.then(if (speedDialExpanded) Modifier.pointerInput(keyboardInput) {
+                detectTapGestures { dismissActions() }
+            } else Modifier))
         }
 
-        // Bottom-right Speed-Dial actions + rotating '+' FAB
         Column(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = 16.dp),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 16.dp),
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            AnimatedVisibility(
-                visible = speedDialExpanded,
-                enter = slideInVertically(
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMedium
-                    ),
-                    initialOffsetY = { it / 2 }
-                ) + fadeIn(tween(150, delayMillis = 45)),
-                exit = slideOutVertically(
-                    animationSpec = tween(140, easing = FastOutSlowInEasing),
-                    targetOffsetY = { it / 2 }
-                ) + fadeOut(tween(100))
-            ) {
-                LaunchedEffect(speedDialExpanded, keyboardInput) {
-                    if (speedDialExpanded && keyboardInput) firstActionFocusRequester.requestFocus()
+            if (speedDialExpanded || stillPresent) {
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LaunchedEffect(speedDialExpanded, keyboardInput) {
+                        if (speedDialExpanded && keyboardInput) firstActionFocusRequester.requestFocus()
+                    }
+                    SpeedDialActionPill(
+                        label = "Código ou link", icon = Icons.Rounded.Link,
+                        containerColor = ScreenLinkColors.ControlGraphite, contentColor = ScreenLinkColors.TextPrimary,
+                        modifier = Modifier.focusRequester(firstActionFocusRequester)
+                            .menuPillMotion(reveal, endRight, farther = true, enabled = speedDialExpanded),
+                        enabled = speedDialExpanded, outlined = true, onClick = onOpenJoinCodeSheet
+                    )
+                    SpeedDialActionPill(
+                        label = "Nova chamada", icon = Icons.Rounded.Call,
+                        containerColor = ScreenLinkColors.PrimarySolid, contentColor = ScreenLinkColors.PrimarySolidText,
+                        modifier = Modifier.menuPillMotion(reveal, endRight, farther = false, enabled = speedDialExpanded),
+                        enabled = speedDialExpanded, onClick = onCreateRoom
+                    )
                 }
-                SpeedDialActionPill(
-                    label = "Código ou link",
-                    icon = Icons.Rounded.Link,
-                    containerColor = ScreenLinkColors.ControlGraphite,
-                    contentColor = ScreenLinkColors.TextPrimary,
-                    modifier = Modifier.focusRequester(firstActionFocusRequester),
-                    enabled = speedDialExpanded,
-                    outlined = true,
-                    onClick = onOpenJoinCodeSheet
-                )
-            }
-
-            AnimatedVisibility(
-                visible = speedDialExpanded,
-                enter = slideInVertically(
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMedium
-                    ),
-                    initialOffsetY = { it / 2 }
-                ) + fadeIn(tween(150)),
-                exit = slideOutVertically(
-                    animationSpec = tween(120, easing = FastOutSlowInEasing),
-                    targetOffsetY = { it / 2 }
-                ) + fadeOut(tween(90))
-            ) {
-                SpeedDialActionPill(
-                    label = "Nova chamada",
-                    icon = Icons.Rounded.Call,
-                    containerColor = ScreenLinkColors.PrimarySolid,
-                    contentColor = ScreenLinkColors.PrimarySolidText,
-                    enabled = speedDialExpanded,
-                    onClick = onCreateRoom
-                )
             }
 
             val fabFocused by fabInteraction.collectIsFocusedAsState()
@@ -1679,8 +1628,8 @@ private fun CallsTabContent(
                     .size(56.dp)
                     .focusRequester(fabFocusRequester)
                     .graphicsLayer {
-                        scaleX = fabScale
-                        scaleY = fabScale
+                        scaleX = fabScale.value
+                        scaleY = fabScale.value
                     }
                     .clip(CircleShape)
                     .background(ScreenLinkColors.PrimarySolid)
@@ -1705,12 +1654,25 @@ private fun CallsTabContent(
                     tint = ScreenLinkColors.PrimarySolidText,
                     modifier = Modifier
                         .size(26.dp)
-                        .graphicsLayer { rotationZ = fabRotation }
+                        .graphicsLayer { rotationZ = 45f * reveal.value.coerceIn(0f, 1f) }
                 )
             }
         }
     }
 }
+
+private fun Modifier.menuPillMotion(
+    reveal: State<Float>, endRight: Boolean, farther: Boolean, enabled: Boolean
+): Modifier = this.graphicsLayer {
+    val p = GlassNavMotion.materialize(reveal.value, farther)
+    // Use the centre of the 56dp source FAB, mirrored in RTL.
+    val inset = (28.dp.toPx() / size.width.coerceAtLeast(1f)).coerceIn(0f, 0.5f)
+    transformOrigin = TransformOrigin(if (endRight) 1f - inset else inset, 1f)
+    scaleX = 0.35f + 0.65f * p
+    scaleY = 0.65f + 0.35f * p
+    translationY = (1f - p) * (40.dp.toPx() + if (farther) size.height + 12.dp.toPx() else 0f)
+    alpha = p
+}.then(if (enabled) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() })
 
 @Composable
 private fun SpeedDialActionPill(
@@ -1964,7 +1926,10 @@ private fun BottomHomeNavBar(
             pill.placeWithLayer(0, 0) {
                 // The only per-frame read is a property of the pill's independent layer.
                 // Tabs, touch targets and the drawing commands above remain stationary.
-                val fraction = activeFraction.value
+                val fraction = activeFraction.value.coerceIn(0f, 1f)
+                val bridge = GlassNavMotion.bridge(fraction)
+                scaleX = 1f + 0.085f * bridge
+                scaleY = 1f - 0.055f * bridge
                 translationX = (if (leftToRight) fraction else 1f - fraction) * travelPx
             }
             tabs.place(0, 0)
@@ -1983,6 +1948,13 @@ private fun BottomNavItem(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val pressed by interactionSource.collectIsPressedAsState()
+    val reduced = rememberReducedMotionEnabled()
+    val press = animateFloatAsState(
+        targetValue = if (pressed && !reduced) 0.9f else 1f,
+        animationSpec = if (reduced) snap() else spring(dampingRatio = 0.9f, stiffness = 780f),
+        label = "tabPress"
+    )
     val contentColor = if (selected) ScreenLinkColors.IconPrimary else ScreenLinkColors.IconSecondary
     val tabDescription = when {
         badgeCount == 1 -> "$label, 1 não lida"
@@ -2020,7 +1992,7 @@ private fun BottomNavItem(
                 imageVector = icon,
                 contentDescription = null,
                 tint = contentColor,
-                modifier = Modifier.size(21.dp)
+                modifier = Modifier.size(21.dp).graphicsLayer { scaleX = press.value; scaleY = press.value }
             )
             if (badgeCount > 0) {
                 Box(
