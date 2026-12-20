@@ -50,6 +50,7 @@ import org.webrtc.RtpReceiver
 import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.ScreenCapturerAndroid
+import org.webrtc.VideoCapturer
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
@@ -128,6 +129,7 @@ class WebRtcManager(
     private val displayManager = context.getSystemService(DisplayManager::class.java)
     private var displayListener: DisplayManager.DisplayListener? = null
     private var lastCaptureDims: Pair<Int, Int>? = null
+    private var capturedContentDims: Pair<Int, Int>? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var audioSessionConfigured = false
@@ -159,7 +161,7 @@ class WebRtcManager(
 
     private var localAudioSource: AudioSource? = null
     private var localMicTrack: AudioTrack? = null
-    private var screenCapturer: ScreenCapturerAndroid? = null
+    private var screenCapturer: VideoCapturer? = null
     private var screenSurfaceHelper: SurfaceTextureHelper? = null
     private var screenVideoSource: VideoSource? = null
     private var localScreenVideoTrack: VideoTrack? = null
@@ -248,14 +250,7 @@ class WebRtcManager(
     fun updateScreenSettings(settings: ScreenShareSettings) {
         screenSettings = settings
         runRtc {
-            val res = settings.effectiveResolution
-            val fps = settings.effectiveFps
-            val (targetW, targetH) = computeScreenDimensions(res.width, res.height)
-            lastCaptureDims = targetW to targetH
-            runCatching {
-                screenCapturer?.changeCaptureFormat(targetW, targetH, fps.value)
-                screenVideoSource?.adaptOutputFormat(targetW, targetH, fps.value)
-            }
+            resizeScreenCapture(settings)
             if (!settings.adaptiveBitrate) {
                 peers.values.forEach {
                     it.networkLevel = 0
@@ -427,11 +422,22 @@ class WebRtcManager(
         withContext(captureDispatcher) {
             ensureActive()
             stopScreenShareSync()
-            val acquisition = ScreenCaptureAcquisitionScope<ScreenCapturerAndroid, SurfaceTextureHelper, VideoSource, VideoTrack>()
+            val acquisition = ScreenCaptureAcquisitionScope<VideoCapturer, SurfaceTextureHelper, VideoSource, VideoTrack>()
             val projectionStopped = AtomicBoolean(false)
             var committed = false
             try {
                 val callback = object : MediaProjection.Callback() {
+                    override fun onCapturedContentResize(width: Int, height: Int) {
+                        if (width <= 0 || height <= 0) return
+                        runRtc {
+                            if (activeScreenCaptureRequestId != requestId) return@runRtc
+                            val observed = width to height
+                            if (capturedContentDims == observed) return@runRtc
+                            capturedContentDims = observed
+                            resizeScreenCapture(screenSettings)
+                        }
+                    }
+
                     override fun onStop() {
                         projectionStopped.set(true)
                         scope.launch(Dispatchers.Main) {
@@ -442,7 +448,13 @@ class WebRtcManager(
                         }
                     }
                 }
-                val capturer = acquisition.trackCapturer(ScreenCapturerAndroid(mediaProjectionResultData, callback))
+                val capturer = acquisition.trackCapturer(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        ProjectionScreenCapturer(mediaProjectionResultData, callback)
+                    } else {
+                        ScreenCapturerAndroid(mediaProjectionResultData, callback)
+                    }
+                )
                 val surfaceHelper = acquisition.trackSurfaceHelper(
                     SurfaceTextureHelper.create("ScreenLinkCaptureThread", eglBase.eglBaseContext)
                 )
@@ -474,7 +486,9 @@ class WebRtcManager(
                 localScreenVideoTrack = bundle.videoTrack
                 lastCaptureDims = captureWidth to captureHeight
                 activeScreenCaptureRequestId = requestId
-                registerDisplayRotationListener()
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    registerDisplayRotationListener()
+                }
                 peers.values.forEach { session ->
                     runCatching { session.screenVideoSender?.setTrack(bundle.videoTrack, false) }
                 }
@@ -522,6 +536,7 @@ class WebRtcManager(
         activeScreenCaptureRequestId = null
         runCatching { unregisterDisplayRotationListener() }.onFailure { Log.w(TAG, "Display listener removal failed", it) }
         lastCaptureDims = null
+        capturedContentDims = null
 
         val track = localScreenVideoTrack
         localScreenVideoTrack = null
@@ -1336,17 +1351,7 @@ class WebRtcManager(
             override fun onDisplayChanged(displayId: Int) {
                 runRtc {
                     if (screenCapturer == null) return@runRtc
-                    val res = screenSettings.effectiveResolution
-                    val fps = screenSettings.effectiveFps
-                    val dims = computeScreenDimensions(res.width, res.height)
-                    if (dims != lastCaptureDims) {
-                        lastCaptureDims = dims
-                        Log.i(TAG, "Display rotated -> resizing capture to ${dims.first}x${dims.second}@${fps.value}")
-                        runCatching {
-                            screenCapturer?.changeCaptureFormat(dims.first, dims.second, fps.value)
-                            screenVideoSource?.adaptOutputFormat(dims.first, dims.second, fps.value)
-                        }
-                    }
+                    resizeScreenCapture(screenSettings)
                 }
             }
         }
@@ -1360,9 +1365,24 @@ class WebRtcManager(
         runCatching { displayManager?.unregisterDisplayListener(listener) }
     }
 
+    private fun resizeScreenCapture(settings: ScreenShareSettings) {
+        val capturer = screenCapturer ?: return
+        val res = settings.effectiveResolution
+        val fps = settings.effectiveFps.value
+        val (width, height) = computeScreenDimensions(res.width, res.height)
+        runCatching {
+            val dimensions = width to height
+            if (dimensions != lastCaptureDims) {
+                capturer.changeCaptureFormat(width, height, fps)
+                lastCaptureDims = dimensions
+            }
+            screenVideoSource?.adaptOutputFormat(width, height, fps)
+        }.onFailure { Log.w(TAG, "Screen capture format change failed", it) }
+    }
+
     private fun computeScreenDimensions(targetMaxLong: Int, targetMaxShort: Int): Pair<Int, Int> {
         val wm = context.getSystemService(WindowManager::class.java)
-        val (screenW, screenH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+        val (screenW, screenH) = capturedContentDims ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
             val bounds = wm.maximumWindowMetrics.bounds
             bounds.width() to bounds.height()
         } else {

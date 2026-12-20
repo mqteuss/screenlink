@@ -4189,23 +4189,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun markScreenSharePending(pending: Boolean) {
-        if (pending) {
-            beginScreenSharePreparation()
-        } else {
-            cancelScreenSharePreparation()
-        }
-    }
-
-    fun startScreenShareWithProjection(resultData: Intent, token: Long? = null) {
-        val effectiveToken = if (token != null) {
-            if (!validateScreenShareConsent(token)) {
-                cancelScreenSharePreparationInternal(token)
-                return
-            }
-            token
-        } else {
-            beginScreenSharePreparation() ?: return
+    fun startScreenShareWithProjection(resultData: Intent, effectiveToken: Long) {
+        if (!validateScreenShareConsent(effectiveToken)) {
+            cancelScreenSharePreparationInternal(effectiveToken)
+            return
         }
         _uiState.update { it.copy(screenSharePending = true, errorMessage = "") }
 
