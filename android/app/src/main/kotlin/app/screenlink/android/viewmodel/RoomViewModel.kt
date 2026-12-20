@@ -144,6 +144,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private val participantsMap = LinkedHashMap<String, RoomParticipant>()
     private val roomChatTracker = RoomChatDeliveryTracker()
+    private var roomChatHistoryRevision = 0L
     private val roomChatTimeoutJobs = ConcurrentHashMap<String, Job>()
     private val roomChatWriteJobs = ConcurrentHashMap<String, Job>()
     private val directReadVisibility = DirectReadVisibility()
@@ -350,6 +351,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         AccountScopePolicy.resolveRoomOwnerScope(currentAccountScope())
 
     private fun resetAccountScopedUiState(nextAccountId: String?) {
+        val ownerChanged = AccountScopePolicy.shouldResetAccountSession(lastActiveAccountScope, nextAccountId)
+        if (ownerChanged) {
+            roomChatHistoryRevision++
+            roomChatTracker.clear()
+            roomChatTimeoutJobs.values.forEach { it.cancel() }
+            roomChatTimeoutJobs.clear()
+        }
         socialAlerts.clearAll()
         directReadVisibility.clearViewport()
         directComposerDrafts.clear()
@@ -387,6 +395,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { state ->
             state.copy(
                 conversations = emptyList(),
+                chatMessages = if (ownerChanged) emptyList() else state.chatMessages,
+                locallyAuthoredRoomMessageIds = if (ownerChanged) emptySet() else state.locallyAuthoredRoomMessageIds,
+                unreadMessages = if (ownerChanged) 0 else state.unreadMessages,
                 activeDmConversationId = null,
                 activeDmMessages = emptyList(),
                 directHasOlderMessages = false,
@@ -2901,6 +2912,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearAllLocalData() {
         val ownerId = currentAccountScope() ?: return
+        roomChatHistoryRevision++
         viewModelScope.launch {
             incomingMediaBuffers.clear()
             mediaMetaById.clear()
@@ -2910,6 +2922,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             roomChatTimeoutJobs.values.forEach { it.cancel() }
             roomChatTimeoutJobs.clear()
             roomChatTracker.clear()
+            val acceptedRoomWrites = roomChatWriteJobs.values.toList()
+            acceptedRoomWrites.forEach { it.join() }
             val (convs, stats) = withContext(Dispatchers.IO) {
                 localDb.clearAllLocalData(ownerId)
                 localDb.listConversations(ownerId) to localDb.getStorageStats(ownerId)
@@ -2919,6 +2933,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { state ->
                 state.copy(
                     conversations = convs,
+                    chatMessages = emptyList(),
+                    locallyAuthoredRoomMessageIds = emptySet(),
+                    unreadMessages = 0,
                     storageStats = stats,
                     activeDmConversationId = null,
                     activeDmMessages = emptyList(),
@@ -3820,6 +3837,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 signalingConnected = false,
                 connectedPeerCount = 0,
                 chatMessages = emptyList(),
+                locallyAuthoredRoomMessageIds = emptySet(),
                 unreadMessages = 0,
                 focusedScreenPeerId = null,
                 isFullscreen = false,
@@ -4020,6 +4038,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 sharingScreen = false,
                 screenSharePending = false,
                 chatMessages = emptyList(),
+                locallyAuthoredRoomMessageIds = emptySet(),
                 unreadMessages = 0,
                 focusedScreenPeerId = null,
                 isFullscreen = false,
@@ -4330,7 +4349,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         )
         val initialDelivery = roomChatTracker.trackOutgoing(message, recipients.toSet())
         // trackOutgoing registered the ID to reject echoes; append the local bubble exactly once.
-        appendAcceptedRoomChatMessage(message.copy(delivery = initialDelivery))
+        appendAcceptedRoomChatMessage(message.copy(delivery = initialDelivery), authoredLocally = true)
 
         if (recipients.isNotEmpty()) {
             scheduleRoomChatConfirmationTimeout(message.id)
@@ -4515,7 +4534,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     val roomOwnerId = currentRoomOwnerScope()
                     val roomConvId = AccountScopePolicy.scopedRoomConversationId(roomOwnerId, roomId)
                     val roomTitle = if (event.joinCode.isNotBlank()) "Sala ${event.joinCode.uppercase()}" else "Sala"
+                    val generation = activeSessionGeneration
+                    val historyRevision = roomChatHistoryRevision
+                    val writesAlreadyAccepted = roomChatWriteJobs.values.toList()
+                    fun canRestoreRoomChat() = generation == activeSessionGeneration &&
+                        historyRevision == roomChatHistoryRevision && currentRoomOwnerScope() == roomOwnerId &&
+                        hasJoinedRoom && _uiState.value.session?.invite?.roomId == roomId
                     viewModelScope.launch {
+                        // A quick leave/rejoin can happen while the previous local append
+                        // is still in the persistence queue.
+                        writesAlreadyAccepted.forEach { it.join() }
+                        if (!canRestoreRoomChat()) return@launch
                         val stored = withContext(Dispatchers.IO) {
                             localDb.upsertConversation(
                                 ownerAccountId = roomOwnerId,
@@ -4526,17 +4555,19 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 handle = event.joinCode.uppercase(),
                                 avatar = "orbit"
                             )
-                            localDb.getMessages(roomOwnerId, roomConvId)
+                            localDb.getRoomChatHistory(roomOwnerId, roomId)
                         }
-                        if (stored.isNotEmpty() && _uiState.value.session?.invite?.roomId == roomId) {
-                            val fresh = stored.filter { roomChatTracker.recordKnownId(it.id) }
-                            if (fresh.isNotEmpty()) {
-                                _uiState.update { state ->
-                                    val merged = (state.chatMessages + fresh)
-                                        .sortedWith(compareBy<ChatMessage> { it.sentAt }.thenBy { it.id })
-                                        .takeLast(ScreenLinkProtocol.CHAT_LIMIT)
-                                    state.copy(chatMessages = merged)
-                                }
+                        if (!canRestoreRoomChat()) return@launch
+                        val fresh = stored.messages.filter { roomChatTracker.recordKnownId(it.id) }
+                        if (fresh.isNotEmpty()) {
+                            _uiState.update { state ->
+                                val merged = (state.chatMessages + fresh)
+                                    .sortedWith(compareBy<ChatMessage> { it.sentAt }.thenBy { it.id })
+                                    .takeLast(ScreenLinkProtocol.CHAT_LIMIT)
+                                val restoredAuthors = fresh.filter { it.id in stored.locallyAuthoredIds }.map { it.id }
+                                val visibleIds = merged.mapTo(HashSet()) { it.id }
+                                state.copy(chatMessages = merged, locallyAuthoredRoomMessageIds =
+                                    (state.locallyAuthoredRoomMessageIds + restoredAuthors).intersect(visibleIds))
                             }
                         }
                     }
@@ -4780,8 +4811,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         appendAcceptedRoomChatMessage(message)
     }
 
-    private fun appendAcceptedRoomChatMessage(message: ChatMessage) {
-        val isOwn = message.senderId == _uiState.value.selfId
+    private fun appendAcceptedRoomChatMessage(message: ChatMessage, authoredLocally: Boolean = false) {
+        val isOwn = authoredLocally
         val activeSession = _uiState.value.session
         _uiState.update { state ->
             val nextMessages = (state.chatMessages + message)
@@ -4792,25 +4823,28 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 state.unreadMessages
             }
-            state.copy(chatMessages = nextMessages, unreadMessages = nextUnread)
+            val authoredIds = if (authoredLocally) state.locallyAuthoredRoomMessageIds + message.id
+                else state.locallyAuthoredRoomMessageIds
+            state.copy(chatMessages = nextMessages, unreadMessages = nextUnread,
+                locallyAuthoredRoomMessageIds = authoredIds.intersect(nextMessages.mapTo(HashSet()) { it.id }))
         }
         val roomId = activeSession?.invite?.roomId
         if (!roomId.isNullOrBlank() && !message.system) {
             val roomOwnerId = currentRoomOwnerScope()
-            val roomConvId = AccountScopePolicy.scopedRoomConversationId(roomOwnerId, roomId)
             val roomTitle = activeSession.joinCode.uppercase().takeIf { it.isNotBlank() }?.let { "Sala $it" } ?: "Sala"
-            // After exit/restart there is no live ACK wait to restore; allow retry with the same ID.
+            // After exit/restart there is no live ACK wait to restore. Persist failure;
+            // manual retry still requires the current signaling participant to own the row.
             val persisted = if (isOwn && message.delivery == ChatDelivery.PENDING) {
                 message.copy(delivery = ChatDelivery.FAILED)
             } else {
                 message
             }
             queueRoomChatWrite(message.id) {
-                localDb.saveMessage(
+                localDb.saveRoomChatMessage(
                     ownerAccountId = roomOwnerId,
-                    conversationId = roomConvId,
+                    roomId = roomId,
                     message = persisted,
-                    incrementUnread = false,
+                    authoredLocally = authoredLocally,
                     conversationMeta = ConversationMeta(
                         kind = "room",
                         peerUserId = null,

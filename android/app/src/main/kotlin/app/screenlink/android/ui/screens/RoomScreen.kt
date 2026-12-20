@@ -946,6 +946,7 @@ fun RoomScreen(
         ChatBottomSheet(
             messages = state.chatMessages,
             selfId = state.selfId,
+            locallyAuthoredMessageIds = state.locallyAuthoredRoomMessageIds,
             roomCode = state.joinCode,
             canSend = state.selfId.isNotBlank() && state.mode != RoomMode.ERROR,
             onSend = onSendChat,
@@ -2073,9 +2074,10 @@ private fun AudioBottomSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ChatBottomSheet(
+internal fun ChatBottomSheet(
     messages: List<ChatMessage>,
     selfId: String,
+    locallyAuthoredMessageIds: Set<String>,
     roomCode: String,
     canSend: Boolean,
     onSend: (String) -> Boolean,
@@ -2183,7 +2185,8 @@ private fun ChatBottomSheet(
                                     .padding(vertical = 4.dp)
                             )
                         } else {
-                            val own = msg.senderId == selfId
+                            // Snapshot supplied by the local RoomViewModel / scoped SQLite history.
+                            val own = msg.id in locallyAuthoredMessageIds
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = if (own) Arrangement.End else Arrangement.Start
@@ -2238,7 +2241,10 @@ private fun ChatBottomSheet(
                                                         color = ScreenLinkColors.TextTertiary
                                                     )
                                                 }
-                                                ChatDelivery.FAILED -> {
+                                                ChatDelivery.FAILED -> if (msg.senderId != selfId) {
+                                                    Icon(Icons.Rounded.ErrorOutline, contentDescription = "Falhou",
+                                                        tint = ScreenLinkColors.AccentRed, modifier = Modifier.size(13.dp))
+                                                } else {
                                                     Row(
                                                         modifier = Modifier
                                                             .clip(RoundedCornerShape(999.dp))
