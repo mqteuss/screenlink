@@ -196,6 +196,8 @@ type PeerRecord = {
   offerTimer: number | null;
   offerSentAt: number | null;
   offerSocket: WebSocket | null;
+  answerSentAt: number | null;
+  everConnected: boolean;
   signalWork: Promise<void>;
   networkLevel: number;
   poorNetworkSamples: number;
@@ -243,6 +245,7 @@ const CHAT_CHANNEL_PAYLOAD_LIMIT = 64_000;
 const CHAT_HISTORY_PAYLOAD_LIMIT = 48_000;
 const CHAT_BUFFER_LIMIT = 512_000;
 const MAX_PEER_ICE_RESTARTS = 3;
+const INITIAL_RESPONDER_GRACE_MS = PEER_OFFER_ANSWER_MS + 1_000;
 const PEER_RECOVERY_EXHAUSTED = 'A conexão P2P não foi retomada. Tente reconectar sem sair da sala.';
 const CHAT_RETRY_INTERVAL_MS = 1_750;
 const CHAT_FAILURE_TIMEOUT_MS = 12_000;
@@ -2466,9 +2469,10 @@ export default function RoomApp() {
     }, 0);
   }, [syncPeerMedia]);
 
-  const createPeer = useCallback((peerId: string) => {
+  const createPeer = useCallback((peerId: string, replaceFailed = false) => {
     const existing = peersRef.current.get(peerId);
-    if (existing && existing.pc.connectionState !== 'closed') return existing;
+    if (existing && existing.pc.connectionState !== 'closed' &&
+        !(replaceFailed && existing.pc.connectionState === 'failed')) return existing;
     if (existing) destroyPeer(peerId);
     const pc = new RTCPeerConnection({ iceServers: iceServersRef.current as RTCIceServer[], bundlePolicy: 'max-bundle', iceCandidatePoolSize: 2 });
     const record: PeerRecord = {
@@ -2492,6 +2496,8 @@ export default function RoomApp() {
       offerTimer: null,
       offerSentAt: null,
       offerSocket: null,
+      answerSentAt: null,
+      everConnected: false,
       signalWork: Promise.resolve(),
       networkLevel: 0,
       poorNetworkSamples: 0,
@@ -2508,6 +2514,7 @@ export default function RoomApp() {
     pc.ondatachannel = event => { if (event.channel.label === 'room-chat') attachChatChannel(record, event.channel); };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
+        record.everConnected = true;
         if (record.recoveryTimer !== null) window.clearTimeout(record.recoveryTimer);
         record.recoveryTimer = null;
         record.recoveryAttempts = 0;
@@ -2519,10 +2526,21 @@ export default function RoomApp() {
         const delay = pc.connectionState === 'failed'
           ? (preferredInitiator ? 0 : 1_400)
           : (preferredInitiator ? 2_200 : 4_200);
-        record.recoveryTimer = window.setTimeout(() => {
+        const retry = () => {
           record.recoveryTimer = null;
+          if (!isCurrentPeer(record) || pc.connectionState === 'connected') return;
+          // The initial answer may have been lost. Give the offerer time to replace
+          // its own pending offer before an unseen answer turns into a second offer.
+          const responderWait = !record.everConnected && record.answerSentAt !== null
+            ? INITIAL_RESPONDER_GRACE_MS - (performance.now() - record.answerSentAt)
+            : 0;
+          if (responderWait > 0) {
+            record.recoveryTimer = window.setTimeout(retry, responderWait);
+            return;
+          }
           void requestPeerOffer(record, true).catch(() => undefined);
-        }, delay);
+        };
+        record.recoveryTimer = window.setTimeout(retry, delay);
       } else if (pc.connectionState === 'closed') {
         destroyPeer(peerId);
       }
@@ -2543,6 +2561,8 @@ export default function RoomApp() {
       return;
     }
     if (existing.pc.connectionState === 'connected') return;
+    if (!localResume && !existing.everConnected && existing.answerSentAt !== null &&
+        performance.now() - existing.answerSentAt < INITIAL_RESPONDER_GRACE_MS) return;
     const unhealthy = existing.pc.connectionState === 'failed' || existing.pc.connectionState === 'disconnected';
     const unanswered = existing.offerSentAt !== null &&
       (existing.offerSocket !== readySocket() || performance.now() - existing.offerSentAt >= PEER_OFFER_ANSWER_MS);
@@ -2733,7 +2753,7 @@ export default function RoomApp() {
       if (readySocket() !== source) return;
       const existing = peersRef.current.get(message.fromId);
       if (message.kind === 'answer' && !existing) return;
-      const record = existing ?? createPeer(message.fromId);
+      const record = message.kind === 'offer' ? createPeer(message.fromId, true) : existing ?? createPeer(message.fromId);
       await withPeerSignal(record, async () => {
         const current = () => isCurrent() && readySocket() === source && isCurrentPeer(record);
         if (!current()) return;
@@ -2765,7 +2785,9 @@ export default function RoomApp() {
           const answer = await pc.createAnswer();
           if (!isCurrentPeer(record)) return;
           await setEnhancedLocalDescription(pc, answer);
-          if (current()) send(source, { type: 'peer-signal', targetId: record.id, kind: 'answer', sdp: pc.localDescription ?? answer });
+          if (current() && send(source, { type: 'peer-signal', targetId: record.id, kind: 'answer', sdp: pc.localDescription ?? answer })) {
+            record.answerSentAt = performance.now();
+          }
           return;
         }
         if (message.kind === 'answer') {
