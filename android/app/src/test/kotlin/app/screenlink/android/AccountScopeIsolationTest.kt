@@ -155,6 +155,37 @@ class AccountScopeIsolationTest {
         assertEquals("", rows.first().owner)
     }
 
+    @Test
+    fun `v3 to v4 migration alters conversations and messages before creating owner indexes`() {
+        val v3ConvCols = setOf(
+            "id", "kind", "peer_user_id", "title", "handle", "avatar",
+            "last_message_text", "last_message_at", "unread_count", "updated_at"
+        )
+        val v3MsgCols = setOf(
+            "id", "conversation_id", "sender_id", "sender_name", "text", "sent_at",
+            "is_system", "delivery", "media_id", "media_kind", "media_mime", "media_path",
+            "media_name", "media_size", "media_width", "media_height", "media_duration_ms",
+            "media_thumb", "media_status", "media_relay_path", "media_relay_key",
+            "media_relay_iv", "reply_to_id", "reply_to_sender", "reply_to_text", "reactions_json"
+        )
+        val stmts = app.screenlink.android.data.LocalMessageDatabase.buildMigrationStatements(
+            existingConversationColumns = v3ConvCols,
+            existingMessageColumns = v3MsgCols
+        )
+        val alterConvIdx = stmts.indexOfFirst { it.startsWith("ALTER TABLE conversations ADD COLUMN owner_account_id") }
+        val alterMsgOwnerIdx = stmts.indexOfFirst { it.startsWith("ALTER TABLE messages ADD COLUMN owner_account_id") }
+        val alterMsgProtoIdx = stmts.indexOfFirst { it.startsWith("ALTER TABLE messages ADD COLUMN protocol_id") }
+        val firstIndexIdx = stmts.indexOfFirst { it.startsWith("CREATE INDEX") }
+
+        assertTrue("Expected ALTER TABLE conversations owner_account_id", alterConvIdx >= 0)
+        assertTrue("Expected ALTER TABLE messages owner_account_id", alterMsgOwnerIdx >= 0)
+        assertTrue("Expected ALTER TABLE messages protocol_id", alterMsgProtoIdx >= 0)
+        assertTrue("Expected CREATE INDEX statements", firstIndexIdx >= 0)
+        assertTrue("ALTER conversations must run before CREATE INDEX", alterConvIdx < firstIndexIdx)
+        assertTrue("ALTER messages owner_account_id must run before CREATE INDEX", alterMsgOwnerIdx < firstIndexIdx)
+        assertTrue("ALTER messages protocol_id must run before CREATE INDEX", alterMsgProtoIdx < firstIndexIdx)
+    }
+
     private fun assertThrowsIllegalArgument(block: () -> Unit) {
         var threw = false
         try {

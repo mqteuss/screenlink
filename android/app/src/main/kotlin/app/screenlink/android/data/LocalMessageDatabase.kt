@@ -48,77 +48,20 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         db.enableWriteAheadLogging()
     }
 
+    private fun createTables(db: SQLiteDatabase) {
+        db.execSQL(CREATE_CONVERSATIONS_TABLE_SQL)
+        db.execSQL(CREATE_MESSAGES_TABLE_SQL)
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS conversations (
-                id TEXT PRIMARY KEY,
-                owner_account_id TEXT NOT NULL DEFAULT '',
-                kind TEXT NOT NULL,
-                peer_user_id TEXT,
-                title TEXT NOT NULL,
-                handle TEXT NOT NULL DEFAULT '',
-                avatar TEXT NOT NULL DEFAULT 'orbit',
-                last_message_text TEXT NOT NULL DEFAULT '',
-                last_message_at INTEGER NOT NULL DEFAULT 0,
-                unread_count INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL DEFAULT 0
-            )
-            """.trimIndent()
-        )
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS messages (
-                id TEXT PRIMARY KEY,
-                owner_account_id TEXT NOT NULL DEFAULT '',
-                protocol_id TEXT,
-                conversation_id TEXT NOT NULL,
-                sender_id TEXT NOT NULL,
-                sender_name TEXT NOT NULL,
-                text TEXT NOT NULL,
-                sent_at INTEGER NOT NULL,
-                is_system INTEGER NOT NULL DEFAULT 0,
-                delivery TEXT,
-                media_id TEXT,
-                media_kind TEXT,
-                media_mime TEXT,
-                media_path TEXT,
-                media_name TEXT,
-                media_size INTEGER,
-                media_width INTEGER,
-                media_height INTEGER,
-                media_duration_ms INTEGER,
-                media_thumb TEXT,
-                media_status TEXT,
-                media_relay_path TEXT,
-                media_relay_key TEXT,
-                media_relay_iv TEXT,
-                reply_to_id TEXT,
-                reply_to_sender TEXT,
-                reply_to_text TEXT,
-                reactions_json TEXT
-            )
-            """.trimIndent()
-        )
+        createTables(db)
         createIndexes(db)
     }
 
     private fun createIndexes(db: SQLiteDatabase) {
-        db.execSQL(
-            "CREATE INDEX IF NOT EXISTS idx_messages_conv_time ON messages(conversation_id, sent_at ASC)"
-        )
-        db.execSQL(
-            "CREATE INDEX IF NOT EXISTS idx_conversations_owner ON conversations(owner_account_id, last_message_at DESC, updated_at DESC)"
-        )
-        db.execSQL(
-            "CREATE INDEX IF NOT EXISTS idx_messages_owner_conv_time ON messages(owner_account_id, conversation_id, sent_at ASC)"
-        )
-        db.execSQL(
-            "CREATE INDEX IF NOT EXISTS idx_messages_owner_protocol ON messages(owner_account_id, protocol_id)"
-        )
-        db.execSQL(
-            "CREATE INDEX IF NOT EXISTS idx_messages_owner_conv_sent_id ON messages(owner_account_id, conversation_id, sent_at DESC, id DESC)"
-        )
+        for (sql in INDEX_STATEMENTS) {
+            db.execSQL(sql)
+        }
     }
 
     private fun readTableColumns(db: SQLiteDatabase, table: String): Set<String> {
@@ -135,31 +78,15 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onCreate(db)
+        // Ensure tables exist WITHOUT creating v4 indexes yet — existing v1/v2/v3 tables
+        // do not have owner_account_id / protocol_id until ALTER TABLE runs below.
+        createTables(db)
         val existingConvColumns = readTableColumns(db, "conversations")
-        for ((column, sqlType) in CONVERSATION_V4_COLUMNS) {
-            if (!existingConvColumns.contains(column)) {
-                db.execSQL("ALTER TABLE conversations ADD COLUMN $column $sqlType")
-            }
-        }
         val existingColumns = readTableColumns(db, "messages")
-        for ((column, sqlType) in MESSAGE_V2_COLUMNS) {
-            if (!existingColumns.contains(column)) {
-                db.execSQL("ALTER TABLE messages ADD COLUMN $column $sqlType")
-            }
-        }
-        for ((column, sqlType) in MESSAGE_V3_COLUMNS) {
-            if (!existingColumns.contains(column)) {
-                db.execSQL("ALTER TABLE messages ADD COLUMN $column $sqlType")
-            }
-        }
-        for ((column, sqlType) in MESSAGE_V4_COLUMNS) {
-            if (!existingColumns.contains(column)) {
-                db.execSQL("ALTER TABLE messages ADD COLUMN $column $sqlType")
-            }
-        }
         // Additive migration only: legacy rows keep owner_account_id = '' intact and untouched.
-        createIndexes(db)
+        for (sql in buildMigrationStatements(existingConvColumns, existingColumns)) {
+            db.execSQL(sql)
+        }
     }
 
     fun countLegacyUnscopedConversations(): Int {
@@ -1408,11 +1335,70 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 "reply_to_id, reply_to_sender, reply_to_text, reactions_json, " +
                 "media_relay_path, media_relay_key, media_relay_iv, protocol_id"
 
-        private val CONVERSATION_V4_COLUMNS: List<Pair<String, String>> = listOf(
+        internal val CREATE_CONVERSATIONS_TABLE_SQL: String =
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                owner_account_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL,
+                peer_user_id TEXT,
+                title TEXT NOT NULL,
+                handle TEXT NOT NULL DEFAULT '',
+                avatar TEXT NOT NULL DEFAULT 'orbit',
+                last_message_text TEXT NOT NULL DEFAULT '',
+                last_message_at INTEGER NOT NULL DEFAULT 0,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+
+        internal val CREATE_MESSAGES_TABLE_SQL: String =
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                owner_account_id TEXT NOT NULL DEFAULT '',
+                protocol_id TEXT,
+                conversation_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                sent_at INTEGER NOT NULL,
+                is_system INTEGER NOT NULL DEFAULT 0,
+                delivery TEXT,
+                media_id TEXT,
+                media_kind TEXT,
+                media_mime TEXT,
+                media_path TEXT,
+                media_name TEXT,
+                media_size INTEGER,
+                media_width INTEGER,
+                media_height INTEGER,
+                media_duration_ms INTEGER,
+                media_thumb TEXT,
+                media_status TEXT,
+                media_relay_path TEXT,
+                media_relay_key TEXT,
+                media_relay_iv TEXT,
+                reply_to_id TEXT,
+                reply_to_sender TEXT,
+                reply_to_text TEXT,
+                reactions_json TEXT
+            )
+            """.trimIndent()
+
+        internal val INDEX_STATEMENTS: List<String> = listOf(
+            "CREATE INDEX IF NOT EXISTS idx_messages_conv_time ON messages(conversation_id, sent_at ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_conversations_owner ON conversations(owner_account_id, last_message_at DESC, updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_owner_conv_time ON messages(owner_account_id, conversation_id, sent_at ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_owner_protocol ON messages(owner_account_id, protocol_id)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_owner_conv_sent_id ON messages(owner_account_id, conversation_id, sent_at DESC, id DESC)"
+        )
+
+        internal val CONVERSATION_V4_COLUMNS: List<Pair<String, String>> = listOf(
             "owner_account_id" to "TEXT NOT NULL DEFAULT ''"
         )
 
-        private val MESSAGE_V2_COLUMNS: List<Pair<String, String>> = listOf(
+        internal val MESSAGE_V2_COLUMNS: List<Pair<String, String>> = listOf(
             "media_id" to "TEXT",
             "media_kind" to "TEXT",
             "media_mime" to "TEXT",
@@ -1430,16 +1416,33 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             "reactions_json" to "TEXT"
         )
 
-        private val MESSAGE_V3_COLUMNS: List<Pair<String, String>> = listOf(
+        internal val MESSAGE_V3_COLUMNS: List<Pair<String, String>> = listOf(
             "media_relay_path" to "TEXT",
             "media_relay_key" to "TEXT",
             "media_relay_iv" to "TEXT"
         )
 
-        private val MESSAGE_V4_COLUMNS: List<Pair<String, String>> = listOf(
+        internal val MESSAGE_V4_COLUMNS: List<Pair<String, String>> = listOf(
             "owner_account_id" to "TEXT NOT NULL DEFAULT ''",
             "protocol_id" to "TEXT"
         )
+
+        internal fun buildMigrationStatements(
+            existingConversationColumns: Set<String>,
+            existingMessageColumns: Set<String>
+        ): List<String> = buildList {
+            for ((column, sqlType) in CONVERSATION_V4_COLUMNS) {
+                if (!existingConversationColumns.contains(column)) {
+                    add("ALTER TABLE conversations ADD COLUMN $column $sqlType")
+                }
+            }
+            for ((column, sqlType) in MESSAGE_V2_COLUMNS + MESSAGE_V3_COLUMNS + MESSAGE_V4_COLUMNS) {
+                if (!existingMessageColumns.contains(column)) {
+                    add("ALTER TABLE messages ADD COLUMN $column $sqlType")
+                }
+            }
+            addAll(INDEX_STATEMENTS)
+        }
 
         fun dmConversationId(peerUserId: String): String = "dm:$peerUserId"
         fun roomConversationId(roomId: String): String = "room:$roomId"
