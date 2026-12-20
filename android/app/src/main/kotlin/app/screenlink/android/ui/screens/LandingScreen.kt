@@ -126,6 +126,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -225,6 +226,7 @@ fun LandingScreen(
     val effectiveJoinError = joinLocalError.ifBlank { state.errorMessage }
     val tabState = rememberSaveableStateHolder()
     val reducedMotion = rememberReducedMotionEnabled()
+    val tabDirection = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1f else -1f
     val targetTabIndex = if (state.homeTab == HomeTab.CHATS) 0f else 1f
     val activeFraction = animateFloatAsState(
         targetValue = targetTabIndex,
@@ -370,8 +372,7 @@ fun LandingScreen(
         ) {
             Box(Modifier.fillMaxSize().graphicsLayer {
                 val remaining = targetTabIndex - activeFraction.value
-                val sign = if (layoutDirection == LayoutDirection.Ltr) 1f else -1f
-                translationX = sign * remaining * 36.dp.toPx()
+                translationX = tabDirection * remaining * 36.dp.toPx()
             }) {
                 tabState.SaveableStateProvider(state.homeTab.name) {
                     when (state.homeTab) {
