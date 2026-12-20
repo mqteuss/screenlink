@@ -194,14 +194,15 @@ fun AvatarBadge(
     val initial = remember(name) {
         name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "S"
     }
+    val reduced = rememberReducedMotionEnabled()
     val borderColor by animateColorAsState(
         targetValue = if (isActive) ScreenLinkColors.PrimarySolid else ScreenLinkColors.Border,
-        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        animationSpec = if (reduced) snap() else tween(165, easing = FastOutSlowInEasing),
         label = "avatarBorder"
     )
     val borderWidth by animateDpAsState(
         targetValue = if (isActive) 2.dp else 1.dp,
-        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        animationSpec = if (reduced) snap() else tween(165, easing = FastOutSlowInEasing),
         label = "avatarBorderWidth"
     )
 
@@ -267,7 +268,8 @@ fun ScreenLinkSwitch(
     onCheckedChange: ((Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    contentDescription: String? = null
+    contentDescription: String? = null,
+    rowInteraction: MutableInteractionSource? = null
 ) {
     val semanticsModifier = if (contentDescription != null) {
         Modifier.semantics {
@@ -277,11 +279,14 @@ fun ScreenLinkSwitch(
         Modifier
     }
 
+    val reduced = rememberReducedMotionEnabled()
+    val interactions = rowInteraction ?: remember { MutableInteractionSource() }
     Switch(
         checked = checked,
         onCheckedChange = onCheckedChange,
         enabled = enabled,
-        modifier = modifier.then(semanticsModifier),
+        modifier = modifier.then(semanticsModifier).glassPress(interactions, reduced),
+        interactionSource = if (rowInteraction == null) interactions else null,
         colors = SwitchDefaults.colors(
             checkedThumbColor = ScreenLinkColors.PrimarySolidText,
             checkedTrackColor = ScreenLinkColors.PrimarySolid,
@@ -407,7 +412,7 @@ fun AnimatedRoomCodePill(
             copied || pressed -> ScreenLinkColors.ControlGraphiteActive
             else -> ScreenLinkColors.ControlGraphite
         },
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        animationSpec = if (reduced) snap() else tween(180, easing = FastOutSlowInEasing),
         label = "codePillBg"
     )
     val borderColor by animateColorAsState(
@@ -416,7 +421,7 @@ fun AnimatedRoomCodePill(
             copied -> ScreenLinkColors.ControlBorderStrong
             else -> ScreenLinkColors.ControlBorder
         },
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        animationSpec = if (reduced) snap() else tween(180, easing = FastOutSlowInEasing),
         label = "codePillBorder"
     )
     val borderWidth by animateDpAsState(
@@ -425,7 +430,7 @@ fun AnimatedRoomCodePill(
             copied -> 1.5.dp
             else -> 1.dp
         },
-        animationSpec = tween(160, easing = FastOutSlowInEasing),
+        animationSpec = if (reduced) snap() else tween(160, easing = FastOutSlowInEasing),
         label = "codePillBorderWidth"
     )
     val pillStateDescription = when {
@@ -548,7 +553,7 @@ fun AnimatedActionPillButton(
             active || pressed -> ScreenLinkColors.ControlGraphiteActive
             else -> ScreenLinkColors.ControlGraphite
         },
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        animationSpec = if (reduced) snap() else tween(180, easing = FastOutSlowInEasing),
         label = "actionBtnBg"
     )
     val borderColor by animateColorAsState(
@@ -559,7 +564,7 @@ fun AnimatedActionPillButton(
             active -> ScreenLinkColors.ControlBorderStrong
             else -> ScreenLinkColors.ControlBorder
         },
-        animationSpec = tween(160, easing = FastOutSlowInEasing),
+        animationSpec = if (reduced) snap() else tween(160, easing = FastOutSlowInEasing),
         label = "actionBtnBorder"
     )
     val borderWidth by animateDpAsState(
@@ -569,7 +574,7 @@ fun AnimatedActionPillButton(
             active -> 1.5.dp
             else -> 1.dp
         },
-        animationSpec = tween(160, easing = FastOutSlowInEasing),
+        animationSpec = if (reduced) snap() else tween(160, easing = FastOutSlowInEasing),
         label = "actionBtnBorderWidth"
     )
     val fgColor = if (filled) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.IconPrimary
@@ -719,7 +724,7 @@ fun <T> SegmentedOptionRow(
                     isSelected -> ScreenLinkColors.TextPrimary
                     else -> ScreenLinkColors.TextSecondary
                 },
-                animationSpec = tween(160, easing = FastOutSlowInEasing),
+                animationSpec = if (reduced) snap() else tween(160, easing = FastOutSlowInEasing),
                 label = "segText"
             )
             Box(

@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -102,6 +103,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import app.screenlink.android.ui.components.GlassGlyph
+import app.screenlink.android.ui.components.GlassPendingGlyph
+import app.screenlink.android.ui.components.glassPanelArrival
+import app.screenlink.android.ui.components.glassPress
 import app.screenlink.android.ui.components.MediaMotionBounds
 import app.screenlink.android.ui.components.glassScreenBounds
 import app.screenlink.android.ui.components.SegmentedOptionRow
@@ -391,6 +396,7 @@ internal fun FriendProfileDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val reduced = rememberReducedMotionEnabled()
     var copiedHandle by remember { mutableStateOf(false) }
 
     LaunchedEffect(copiedHandle) {
@@ -414,6 +420,7 @@ internal fun FriendProfileDialog(
                 modifier = Modifier
                     .widthIn(max = 360.dp)
                     .fillMaxWidth()
+                    .glassPanelArrival(reduced)
                     .shadow(
                         elevation = 22.dp,
                         shape = RoundedCornerShape(24.dp),
@@ -432,7 +439,7 @@ internal fun FriendProfileDialog(
                         onClick = onDismiss,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .size(36.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .background(ScreenLinkColors.SurfaceFloatingHigh)
                     ) {
@@ -603,6 +610,8 @@ private fun ProfileActionPill(
     danger: Boolean = false,
     onClick: () -> Unit
 ) {
+    val reduced = rememberReducedMotionEnabled()
+    val source = remember { MutableInteractionSource() }
     val bg = when {
         primary -> ScreenLinkColors.PrimarySolid
         danger -> ScreenLinkColors.DangerContainer
@@ -615,10 +624,11 @@ private fun ProfileActionPill(
     }
     Row(
         modifier = Modifier
-            .heightIn(min = 42.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = source, indication = LocalIndication.current, role = Role.Button, onClick = onClick)
+            .glassPress(source, reduced)
             .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -931,6 +941,7 @@ private fun GalleryMediaTile(
     onRequestMissing: () -> Unit
 ) {
     val tile = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val reduced = rememberReducedMotionEnabled()
     val localFile = remember(media.localPath) {
         media.localPath?.let { File(it) }?.takeIf { it.isFile }
     }
@@ -997,12 +1008,7 @@ private fun GalleryMediaTile(
                         modifier = Modifier.size(30.dp)
                     )
                 } else {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        trackColor = Color.White.copy(alpha = 0.24f),
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(30.dp)
-                    )
+                    GlassPendingGlyph(Color.White, reduced, Modifier.size(30.dp))
                 }
             }
         } else if (isMissing) {
@@ -1076,6 +1082,7 @@ private fun GalleryAudioRow(
     onTogglePlay: (File) -> Unit,
     onRequestMissing: () -> Unit
 ) {
+    val reduced = rememberReducedMotionEnabled()
     val localFile = remember(messageId, media.localPath) {
         media.localPath?.let { File(it) }?.takeIf { it.isFile }
     }
@@ -1125,11 +1132,7 @@ private fun GalleryAudioRow(
         ) {
             when {
                 isTransferring -> {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    GlassPendingGlyph(Color.White, reduced, Modifier.size(22.dp))
                 }
                 isMissing -> {
                     Icon(
@@ -1140,12 +1143,14 @@ private fun GalleryAudioRow(
                     )
                 }
                 else -> {
+                    GlassGlyph(isPlaying, reduced, Modifier.size(20.dp)) { playing ->
                     Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (isPlaying) "Pausar" else "Reproduzir",
+                        imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (playing) "Pausar" else "Reproduzir",
                         tint = ScreenLinkColors.PrimarySolidText,
                         modifier = Modifier.size(22.dp)
                     )
+                    }
                 }
             }
         }

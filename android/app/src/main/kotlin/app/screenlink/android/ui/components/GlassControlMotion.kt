@@ -2,6 +2,11 @@ package app.screenlink.android.ui.components
 
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.material3.BottomSheetDefaults
@@ -114,4 +119,54 @@ internal fun GlassSheetHandle() {
         scaleX = 0.68f + 0.32f * p
         scaleY = 1.18f - 0.18f * p
     }, color = ScreenLinkColors.TextSecondary)
+}
+
+// Materialize only a small glyph, while the parent owns the clickable and state description.
+@Composable
+internal fun <T> GlassGlyph(
+    value: T,
+    reduced: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable (T) -> Unit
+) {
+    if (reduced) {
+        Box(modifier) { content(value) }
+    } else {
+        AnimatedContent(
+            targetState = value,
+            modifier = modifier,
+            transitionSpec = {
+                ContentTransform(glassMaterializeIn(false), ExitTransition.None, sizeTransform = null)
+            },
+            label = "glassGlyph"
+        ) { state -> content(state) }
+    }
+}
+
+// For bounded dialogs/sheets that have no source shape to morph from. No crossfade of
+// entire scroll trees and no delayed focus: the system owns window/semantic lifecycle.
+@Composable
+internal fun Modifier.glassPanelArrival(reduced: Boolean): Modifier {
+    val arrival = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(reduced) {
+        if (reduced) arrival.snapTo(1f)
+        else arrival.animateTo(1f, spring(dampingRatio = 0.9f, stiffness = 570f))
+    }
+    if (reduced) return this
+    return graphicsLayer {
+        val p = arrival.value.coerceIn(0f, 1f)
+        scaleX = 0.976f + 0.024f * p
+        scaleY = scaleX
+        translationY = (1f - p) * 7.dp.toPx()
+    }
+}
+
+@Composable
+internal fun GlassPendingGlyph(
+    color: androidx.compose.ui.graphics.Color,
+    reduced: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (reduced) Icon(Icons.Rounded.Schedule, contentDescription = null, tint = color, modifier = modifier)
+    else CircularProgressIndicator(modifier = modifier, strokeWidth = 2.dp, color = color)
 }

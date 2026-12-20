@@ -8,6 +8,15 @@ import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import app.screenlink.android.ui.components.GlassGlyph
+import app.screenlink.android.ui.components.GlassPendingGlyph
+import app.screenlink.android.ui.components.glassPanelArrival
+import app.screenlink.android.ui.components.glassPress
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import app.screenlink.android.ui.components.glassMaterializeIn
 import app.screenlink.android.ui.components.glassMaterializeOut
 import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
@@ -893,7 +902,9 @@ fun SettingsScreen(
                 true
             )
         }
+        val reduced = rememberReducedMotionEnabled()
         AlertDialog(
+            modifier = Modifier.glassPanelArrival(reduced),
             onDismissRequest = { confirmAction = null },
             containerColor = ScreenLinkColors.SurfaceElevated,
             titleContentColor = ScreenLinkColors.TextPrimary,
@@ -932,13 +943,9 @@ private data class QuadText(val title: String, val body: String, val confirmLabe
 
 @Composable
 internal fun SettingsManualBitrateVisibility(visible: Boolean, content: @Composable () -> Unit) {
-    val opacity = remember { Animatable(if (visible) 1f else 0f) }
-    LaunchedEffect(visible) {
-        if (visible) opacity.animateTo(1f, tween(120, easing = FastOutSlowInEasing))
-        else opacity.snapTo(0f)
-    }
-    // Commit layout and remove the hidden slider immediately. Only the reveal fades.
-    if (visible) Box(Modifier.graphicsLayer { alpha = opacity.value }) { content() }
+    val reduced = rememberReducedMotionEnabled()
+    // Commit layout and remove the hidden slider immediately. Only half a card, not the page, moves.
+    if (visible) Box(Modifier.glassPanelArrival(reduced)) { content() }
 }
 
 private data class StorageUsageFractions(
@@ -973,10 +980,11 @@ internal fun SettingsStorageUsageBar(
     audioAccentColor: Color,
     modifier: Modifier = Modifier
 ) {
+    val reduced = rememberReducedMotionEnabled()
     val fractions = animateValueAsState(
         targetValue = StorageUsageFractions.from(stats),
         typeConverter = StorageUsageFractions.VectorConverter,
-        animationSpec = tween(260, easing = FastOutSlowInEasing),
+        animationSpec = if (reduced) snap() else tween(220, easing = FastOutSlowInEasing),
         label = "storageUsage"
     )
     Canvas(
@@ -1287,6 +1295,7 @@ internal fun AppUpdatesSectionCard(
     onCheckForUpdate: () -> Unit,
     onDownloadUpdate: () -> Unit
 ) {
+    val reduced = rememberReducedMotionEnabled()
     val available = updateState.available.takeIf { !updateState.checking && !updateState.updateOfferUnverified }
     val hasDownloadedFile = remember(updateState.downloadedFilePath) {
         val path = updateState.downloadedFilePath
@@ -1308,7 +1317,8 @@ internal fun AppUpdatesSectionCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            if (available != null) {
+            androidx.compose.animation.AnimatedVisibility(visible = available != null,
+                enter = glassMaterializeIn(reduced), exit = androidx.compose.animation.ExitTransition.None) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
@@ -1316,7 +1326,7 @@ internal fun AppUpdatesSectionCard(
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = "v${available.version}",
+                        text = available?.version?.let { "v$it" }.orEmpty(),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         color = ScreenLinkColors.AccentGreen,
@@ -1343,21 +1353,16 @@ internal fun AppUpdatesSectionCard(
 
         if (updateState.downloading) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(ScreenLinkColors.SurfaceElevated)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(updateState.progress.coerceIn(0.02f, 1f))
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(ScreenLinkColors.PrimarySolid)
-                    )
-                }
+                val progress = updateState.progress.coerceIn(0f, 1f)
+                val visual = animateFloatAsState(progress, if (reduced) snap() else tween(130), label = "downloadPaint")
+                Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp))
+                    .background(ScreenLinkColors.SurfaceElevated)
+                    .semantics { progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f) }
+                    .drawBehind {
+                        val width = size.width * (if (reduced) progress else visual.value.coerceIn(0f, 1f))
+                        drawRoundRect(ScreenLinkColors.PrimarySolid, size = androidx.compose.ui.geometry.Size(width, size.height),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(size.height / 2f))
+                    })
                 Text(
                     text = "$percent%",
                     style = MaterialTheme.typography.labelSmall,
@@ -1383,11 +1388,7 @@ internal fun AppUpdatesSectionCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = ScreenLinkColors.TextPrimary
-                        )
+                        GlassPendingGlyph(ScreenLinkColors.TextPrimary, reduced, Modifier.size(14.dp))
                         Text(
                             text = "Baixando $percent%",
                             style = MaterialTheme.typography.labelMedium,
@@ -1439,23 +1440,15 @@ internal fun AppUpdatesSectionCard(
                                 indication = LocalIndication.current,
                                 onClick = onCheckForUpdate
                             )
+                            .glassPress(checkInteraction, reduced)
                             .padding(horizontal = 15.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (updateState.checking) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = ScreenLinkColors.TextPrimary
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = null,
-                                tint = ScreenLinkColors.TextPrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
+                        GlassGlyph(updateState.checking, reduced, Modifier.size(16.dp)) { checking ->
+                            if (checking) GlassPendingGlyph(ScreenLinkColors.TextPrimary, reduced, Modifier.size(16.dp))
+                            else Icon(Icons.Rounded.Refresh, contentDescription = null, tint = ScreenLinkColors.TextPrimary,
+                                modifier = Modifier.size(16.dp))
                         }
                         Text(
                             text = if (updateState.checking) "Verificando…" else "Verificar atualizações",
@@ -1521,12 +1514,15 @@ private fun InlineSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true
 ) {
+    val interactions = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .toggleable(
                 value = checked,
+                interactionSource = interactions,
+                indication = LocalIndication.current,
                 enabled = enabled,
                 role = Role.Switch,
                 onValueChange = onCheckedChange
@@ -1550,7 +1546,8 @@ private fun InlineSwitchRow(
         ScreenLinkSwitch(
             checked = checked,
             onCheckedChange = null,
-            enabled = enabled
+            enabled = enabled,
+            rowInteraction = interactions
         )
     }
 }
@@ -1565,6 +1562,7 @@ private fun CompactPillButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val reduced = rememberReducedMotionEnabled()
     val bgColor = when {
         filled -> ScreenLinkColors.PrimarySolid
         danger -> ScreenLinkColors.DangerContainer
@@ -1583,7 +1581,7 @@ private fun CompactPillButton(
             danger -> ScreenLinkColors.AccentRed.copy(alpha = 0.45f)
             else -> ScreenLinkColors.ControlBorder
         },
-        animationSpec = tween(160),
+        animationSpec = if (reduced) snap() else tween(160),
         label = "compactPillBorder"
     )
     val borderWidth by animateDpAsState(
@@ -1592,7 +1590,7 @@ private fun CompactPillButton(
             filled -> 0.dp
             else -> 1.dp
         },
-        animationSpec = tween(160),
+        animationSpec = if (reduced) snap() else tween(160),
         label = "compactPillBorderWidth"
     )
     Row(
@@ -1613,6 +1611,7 @@ private fun CompactPillButton(
                 indication = LocalIndication.current,
                 onClick = onClick
             )
+            .glassPress(interactionSource, reduced)
             .padding(horizontal = 15.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1644,6 +1643,7 @@ private fun MiniTextActionPill(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val reduced = rememberReducedMotionEnabled()
     val bgColor = when {
         !enabled -> ScreenLinkColors.SurfaceBar
         danger -> ScreenLinkColors.DangerContainer
@@ -1673,6 +1673,7 @@ private fun MiniTextActionPill(
                 indication = LocalIndication.current,
                 onClick = onClick
             )
+            .glassPress(interactionSource, reduced)
             .padding(horizontal = 13.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {

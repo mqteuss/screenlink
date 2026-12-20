@@ -170,6 +170,10 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.animation.core.Animatable
 import androidx.compose.ui.layout.LayoutCoordinates
+import app.screenlink.android.ui.components.GlassGlyph
+import app.screenlink.android.ui.components.GlassPendingGlyph
+import app.screenlink.android.ui.components.glassPress
+import app.screenlink.android.ui.components.glassPanelArrival
 import app.screenlink.android.ui.components.MediaMotionBounds
 import app.screenlink.android.ui.components.glassScreenBounds
 import app.screenlink.android.ui.components.mediaMotionPose
@@ -383,6 +387,8 @@ private sealed interface ChatListItem {
     ) : ChatListItem
 }
 
+private enum class ComposerActionGlyph { Mic, Send, Queued }
+
 private data class LightboxMedia(
     val media: MediaAttachment,
     val localFile: File,
@@ -448,7 +454,7 @@ fun DirectChatScreen(
     val reducedChatMotion = rememberReducedMotionEnabled()
     val inlineEnter = remember(reducedChatMotion) {
         // The Column changes height once; this opacity transition never interpolates list height.
-        if (reducedChatMotion) EnterTransition.None else fadeIn(tween(140))
+        glassMaterializeIn(reducedChatMotion)
     }
     val draftState = if (initialDraft != null) remember { mutableStateOf(initialDraft.text) }
         else rememberSaveable { mutableStateOf("") }
@@ -1905,99 +1911,70 @@ fun DirectChatScreen(
                                 )
                             }
 
-                            AnimatedContent(
-                                targetState = hasSendContent || sendingDraft,
-                                transitionSpec = {
-                                    ContentTransform(
-                                        targetContentEnter = if (reducedChatMotion) EnterTransition.None else
-                                            fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.78f),
-                                        initialContentExit = ExitTransition.None,
-                                        sizeTransform = null
-                                    )
+                            val showSend = hasSendContent || sendingDraft
+                            val sendEnabled = if (showSend) canSend else
+                                pendingVoice == null && !sendingVoice && !sendingDraft && !awaitingMediaPicker
+                            val sendInteraction = remember { MutableInteractionSource() }
+                            val sendFocused by sendInteraction.collectIsFocusedAsState()
+                            val showPending = showSend && sendingDraft
+                            val sendColor by animateColorAsState(
+                                targetValue = when {
+                                    showSend && canSend -> ScreenLinkColors.PrimarySolid
+                                    showSend -> ScreenLinkColors.Surface
+                                    else -> ScreenLinkColors.ControlGraphiteActive
                                 },
-                                label = "dmMicSendButton"
-                            ) { showSend ->
-                                if (showSend) {
-                                    val sendInteraction = remember { MutableInteractionSource() }
-                                    val sendFocused by sendInteraction.collectIsFocusedAsState()
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clip(CircleShape)
-                                            .background(if (canSend) ScreenLinkColors.PrimarySolid else ScreenLinkColors.Surface)
-                                            .then(
-                                                if (sendFocused) {
-                                                    Modifier.border(2.dp, ScreenLinkColors.AccentBlue, CircleShape)
-                                                } else {
-                                                    Modifier
-                                                }
-                                            )
-                                            .clickable(
-                                                role = Role.Button,
-                                                enabled = canSend,
-                                                interactionSource = sendInteraction,
-                                                indication = LocalIndication.current,
-                                                onClick = { triggerSend() }
-                                            )
-                                            .then(if (displayedMediaUris.isNotEmpty()) Modifier.testTag("dm-media-send") else Modifier)
-                                            .semantics {
-                                                contentDescription = when (displayedMediaUris.size) {
-                                                    0 -> "Enviar mensagem"
-                                                    1 -> "Enviar 1 anexo"
-                                                    else -> "Enviar ${displayedMediaUris.size} anexos"
-                                                }
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                                            contentDescription = null,
-                                            tint = if (canSend) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.TextSecondary,
-                                            modifier = Modifier.size(19.dp)
-                                        )
-                                    }
-                                } else {
-                                    val micInteraction = remember { MutableInteractionSource() }
-                                    val micFocused by micInteraction.collectIsFocusedAsState()
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clip(CircleShape)
-                                            .background(ScreenLinkColors.ControlGraphiteActive)
-                                            .border(
-                                                if (micFocused) 2.dp else 1.dp,
-                                                if (micFocused) ScreenLinkColors.FocusRing else ScreenLinkColors.ControlBorder,
-                                                CircleShape
-                                            )
-                                            .clickable(
-                                                role = Role.Button,
-                                                enabled = pendingVoice == null && !sendingVoice && !sendingDraft && !awaitingMediaPicker,
-                                                interactionSource = micInteraction,
-                                                indication = LocalIndication.current,
-                                                onClick = {
-                                                    val granted = ContextCompat.checkSelfPermission(
-                                                        context,
-                                                        Manifest.permission.RECORD_AUDIO
-                                                    ) == PackageManager.PERMISSION_GRANTED
-                                                    if (granted) {
-                                                        beginVoiceRecording()
-                                                    } else {
-                                                        recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                                    }
-                                                }
-                                            )
-                                            .semantics {
-                                                contentDescription = "Gravar mensagem de voz"
-                                                stateDescription = "Pronto para gravar"
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Mic,
-                                            contentDescription = null,
-                                            tint = ScreenLinkColors.IconPrimary,
-                                            modifier = Modifier.size(21.dp)
-                                        )
+                                animationSpec = if (reducedChatMotion) androidx.compose.animation.core.snap() else tween(140),
+                                label = "composerActionMaterial"
+                            )
+                            Box(
+                                modifier = Modifier.size(48.dp).clip(CircleShape)
+                                    .clickable(
+                                        role = Role.Button, enabled = sendEnabled, interactionSource = sendInteraction,
+                                        indication = LocalIndication.current,
+                                        onClick = {
+                                            if (showSend) triggerSend()
+                                            else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                                                == PackageManager.PERMISSION_GRANTED) beginVoiceRecording()
+                                            else recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    )
+                                    .then(if (showSend && displayedMediaUris.isNotEmpty()) Modifier.testTag("dm-media-send") else Modifier)
+                                    .semantics {
+                                        contentDescription = if (showSend) when (displayedMediaUris.size) {
+                                            0 -> "Enviar mensagem"
+                                            1 -> "Enviar 1 anexo"
+                                            else -> "Enviar ${displayedMediaUris.size} anexos"
+                                        } else "Gravar mensagem de voz"
+                                        if (showPending) stateDescription = "Preparando envio"
+                                        else if (!showSend) stateDescription = "Pronto para gravar"
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    Modifier.matchParentSize().glassPress(sendInteraction, reducedChatMotion)
+                                        .background(sendColor, CircleShape)
+                                        .then(if (sendFocused) Modifier.border(2.dp,
+                                            if (showSend && canSend) ScreenLinkColors.AccentBlue else ScreenLinkColors.FocusRing,
+                                            CircleShape) else if (!showSend) Modifier.border(1.dp, ScreenLinkColors.ControlBorder, CircleShape)
+                                        else Modifier),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    val glyph = if (showPending) ComposerActionGlyph.Queued else if (showSend)
+                                        ComposerActionGlyph.Send else ComposerActionGlyph.Mic
+                                    GlassGlyph(glyph, reducedChatMotion, Modifier.size(22.dp)) { state ->
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            when (state) {
+                                                ComposerActionGlyph.Queued -> GlassPendingGlyph(
+                                                    ScreenLinkColors.TextSecondary, reducedChatMotion, Modifier.size(19.dp))
+                                                ComposerActionGlyph.Send -> Icon(
+                                                    Icons.AutoMirrored.Rounded.Send, contentDescription = null,
+                                                    tint = if (canSend) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.TextSecondary,
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                                ComposerActionGlyph.Mic -> Icon(Icons.Rounded.Mic, contentDescription = null,
+                                                    tint = ScreenLinkColors.IconPrimary, modifier = Modifier.size(21.dp))
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2011,8 +1988,8 @@ fun DirectChatScreen(
     // Transient status notice pill (flat matte graphite)
     AnimatedVisibility(
         visible = statusNotice.isNotBlank() && overlayTarget == null && !menuExpanded,
-        enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
-        exit = fadeOut(tween(160)) + slideOutVertically(tween(180)) { it / 2 },
+        enter = glassMaterializeIn(reducedChatMotion),
+        exit = glassMaterializeOut(reducedChatMotion),
         modifier = Modifier
             .align(Alignment.BottomCenter)
             .imePadding()
@@ -2158,6 +2135,7 @@ fun DirectChatScreen(
 
     if (handlesScreenBack && confirmClearMediaOpen) {
         AlertDialog(
+            modifier = Modifier.glassPanelArrival(reducedChatMotion),
             onDismissRequest = { confirmClearMediaOpen = false },
             containerColor = ScreenLinkColors.SurfaceElevated,
             titleContentColor = ScreenLinkColors.TextPrimary,
@@ -2185,6 +2163,7 @@ fun DirectChatScreen(
 
     if (handlesScreenBack && confirmClearOpen) {
         AlertDialog(
+            modifier = Modifier.glassPanelArrival(reducedChatMotion),
             onDismissRequest = { confirmClearOpen = false },
             containerColor = ScreenLinkColors.SurfaceElevated,
             titleContentColor = ScreenLinkColors.TextPrimary,
@@ -3200,6 +3179,7 @@ private fun DirectChatMediaComposer(
     onRemove: (String) -> Unit,
     canRemove: Boolean
 ) {
+    val reduced = rememberReducedMotionEnabled()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -3225,16 +3205,18 @@ private fun DirectChatMediaComposer(
                             uri = Uri.parse(uri),
                             index = index,
                             canRemove = canRemove,
-                            onRemove = { onRemove(uri) }
+                            onRemove = { onRemove(uri) },
+                            modifier = if (reduced) Modifier else Modifier.animateItem()
                         )
                     }
                 }
             }
         }
         val status = if (processing) "$acceptedCount de ${mediaUris.size} na fila de envio" else notice
-        if (!status.isNullOrBlank()) {
+        androidx.compose.animation.AnimatedVisibility(visible = !status.isNullOrBlank(),
+            enter = glassMaterializeIn(reduced), exit = ExitTransition.None) {
             Text(
-                text = status,
+                text = status.orEmpty(),
                 style = MaterialTheme.typography.labelSmall,
                 color = ScreenLinkColors.TextSecondary,
                 modifier = Modifier
@@ -3248,8 +3230,10 @@ private fun DirectChatMediaComposer(
 private data class DirectMediaPreview(val bitmap: ImageBitmap?, val isVideo: Boolean)
 
 @Composable
-private fun DirectMediaThumbnail(uri: Uri, index: Int, canRemove: Boolean, onRemove: () -> Unit) {
+private fun DirectMediaThumbnail(uri: Uri, index: Int, canRemove: Boolean, onRemove: () -> Unit, modifier: Modifier = Modifier) {
     val context = LocalContext.current
+    val reduced = rememberReducedMotionEnabled()
+    val removeInteraction = remember { MutableInteractionSource() }
     val preview by produceState<DirectMediaPreview?>(null, uri) {
         value = withContext(directMediaThumbnailDispatcher) {
             val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
@@ -3288,7 +3272,7 @@ private fun DirectMediaThumbnail(uri: Uri, index: Int, canRemove: Boolean, onRem
         }
     }
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size(width = 62.dp, height = 54.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(ScreenLinkColors.SurfaceTertiary),
@@ -3316,10 +3300,12 @@ private fun DirectMediaThumbnail(uri: Uri, index: Int, canRemove: Boolean, onRem
         IconButton(
             onClick = onRemove,
             enabled = canRemove,
+            interactionSource = removeInteraction,
             modifier = Modifier.align(Alignment.TopEnd).size(48.dp).testTag("dm-media-remove-$index")
         ) {
             Box(
-                modifier = Modifier.size(24.dp).background(Color.Black.copy(alpha = 0.78f), CircleShape),
+                modifier = Modifier.size(24.dp).glassPress(removeInteraction, reduced)
+                    .background(Color.Black.copy(alpha = 0.78f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -3672,7 +3658,7 @@ private fun MediaLightboxDialog(
                                         translationY = pose.dy + offset.y * p
                                     }
                             )
-                        } ?: CircularProgressIndicator(color = Color.White)
+                        } ?: GlassPendingGlyph(Color.White, reduced, Modifier.size(24.dp))
                     }
                 }
             }
