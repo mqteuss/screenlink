@@ -60,16 +60,17 @@ class GlassEntryFlowTest {
             )
         } }
         val field = compose.onNodeWithText("Código ou link")
-        field.performScrollTo().performTextInput("!")
+        // The protocol deliberately excludes ambiguous digit 1.
+        field.performScrollTo().performTextInput("ABC123")
         compose.onNodeWithText("Entrar").performScrollTo().performClick()
-        compose.onNode(hasText("Cole um código (ex.: ABC123) ou link de sala válido.") and
+        compose.onNode(hasText("Cole um código (ex.: ABC234) ou link de sala válido.") and
             SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
             .performScrollTo().assertIsDisplayed()
         compose.runOnIdle { assertEquals(emptyList<String>(), entries) }
         field.performScrollTo().performTextClearance()
-        field.performTextInput("ABC123")
+        field.performTextInput("ABC234")
         compose.onNodeWithText("Entrar").performScrollTo().performClick()
-        compose.runOnIdle { assertEquals(listOf("ABC123"), entries) }
+        compose.runOnIdle { assertEquals(listOf("ABC234"), entries) }
     }
 
     @Test fun avatarSelectsWithStableSemanticsAndAdvancedAreaCloses() {

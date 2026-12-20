@@ -3752,7 +3752,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     fun joinRoom(rawEntry: String): Boolean {
         val entry = ScreenLinkProtocol.parseRoomEntry(rawEntry)
         if (entry == null) {
-            _uiState.update { it.copy(errorMessage = "Cole um código (ex.: ABC123) ou link de sala válido.") }
+            _uiState.update { it.copy(errorMessage = "Cole um código (ex.: ABC234) ou link de sala válido.") }
             return false
         }
         when (entry) {

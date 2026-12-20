@@ -260,7 +260,7 @@ fun LandingScreen(
             return
         }
         if (ScreenLinkProtocol.parseRoomEntry(trimmed) == null) {
-            joinLocalError = "Cole um código (ex.: ABC123) ou link de sala válido."
+            joinLocalError = "Cole um código (ex.: ABC234) ou link de sala válido."
             return
         }
         joinLocalError = ""
