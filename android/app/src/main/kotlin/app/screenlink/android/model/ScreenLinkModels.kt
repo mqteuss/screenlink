@@ -253,7 +253,9 @@ data class IncomingRoomInvite(
     val senderProfile: CloudProfile?,
     val roomId: String,
     val roomToken: String,
-    val joinCode: String
+    val joinCode: String,
+    val createdAtMs: Long = 0,
+    val expiresAtMs: Long = 0
 )
 
 enum class RoomInviteSendStatus { SENDING, SENT, RETRY }

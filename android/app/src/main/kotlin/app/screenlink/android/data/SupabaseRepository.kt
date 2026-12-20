@@ -311,7 +311,9 @@ class SupabaseRepository(context: Context) {
                 senderProfile = profiles[senderId],
                 roomId = roomId,
                 roomToken = roomToken,
-                joinCode = inv.str("join_code") ?: ""
+                joinCode = inv.str("join_code") ?: "",
+                createdAtMs = inv.str("created_at")?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: 0L,
+                expiresAtMs = inv.str("expires_at")?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: 0L
             )
         }
 

@@ -388,6 +388,8 @@ fun SettingsScreen(
                     )
 
                     // Section 3 — Áudio e chamadas
+                    SettingsSectionCard(title = "Notificações") { SocialAlertPreferences() }
+
                     val audio = state.audioSettings
                     SettingsSectionCard(title = "Áudio e chamadas") {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
