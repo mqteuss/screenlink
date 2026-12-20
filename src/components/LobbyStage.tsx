@@ -52,6 +52,7 @@ export const LobbyStage = memo(function LobbyStage({
 }: LobbyStageProps) {
   const [speedDialOpen, setSpeedDialOpen] = useState(false);
   const [joinModalOpen, setJoinModalOpen] = useState(false);
+  const [joinModalPresent, setJoinModalPresent] = useState(false);
   const joinInputRef = useRef<HTMLInputElement>(null);
   const joinModalRef = useRef<HTMLDivElement>(null);
   const fabWrapRef = useRef<HTMLDivElement>(null);
@@ -59,20 +60,43 @@ export const LobbyStage = memo(function LobbyStage({
   const fabMenuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const wasJoinModalOpenRef = useRef(false);
+  const joinAnimationRef = useRef<Animation | null>(null);
 
   useLayoutEffect(() => {
     const surface = joinModalRef.current;
-    if (!joinModalOpen || !surface || !surface.animate || motionReduced(surface)) return;
+    if (!surface) return;
+    if (motionReduced(surface) || !surface.animate) {
+      if (!joinModalOpen) setJoinModalPresent(false);
+      return;
+    }
     // The action has folded back into the + by this point; that surviving
     // button is the stable origin even if the menu was opened by keyboard.
+    // Compute both boxes at rest, but start an interrupted animation where it actually was.
+    const prior = joinAnimationRef.current;
+    const current = prior && prior.playState !== 'finished' ? getComputedStyle(surface) : null;
+    const fromCurrent = current ? { transform: current.transform, opacity: current.opacity } : undefined;
+    prior?.cancel();
     surface.dataset.sourceEntry = 'true';
-    const transform = sourceTransform(fabMainRef.current, surface);
-    if (!transform) { delete surface.dataset.sourceEntry; return; }
-    const animation = surface.animate([
-      { transform, opacity: .3 }, { transform: 'none', opacity: 1 }
-    ], { duration: 245, easing: 'cubic-bezier(.20,.80,.18,1)' });
+    const transform = sourceTransform(fabMainRef.current, surface) || 'translateY(8px) scale(.95)';
+    const small = { transform, opacity: .12 };
+    const full = { transform: 'none', opacity: 1 };
+    const animation = surface.animate(
+      [fromCurrent ?? (joinModalOpen ? small : full), joinModalOpen ? full : small],
+      {
+        duration: joinModalOpen ? 245 : 180,
+        easing: joinModalOpen ? 'cubic-bezier(.20,.80,.18,1)' : 'cubic-bezier(.55,.15,.82,.45)'
+      }
+    );
+    joinAnimationRef.current = animation;
+    const reduceToClosed = () => {
+      if (!joinModalOpen && joinAnimationRef.current === animation) setJoinModalPresent(false);
+    };
     const preference = matchMedia('(prefers-reduced-motion: reduce)');
-    const stopIfReduced = () => { if (motionReduced(surface)) animation.cancel(); };
+    const stopIfReduced = () => {
+      if (!motionReduced(surface)) return;
+      animation.cancel();
+      reduceToClosed();
+    };
     preference.addEventListener('change', stopIfReduced);
     const observer = new MutationObserver(stopIfReduced);
     const shell = surface.closest('.sl-shell');
@@ -80,9 +104,12 @@ export const LobbyStage = memo(function LobbyStage({
     const stopWatching = () => {
       preference.removeEventListener('change', stopIfReduced); observer.disconnect();
     };
-    animation.finished.then(stopWatching, stopWatching);
-    return () => { stopWatching(); animation.cancel(); delete surface.dataset.sourceEntry; };
-  }, [joinModalOpen]);
+    animation.finished.then(() => { stopWatching(); reduceToClosed(); }, stopWatching);
+    // Disjoint from the preference watcher so the next render can measure interrupted motion.
+    return stopWatching;
+  }, [joinModalOpen, joinModalPresent]);
+
+  useEffect(() => () => { joinAnimationRef.current?.cancel(); }, []);
 
   const restoreFocusToTrigger = () => {
     const saved = lastFocusedRef.current;
@@ -196,6 +223,7 @@ export const LobbyStage = memo(function LobbyStage({
     const isInsideSpeedDialMenu = Boolean(active && fabWrapRef.current?.contains(active));
     lastFocusedRef.current = isInsideSpeedDialMenu || !active ? fabMainRef.current : active;
     setSpeedDialOpen(false);
+    setJoinModalPresent(true);
     setJoinModalOpen(true);
   };
 
@@ -314,9 +342,12 @@ export const LobbyStage = memo(function LobbyStage({
       </div>
 
       {/* Centered Minimalist Join Modal */}
-      {joinModalOpen && (
+      {joinModalPresent && (
         <div
           className="sl-join-modal-backdrop"
+          data-expanded={joinModalOpen}
+          inert={!joinModalOpen}
+          aria-hidden={!joinModalOpen}
           role="dialog"
           aria-modal="true"
           aria-label="Entrar com código ou link"
@@ -362,7 +393,7 @@ export const LobbyStage = memo(function LobbyStage({
                 </button>
               </div>
               <p id="join-room-error" className="t-error-msg" role="alert" aria-live="assertive">
-                {joinEntryError ? invalidEntryMessage : ''}
+                {joinEntryError && <span className="sl-shell-alert-copy" key={invalidEntryMessage}>{invalidEntryMessage}</span>}
               </p>
             </form>
           </div>

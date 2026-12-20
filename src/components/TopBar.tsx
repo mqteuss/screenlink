@@ -2,6 +2,8 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { Avatar } from './Avatar';
 import { BrandMark, Icon, MotionIcon } from './Icons';
 import { MotionText } from './UiControls';
+import { SelectionInk } from './SelectionInk';
+import '../liquid-shell-motion.css';
 
 function useCompactDesktop() {
   const [compact, setCompact] = useState(() => {
@@ -135,6 +137,7 @@ export const TopBar = memo(function TopBar({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || document.activeElement?.closest('[aria-modal="true"]')) return;
       if (event.key === 'Escape') {
         if (inviteOpen) {
           event.preventDefault();
@@ -149,7 +152,8 @@ export const TopBar = memo(function TopBar({
           return;
         }
       }
-      if (inviteOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      if (inviteOpen && inviteWrapRef.current?.contains(document.activeElement) &&
+          (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
         const items = inviteItemRefs.current.filter(
           (item): item is HTMLButtonElement => Boolean(item && !item.disabled)
         );
@@ -232,53 +236,54 @@ export const TopBar = memo(function TopBar({
                   aria-controls="topbar-invite-menu"
                 >
                   <MotionIcon active={inviteCopied} activeIcon="check" inactiveIcon="link" />
-                  <span>{inviteCopied ? 'Copiado' : 'Convidar'}</span>
+                  <MotionText value={inviteCopied ? 'Copiado' : 'Convidar'} enabled={animationsEnabled} />
                 </button>
-                {inviteOpen && (
-                  <div
-                    id="topbar-invite-menu"
-                    className="topbar-invite-menu"
-                    role="menu"
-                    aria-label="Opções de convite"
+                <div
+                  id="topbar-invite-menu"
+                  className="topbar-invite-menu sl-glass-popover"
+                  data-expanded={inviteOpen}
+                  inert={!inviteOpen}
+                  aria-hidden={!inviteOpen}
+                  role="menu"
+                  aria-label="Opções de convite"
+                >
+                  <button
+                    ref={el => { inviteItemRefs.current[0] = el; }}
+                    type="button"
+                    role="menuitem"
+                    className={`topbar-menu-item ${copied === 'code' ? 'is-copied' : ''}`}
+                    disabled={!hasJoinCode}
+                    onClick={() => onCopy('code')}
                   >
-                    <button
-                      ref={el => { inviteItemRefs.current[0] = el; }}
-                      type="button"
-                      role="menuitem"
-                      className={`topbar-menu-item ${copied === 'code' ? 'is-copied' : ''}`}
-                      disabled={!hasJoinCode}
-                      onClick={() => onCopy('code')}
-                    >
-                      <MotionIcon active={copied === 'code'} activeIcon="check" inactiveIcon="copy" />
-                      <span>{copied === 'code' ? 'Código copiado' : 'Copiar código'}</span>
-                      <strong className="topbar-menu-code">{roomLabel}</strong>
-                    </button>
-                    <button
-                      ref={el => { inviteItemRefs.current[1] = el; }}
-                      type="button"
-                      role="menuitem"
-                      className={`topbar-menu-item ${copied === 'link' ? 'is-copied' : ''}`}
-                      onClick={() => onCopy('link')}
-                    >
-                      <MotionIcon active={copied === 'link'} activeIcon="check" inactiveIcon="link" />
-                      <span>{copied === 'link' ? 'Link copiado' : 'Copiar link'}</span>
-                    </button>
-                    <button
-                      ref={el => { inviteItemRefs.current[2] = el; }}
-                      type="button"
-                      role="menuitem"
-                      className="topbar-menu-item"
-                      disabled={!hasInviteToken}
-                      onClick={() => {
-                        setInviteOpen(false);
-                        onOpenQr();
-                      }}
-                    >
-                      <Icon name="qr" />
-                      <span>QR Code</span>
-                    </button>
-                  </div>
-                )}
+                    <MotionIcon active={copied === 'code'} activeIcon="check" inactiveIcon="copy" />
+                    <span>{copied === 'code' ? 'Código copiado' : 'Copiar código'}</span>
+                    <strong className="topbar-menu-code">{roomLabel}</strong>
+                  </button>
+                  <button
+                    ref={el => { inviteItemRefs.current[1] = el; }}
+                    type="button"
+                    role="menuitem"
+                    className={`topbar-menu-item ${copied === 'link' ? 'is-copied' : ''}`}
+                    onClick={() => onCopy('link')}
+                  >
+                    <MotionIcon active={copied === 'link'} activeIcon="check" inactiveIcon="link" />
+                    <span>{copied === 'link' ? 'Link copiado' : 'Copiar link'}</span>
+                  </button>
+                  <button
+                    ref={el => { inviteItemRefs.current[2] = el; }}
+                    type="button"
+                    role="menuitem"
+                    className="topbar-menu-item"
+                    disabled={!hasInviteToken}
+                    onClick={() => {
+                      setInviteOpen(false);
+                      onOpenQr();
+                    }}
+                  >
+                    <Icon name="qr" />
+                    <span>QR Code</span>
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="topbar-room-group">
@@ -353,38 +358,39 @@ export const TopBar = memo(function TopBar({
                 <i aria-hidden="true" />
                 <MotionText value={connectionStatusLabel} enabled={animationsEnabled} />
               </button>
-              {connectionOpen && (
-                <div
-                  id="topbar-connection-popover"
-                  className="topbar-connection-popover"
-                  role="region"
-                  aria-label="Detalhes da conexão"
-                >
-                  <div className="topbar-connection-popover-head">
-                    <i className={`room-status-dot room-status-${connectionQuality}`} aria-hidden="true" />
-                    <strong>{connectionHeaderStatus}</strong>
-                  </div>
-                  <dl className="topbar-connection-rows">
-                    <div>
-                      <dt>Latência</dt>
-                      <dd>{mediaLatency === null ? 'Aguardando' : `${latencyLabel} ms`}</dd>
-                    </div>
-                    <div>
-                      <dt>Perda</dt>
-                      <dd>{mediaLatency === null ? '—' : packetLossLabel}</dd>
-                    </div>
-                    <div>
-                      <dt>Pares P2P</dt>
-                      <dd>{connectedPeerCount}</dd>
-                    </div>
-                    <div>
-                      <dt>Rota</dt>
-                      <dd>{turnAvailable ? 'Relay disponível' : 'P2P direto'}</dd>
-                    </div>
-                  </dl>
-                  {connectionNote && <p className="topbar-connection-note">{connectionNote}</p>}
+              <div
+                id="topbar-connection-popover"
+                className="topbar-connection-popover sl-glass-popover"
+                data-expanded={connectionOpen}
+                inert={!connectionOpen}
+                aria-hidden={!connectionOpen}
+                role="region"
+                aria-label="Detalhes da conexão"
+              >
+                <div className="topbar-connection-popover-head">
+                  <i className={`room-status-dot room-status-${connectionQuality}`} aria-hidden="true" />
+                  <strong>{connectionHeaderStatus}</strong>
                 </div>
-              )}
+                <dl className="topbar-connection-rows">
+                  <div>
+                    <dt>Latência</dt>
+                    <dd>{mediaLatency === null ? 'Aguardando' : `${latencyLabel} ms`}</dd>
+                  </div>
+                  <div>
+                    <dt>Perda</dt>
+                    <dd>{mediaLatency === null ? '—' : packetLossLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>Pares P2P</dt>
+                    <dd>{connectedPeerCount}</dd>
+                  </div>
+                  <div>
+                    <dt>Rota</dt>
+                    <dd>{turnAvailable ? 'Relay disponível' : 'P2P direto'}</dd>
+                  </div>
+                </dl>
+                {connectionNote && <p className="topbar-connection-note">{connectionNote}</p>}
+              </div>
             </div>
           </div>
         )}
@@ -392,7 +398,8 @@ export const TopBar = memo(function TopBar({
 
       <div className="topbar-right">
         {!phone && (
-          <nav className="topbar-nav" aria-label="Painéis laterais">
+          <nav className="topbar-nav sl-glass-selection" aria-label="Painéis laterais">
+            <SelectionInk selection={drawerTab ?? ''} selector='[aria-pressed="true"]' />
             {inCall && (
               <>
                 <button
