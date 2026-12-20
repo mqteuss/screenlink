@@ -1610,7 +1610,7 @@ fun DirectChatScreen(
             }
 
             val showReturn = hasNewerMessages || showScrollToBottom
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = showReturn,
                 enter = glassMaterializeIn(reducedChatMotion), exit = glassMaterializeOut(reducedChatMotion),
                 modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 12.dp)
