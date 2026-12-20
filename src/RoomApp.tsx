@@ -1649,39 +1649,6 @@ export default function RoomApp() {
     });
   }, []);
   useEffect(() => {
-    if (!desktopDisplayPickerOpen) return;
-    const dialog = desktopDisplayDialogRef.current;
-    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusFrame = window.requestAnimationFrame(() => {
-      dialog?.querySelector<HTMLElement>('.desktop-display-source')?.focus({ preventScroll: true });
-    });
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        void window.screenLinkDesktop?.cancelDisplayPicker?.();
-        return;
-      }
-      if (event.key !== 'Tab' || !dialog) return;
-      const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex]:not([tabindex="-1"])')];
-      if (!focusable.length) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.cancelAnimationFrame(focusFrame);
-      document.removeEventListener('keydown', onKeyDown);
-      previouslyFocused?.focus({ preventScroll: true });
-    };
-  }, [desktopDisplayPickerOpen]);
-  useEffect(() => {
     setFocusedScreenId(current => {
       if (!current) return null;
       const activeShares = Object.values(participants).filter(participant => participant.connected && participant.sharing);
@@ -6242,6 +6209,46 @@ export default function RoomApp() {
   const settingsPresence = useMotionPresence(settingsOpen, '--modal-close-dur', 150, animationsEnabled);
   const qrPresence = useMotionPresence(!phone && qrOpen, '--modal-close-dur', 150, animationsEnabled);
   const desktopDisplayPickerPresence = useMotionPresence(desktopDisplayPickerOpen, '--modal-close-dur', 150, animationsEnabled);
+  // The animated host mounts after open flips; capture the dialog only once it exists.
+  useEffect(() => {
+    if (!desktopDisplayPickerOpen || !desktopDisplayPickerPresence.present) return;
+    const dialog = desktopDisplayDialogRef.current;
+    if (!dialog) return;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusFrame = window.requestAnimationFrame(() => {
+      const first = dialog.querySelector<HTMLElement>('.desktop-display-source:not(:disabled)')
+        ?? dialog.querySelector<HTMLElement>('button:not(:disabled)');
+      first?.focus({ preventScroll: true });
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        void window.screenLinkDesktop?.cancelDisplayPicker?.();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!dialog.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(focusFrame);
+      document.removeEventListener('keydown', onKeyDown);
+      previouslyFocused?.focus({ preventScroll: true });
+    };
+  }, [desktopDisplayPickerOpen, desktopDisplayPickerPresence.present]);
   const onboardingPresence = useMotionPresence(onboardingOpen, '--modal-close-dur', 150, animationsEnabled);
   const updatePresence = useMotionPresence(updateNoticeVisible, '--toast-close', 250, animationsEnabled);
   const callErrorPresence = useMotionPresence(callErrorVisible, '--toast-close', 250, animationsEnabled);
