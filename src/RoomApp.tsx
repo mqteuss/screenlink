@@ -2,7 +2,7 @@ import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, u
 import { appIsForeground, claimIncomingAlert, clearSystemAlerts, freshIncoming, freshInvite, showSystemAlert, type IncomingAlertKind } from './incomingAlerts';
 import { playInterfaceSound as playCallSound, setInterfaceSoundOutputDevice, unlockInterfaceSounds, type InterfaceSoundName } from './callSounds';
 import type { NoiseSuppressorPipeline } from './audioNoiseSuppression';
-import { canStartRoom, isConfirmedInviteJoin, isTerminalRoomFailure, RoomConnectionWindow, type IncomingInviteJoin } from './roomConnectionPolicy';
+import { canStartRoom, isConfirmedInviteJoin, isTerminalRoomFailure, RoomConnectionWindow, type IncomingInviteJoin, isCurrentPeerAnswer, shouldWaitForPeerAnswer, PEER_OFFER_ANSWER_MS } from './roomConnectionPolicy';
 import { createPrivateRoom, parseInvite, signalUrl, type IceServerConfig, type Invite, type RoomParticipant, type RoomProfile, type SessionDescription } from './protocol';
 import { loadStoredProfile, prepareAvatar, saveStoredProfile, type DesktopDisplaySource, type DesktopUpdateState } from './profileStore';
 import { BrandMark, Icon, MotionIcon } from './components/Icons';
@@ -192,13 +192,16 @@ type PeerRecord = {
   recoveryTimer: number | null;
   syncMediaTimer: number | null;
   recoveryAttempts: number;
+  recoveryExhausted: boolean;
+  offerTimer: number | null;
+  offerSentAt: number | null;
+  offerSocket: WebSocket | null;
+  signalWork: Promise<void>;
   networkLevel: number;
   poorNetworkSamples: number;
   healthyNetworkSamples: number;
   lastNetworkSnapshot: PeerNetworkSnapshot | null;
   configuredPeerCount: number;
-  makingOffer: boolean;
-  ignoreOffer: boolean;
   polite: boolean;
 };
 
@@ -239,6 +242,8 @@ const CHAT_LIMIT = 160;
 const CHAT_CHANNEL_PAYLOAD_LIMIT = 64_000;
 const CHAT_HISTORY_PAYLOAD_LIMIT = 48_000;
 const CHAT_BUFFER_LIMIT = 512_000;
+const MAX_PEER_ICE_RESTARTS = 3;
+const PEER_RECOVERY_EXHAUSTED = 'A conexão P2P não foi retomada. Tente reconectar sem sair da sala.';
 const CHAT_RETRY_INTERVAL_MS = 1_750;
 const CHAT_FAILURE_TIMEOUT_MS = 12_000;
 
@@ -1472,6 +1477,7 @@ export default function RoomApp() {
   const socketRef = useRef<WebSocket | null>(null);
   const iceServersRef = useRef<IceServerConfig[]>([]);
   const peersRef = useRef(new Map<string, PeerRecord>());
+  const readySignalSocketRef = useRef<WebSocket | null>(null);
   const localMicrophoneStreamRef = useRef<MediaStream | null>(null);
   const localMicrophoneTrackRef = useRef<MediaStreamTrack | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
@@ -2235,6 +2241,7 @@ export default function RoomApp() {
     failedScreenVideoPeersRef.current.delete(peerId);
     failedScreenAudioPeersRef.current.delete(peerId);
     if (record.recoveryTimer !== null) window.clearTimeout(record.recoveryTimer);
+    if (record.offerTimer !== null) window.clearTimeout(record.offerTimer);
     if (record.syncMediaTimer !== null) window.clearTimeout(record.syncMediaTimer);
     record.syncMediaTimer = null;
     record.chatChannel?.close();
@@ -2277,27 +2284,87 @@ export default function RoomApp() {
     setError('O navegador bloqueou o áudio automático. Clique em Áudio para ouvir a chamada.');
   }, []);
 
-  const restartPeerIce = useCallback(async (record: PeerRecord) => {
-    if (record.makingOffer || record.pc.connectionState === 'closed' || record.pc.signalingState !== 'stable') return;
+  const isCurrentPeer = useCallback((record: PeerRecord) =>
+    peersRef.current.get(record.id) === record && !!sessionRef.current &&
+    hasJoinedRoomRef.current && !endingCallRef.current && record.pc.signalingState !== 'closed', []);
+
+  const readySocket = useCallback(() => {
     const socket = socketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
-    record.makingOffer = true;
-    record.recoveryAttempts += 1;
-    try {
-      record.pc.restartIce();
-      const offer = await record.pc.createOffer({ iceRestart: true });
-      await setEnhancedLocalDescription(record.pc, offer);
-      send(socket, { type: 'peer-signal', targetId: record.id, kind: 'offer', sdp: record.pc.localDescription ?? offer });
-    } catch {
-      if (record.recoveryAttempts >= 2 && socketRef.current?.readyState === WebSocket.OPEN) {
-        socketRef.current.close(4101, 'Recreate peer connection');
-      }
-    } finally {
-      record.makingOffer = false;
-    }
+    return socket === readySignalSocketRef.current && socket?.readyState === WebSocket.OPEN ? socket : null;
   }, []);
 
+  const clearPeerOffer = useCallback((record: PeerRecord) => {
+    if (record.offerTimer !== null) window.clearTimeout(record.offerTimer);
+    record.offerTimer = null;
+    record.offerSentAt = null;
+    record.offerSocket = null;
+  }, []);
+
+  const withPeerSignal = useCallback((record: PeerRecord, work: () => Promise<void>) => {
+    // Only the same remote's SDP operations are serialized; other peers/media keep running.
+    const next = record.signalWork.then(() => isCurrentPeer(record) ? work() : undefined);
+    record.signalWork = next.catch(() => undefined);
+    return next;
+  }, [isCurrentPeer]);
+
+  const requestPeerOffer = useCallback(function requestOffer(record: PeerRecord, restart: boolean): Promise<void> {
+    const socket = readySocket();
+    if (!socket || !isCurrentPeer(record)) return Promise.resolve();
+    const current = () => isCurrentPeer(record) && readySocket() === socket;
+    return withPeerSignal(record, async () => {
+      if (!current()) return;
+      if (restart && record.recoveryAttempts >= MAX_PEER_ICE_RESTARTS) {
+        if (record.pc.connectionState !== 'connected' && !record.recoveryExhausted) {
+          record.recoveryExhausted = true;
+          setError(PEER_RECOVERY_EXHAUSTED);
+        }
+        return;
+      }
+      const pc = record.pc;
+      if (pc.signalingState === 'have-local-offer') {
+        // A new socket cannot receive the previous socket's lost answer. On the same
+        // socket let a live offer complete instead of rolling it back on roster updates.
+        if (shouldWaitForPeerAnswer(record.offerSocket, socket, record.offerSentAt, performance.now())) return;
+        await pc.setLocalDescription({ type: 'rollback' });
+        clearPeerOffer(record);
+      }
+      if (!current() || pc.signalingState !== 'stable') return;
+      if (!pc.getTransceivers().length) {
+        const call = pc.addTransceiver(localMicrophoneTrackRef.current ?? 'audio', { direction: 'sendrecv' });
+        const video = pc.addTransceiver(localScreenStreamRef.current?.getVideoTracks()[0] ?? 'video', { direction: 'sendrecv' });
+        const audio = pc.addTransceiver(localScreenStreamRef.current?.getAudioTracks()[0] ?? 'audio', { direction: 'sendrecv' });
+        preferScreenVideoCodecs(video);
+        record.callAudioSender = call.sender;
+        record.callAudioReceiver = call.receiver;
+        record.screenVideoSender = video.sender;
+        record.screenVideoReceiver = video.receiver;
+        record.screenAudioSender = audio.sender;
+        record.screenAudioReceiver = audio.receiver;
+      }
+      if (!record.chatChannel) attachChatChannel(record, pc.createDataChannel('room-chat', { ordered: true }));
+      if (restart) record.recoveryAttempts += 1;
+      const offer = await pc.createOffer(restart ? { iceRestart: true } : undefined);
+      if (!current()) return;
+      await setEnhancedLocalDescription(pc, offer);
+      if (!current() || !send(socket, {
+        type: 'peer-signal', targetId: record.id, kind: 'offer', sdp: pc.localDescription ?? offer
+      })) {
+        if (isCurrentPeer(record) && pc.localDescription?.type === 'offer') await pc.setLocalDescription({ type: 'rollback' });
+        return;
+      }
+      record.offerSocket = socket;
+      record.offerSentAt = performance.now();
+      record.offerTimer = window.setTimeout(() => {
+        record.offerTimer = null;
+        if (isCurrentPeer(record) && record.offerSocket === socket && readySocket() === socket) {
+          void requestOffer(record, true).catch(() => undefined);
+        }
+      }, PEER_OFFER_ANSWER_MS + 25);
+    });
+  }, [attachChatChannel, clearPeerOffer, isCurrentPeer, readySocket, withPeerSignal]);
+
   const syncPeerMedia = useCallback(async (record: PeerRecord) => {
+    if (!isCurrentPeer(record)) return;
     if (record.syncMediaTimer !== null) {
       window.clearTimeout(record.syncMediaTimer);
       record.syncMediaTimer = null;
@@ -2337,8 +2404,10 @@ export default function RoomApp() {
       replaceTrackIfChanged(screenVideo.sender, desiredScreenVideoTrack, failedScreenVideoPeersRef.current),
       replaceTrackIfChanged(screenAudio.sender, desiredScreenAudioTrack, failedScreenAudioPeersRef.current)
     ]);
+    if (!isCurrentPeer(record)) return;
     if (sharingRef.current) refreshScreenDeliveryState();
     await configureScreenAudioSender(screenAudio.sender);
+    if (!isCurrentPeer(record)) return;
     const activeResolution = automaticQualityRef.current ? 720 : resolutionRef.current;
     const activeFps = automaticQualityRef.current ? 30 : fpsRef.current;
     const activePeers = [...peersRef.current.values()].filter(peer => peer.pc.connectionState !== 'closed' && peer.pc.connectionState !== 'failed');
@@ -2350,6 +2419,7 @@ export default function RoomApp() {
       await configureScreenSender(peer.screenVideoSender, activeResolution, activeFps, adaptiveBitrateRef.current, bitrateMbpsRef.current, peerCount, adaptiveBitrateRef.current ? peer.networkLevel : 0);
       peer.configuredPeerCount = peerCount;
     }));
+    if (!isCurrentPeer(record)) return;
     const callTrack = call.receiver.track;
     if (!record.callAudio || !(record.callAudio.srcObject instanceof MediaStream) || record.callAudio.srcObject.getAudioTracks()[0]?.id !== callTrack.id) {
       record.callAudio?.remove();
@@ -2386,19 +2456,19 @@ export default function RoomApp() {
     screenVideoTrack.onunmute = () => setPeerVersion(version => version + 1);
     screenVideoTrack.onmute = () => setPeerVersion(version => version + 1);
     setPeerVersion(version => version + 1);
-  }, [markPlaybackBlocked, refreshScreenDeliveryState]);
+  }, [isCurrentPeer, markPlaybackBlocked, refreshScreenDeliveryState]);
 
   const scheduleSyncPeerMedia = useCallback((record: PeerRecord) => {
     if (record.syncMediaTimer !== null) return;
     record.syncMediaTimer = window.setTimeout(() => {
       record.syncMediaTimer = null;
-      void syncPeerMedia(record);
+      void syncPeerMedia(record).catch(() => undefined);
     }, 0);
   }, [syncPeerMedia]);
 
-  const createPeer = useCallback(async (peerId: string, initiator: boolean) => {
+  const createPeer = useCallback((peerId: string) => {
     const existing = peersRef.current.get(peerId);
-    if (existing && existing.pc.connectionState !== 'closed' && existing.pc.connectionState !== 'failed') return existing;
+    if (existing && existing.pc.connectionState !== 'closed') return existing;
     if (existing) destroyPeer(peerId);
     const pc = new RTCPeerConnection({ iceServers: iceServersRef.current as RTCIceServer[], bundlePolicy: 'max-bundle', iceCandidatePoolSize: 2 });
     const record: PeerRecord = {
@@ -2418,18 +2488,21 @@ export default function RoomApp() {
       recoveryTimer: null,
       syncMediaTimer: null,
       recoveryAttempts: 0,
+      recoveryExhausted: false,
+      offerTimer: null,
+      offerSentAt: null,
+      offerSocket: null,
+      signalWork: Promise.resolve(),
       networkLevel: 0,
       poorNetworkSamples: 0,
       healthyNetworkSamples: 0,
       lastNetworkSnapshot: null,
       configuredPeerCount: 0,
-      makingOffer: false,
-      ignoreOffer: false,
       polite: selfIdRef.current.localeCompare(peerId) > 0
     };
     peersRef.current.set(peerId, record);
     pc.onicecandidate = event => {
-      if (event.candidate) send(socketRef.current, { type: 'peer-signal', targetId: peerId, kind: 'ice-candidate', candidate: event.candidate.toJSON() });
+      if (event.candidate && isCurrentPeer(record)) send(readySocket(), { type: 'peer-signal', targetId: peerId, kind: 'ice-candidate', candidate: event.candidate.toJSON() });
     };
     pc.ontrack = () => { scheduleSyncPeerMedia(record); };
     pc.ondatachannel = event => { if (event.channel.label === 'room-chat') attachChatChannel(record, event.channel); };
@@ -2438,6 +2511,8 @@ export default function RoomApp() {
         if (record.recoveryTimer !== null) window.clearTimeout(record.recoveryTimer);
         record.recoveryTimer = null;
         record.recoveryAttempts = 0;
+        record.recoveryExhausted = false;
+        setError(error => error === PEER_RECOVERY_EXHAUSTED || error === 'O outro participante está temporariamente offline.' ? '' : error);
       } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
         if (record.recoveryTimer !== null) window.clearTimeout(record.recoveryTimer);
         const preferredInitiator = selfIdRef.current.localeCompare(peerId) < 0;
@@ -2446,7 +2521,7 @@ export default function RoomApp() {
           : (preferredInitiator ? 2_200 : 4_200);
         record.recoveryTimer = window.setTimeout(() => {
           record.recoveryTimer = null;
-          void restartPeerIce(record);
+          void requestPeerOffer(record, true).catch(() => undefined);
         }, delay);
       } else if (pc.connectionState === 'closed') {
         destroyPeer(peerId);
@@ -2454,33 +2529,29 @@ export default function RoomApp() {
       if (sharingRef.current) refreshScreenDeliveryState();
       setPeerVersion(version => version + 1);
     };
-    if (initiator) {
-      const microphone = localMicrophoneTrackRef.current;
-      const screenVideo = localScreenStreamRef.current?.getVideoTracks()[0] ?? null;
-      const screenAudio = localScreenStreamRef.current?.getAudioTracks()[0] ?? null;
-      const callTransceiver = pc.addTransceiver(microphone ?? 'audio', { direction: 'sendrecv' });
-      const videoTransceiver = pc.addTransceiver(screenVideo ?? 'video', { direction: 'sendrecv' });
-      preferScreenVideoCodecs(videoTransceiver);
-      const screenAudioTransceiver = pc.addTransceiver(screenAudio ?? 'audio', { direction: 'sendrecv' });
-      record.callAudioSender = callTransceiver.sender;
-      record.callAudioReceiver = callTransceiver.receiver;
-      record.screenVideoSender = videoTransceiver.sender;
-      record.screenVideoReceiver = videoTransceiver.receiver;
-      record.screenAudioSender = screenAudioTransceiver.sender;
-      record.screenAudioReceiver = screenAudioTransceiver.receiver;
-      attachChatChannel(record, pc.createDataChannel('room-chat', { ordered: true }));
-      record.makingOffer = true;
-      try {
-        const offer = await pc.createOffer();
-        await setEnhancedLocalDescription(pc, offer);
-        send(socketRef.current, { type: 'peer-signal', targetId: peerId, kind: 'offer', sdp: pc.localDescription ?? offer });
-      } finally {
-        record.makingOffer = false;
-      }
-    }
     setPeerVersion(version => version + 1);
     return record;
-  }, [attachChatChannel, destroyPeer, refreshScreenDeliveryState, restartPeerIce, scheduleSyncPeerMedia]);
+  }, [attachChatChannel, destroyPeer, isCurrentPeer, readySocket, refreshScreenDeliveryState, requestPeerOffer, scheduleSyncPeerMedia]);
+
+  const repairPeer = useCallback((peerId: string, localResume = false) => {
+    if (!readySocket() || peerId === selfIdRef.current || !participantsRef.current[peerId]?.connected) return;
+    const existing = peersRef.current.get(peerId);
+    if (!existing || existing.pc.connectionState === 'closed') {
+      // The endpoint that received room-ready opens new pairs; state updates alone do
+      // not proactively offer to a new participant that is already making an offer.
+      if (localResume) void requestPeerOffer(createPeer(peerId), false).catch(() => undefined);
+      return;
+    }
+    if (existing.pc.connectionState === 'connected') return;
+    const unhealthy = existing.pc.connectionState === 'failed' || existing.pc.connectionState === 'disconnected';
+    const unanswered = existing.offerSentAt !== null &&
+      (existing.offerSocket !== readySocket() || performance.now() - existing.offerSentAt >= PEER_OFFER_ANSWER_MS);
+    if (localResume) {
+      existing.recoveryAttempts = 0;
+      existing.recoveryExhausted = false;
+    }
+    if (unhealthy || unanswered || localResume) void requestPeerOffer(existing, true).catch(() => undefined);
+  }, [createPeer, readySocket, requestPeerOffer]);
 
   const sendConfirmedFriendRoomInvite = useCallback(async (
     ownerId: string,
@@ -2521,9 +2592,10 @@ export default function RoomApp() {
   }, []);
 
   const handleRoomMessage = useCallback(async (message: RoomMessage, source: WebSocket, generation: number) => {
-    const isCurrent = () => socketRef.current === source && roomGenerationRef.current === generation && !!sessionRef.current;
+    const isCurrent = () => socketRef.current === source && roomGenerationRef.current === generation && !!sessionRef.current && !endingCallRef.current;
     if (!isCurrent()) return;
     if (message.type === 'room-ready') {
+      readySignalSocketRef.current = source;
       iceServersRef.current = message.iceServers;
       setTurnAvailable(hasTurnServer(message.iceServers));
       if (message.resumed) {
@@ -2602,13 +2674,9 @@ export default function RoomApp() {
           void sendConfirmedFriendRoomInvite(queued.ownerId, recipientId, generation, message.invite, message.joinCode);
         }
       }
-      await Promise.all(message.participants
-        .filter(participant => participant.id !== message.selfId && participant.connected)
-        .map(async participant => {
-          if (!isCurrent()) return;
-          const peer = await createPeer(participant.id, true);
-          if (isCurrent() && message.resumed && peer.pc.connectionState === 'disconnected') await restartPeerIce(peer);
-        }));
+      for (const participant of message.participants) {
+        if (participant.id !== message.selfId && participant.connected) repairPeer(participant.id, true);
+      }
       if (!isCurrent()) return;
       updateSelfMediaState();
       flushPendingChat();
@@ -2652,6 +2720,7 @@ export default function RoomApp() {
       if (message.participant.id !== selfIdRef.current && previous && previous.sharing !== message.participant.sharing) {
         playSound(message.participant.sharing ? 'screenStarted' : 'screenStopped');
       }
+      repairPeer(message.participant.id);
       return;
     }
     if (message.type === 'leader-changed') {
@@ -2661,35 +2730,64 @@ export default function RoomApp() {
       return;
     }
     if (message.type === 'peer-signal') {
-      let record = peersRef.current.get(message.fromId);
-      if (message.kind === 'offer') {
-        if (!record || record.pc.connectionState === 'closed' || record.pc.connectionState === 'failed') record = await createPeer(message.fromId, false);
-        const offerCollision = record.makingOffer || record.pc.signalingState !== 'stable';
-        record.ignoreOffer = !record.polite && offerCollision;
-        if (record.ignoreOffer) return;
-        if (offerCollision) await record.pc.setLocalDescription({ type: 'rollback' });
-        await setEnhancedRemoteDescription(record.pc, message.sdp);
-        record.ignoreOffer = false;
-        await syncPeerMedia(record);
-        for (const candidate of record.queuedCandidates.splice(0)) await record.pc.addIceCandidate(candidate).catch(() => undefined);
-        const answer = await record.pc.createAnswer();
-        await setEnhancedLocalDescription(record.pc, answer);
-        send(socketRef.current, { type: 'peer-signal', targetId: message.fromId, kind: 'answer', sdp: record.pc.localDescription ?? answer });
-        return;
-      }
-      if (message.kind === 'answer') {
-        if (!record) return;
-        if (record.pc.signalingState !== 'have-local-offer') return;
-        record.ignoreOffer = false;
-        await setEnhancedRemoteDescription(record.pc, message.sdp);
-        await syncPeerMedia(record);
-        for (const candidate of record.queuedCandidates.splice(0)) await record.pc.addIceCandidate(candidate).catch(() => undefined);
-        return;
-      }
-      if (!record) record = await createPeer(message.fromId, false);
-      if (record.ignoreOffer) return;
-      if (record.pc.remoteDescription) await record.pc.addIceCandidate(message.candidate).catch(() => undefined);
-      else if (record.queuedCandidates.length < 128) record.queuedCandidates.push(message.candidate);
+      if (readySocket() !== source) return;
+      const existing = peersRef.current.get(message.fromId);
+      if (message.kind === 'answer' && !existing) return;
+      const record = existing ?? createPeer(message.fromId);
+      await withPeerSignal(record, async () => {
+        const current = () => isCurrent() && readySocket() === source && isCurrentPeer(record);
+        if (!current()) return;
+        const pc = record.pc;
+        if (message.kind === 'offer') {
+          const collision = pc.signalingState === 'have-local-offer';
+          // A current offer respects the existing role; an offer from a lost socket
+          // cannot safely wait for an answer, so even the non-yielding side rolls it back.
+          const orphaned = collision && record.offerSocket !== source;
+          if (collision && !orphaned && !record.polite) return;
+          if (collision) {
+            await pc.setLocalDescription({ type: 'rollback' });
+            clearPeerOffer(record);
+          }
+          if (!current() || pc.signalingState !== 'stable') return;
+          await setEnhancedRemoteDescription(pc, message.sdp);
+          if (!current()) {
+            if (isCurrentPeer(record) && pc.remoteDescription?.type === 'offer') await pc.setRemoteDescription({ type: 'rollback' });
+            return;
+          }
+          await syncPeerMedia(record);
+          for (const candidate of record.queuedCandidates.splice(0)) {
+            if (!current()) break;
+            await pc.addIceCandidate(candidate).catch(() => undefined);
+          }
+          // Complete the local answer even if the wire died mid-operation, so the next
+          // room-ready is not forever blocked in HAVE_REMOTE_OFFER on this connection.
+          if (!isCurrentPeer(record) || pc.remoteDescription?.type !== 'offer') return;
+          const answer = await pc.createAnswer();
+          if (!isCurrentPeer(record)) return;
+          await setEnhancedLocalDescription(pc, answer);
+          if (current()) send(source, { type: 'peer-signal', targetId: record.id, kind: 'answer', sdp: pc.localDescription ?? answer });
+          return;
+        }
+        if (message.kind === 'answer') {
+          if (!isCurrentPeerAnswer(pc.signalingState, record.offerSocket, source)) return;
+          await setEnhancedRemoteDescription(pc, message.sdp);
+          clearPeerOffer(record);
+          if (!current()) return;
+          await syncPeerMedia(record);
+          for (const candidate of record.queuedCandidates.splice(0)) {
+            if (!current()) break;
+            await pc.addIceCandidate(candidate).catch(() => undefined);
+          }
+          return;
+        }
+        if (pc.remoteDescription && pc.signalingState !== 'have-local-offer') {
+          await pc.addIceCandidate(message.candidate).catch(() => undefined);
+        } else if (record.queuedCandidates.length < 128) {
+          record.queuedCandidates.push(message.candidate);
+        }
+      }).catch(() => {
+        if (isCurrent() && isCurrentPeer(record)) void requestPeerOffer(record, true).catch(() => undefined);
+      });
       return;
     }
     if (message.type === 'chat-fallback') {
@@ -2740,7 +2838,7 @@ export default function RoomApp() {
         }
       }
     }
-  }, [acknowledgeChatDelivery, appendMessage, createPeer, destroyPeer, failPendingChat, flushPendingChat, playSound, restartPeerIce, sendConfirmedFriendRoomInvite, settleDepartedChatRecipient, syncPeerMedia, systemMessage, updateParticipant, updateSelfMediaState]);
+  }, [acknowledgeChatDelivery, appendMessage, createPeer, destroyPeer, clearPeerOffer, failPendingChat, flushPendingChat, isCurrentPeer, playSound, readySocket, repairPeer, requestPeerOffer, sendConfirmedFriendRoomInvite, settleDepartedChatRecipient, syncPeerMedia, systemMessage, updateParticipant, updateSelfMediaState, withPeerSignal]);
 
   const handleRoomMessageRef = useRef(handleRoomMessage);
   useEffect(() => { handleRoomMessageRef.current = handleRoomMessage; }, [handleRoomMessage]);
@@ -2874,6 +2972,7 @@ export default function RoomApp() {
       };
       socket.onclose = () => {
         if (socketRef.current === socket) socketRef.current = null;
+        if (readySignalSocketRef.current === socket) readySignalSocketRef.current = null;
         if (currentSocket !== socket) return;
         currentSocket = null;
         if (pingTimer !== null) window.clearInterval(pingTimer);
@@ -2910,6 +3009,7 @@ export default function RoomApp() {
       clearTimers();
       currentSocket?.close(1000, 'Session changed');
       if (socketRef.current === currentSocket) socketRef.current = null;
+      if (readySignalSocketRef.current === currentSocket) readySignalSocketRef.current = null;
     };
   // A room-ready can enrich the invitation with a token/participant ID without replacing the socket.
   }, [Boolean(session), roomGeneration, profileStorageReady]);
@@ -2919,7 +3019,7 @@ export default function RoomApp() {
     const recover = () => {
       reconnectNowRef.current?.();
       for (const peer of peersRef.current.values()) {
-        if (peer.pc.connectionState === 'disconnected' || peer.pc.connectionState === 'failed') void restartPeerIce(peer);
+        repairPeer(peer.id);
       }
     };
     const recoverWhenVisible = () => { if (document.visibilityState === 'visible') recover(); };
@@ -2929,7 +3029,7 @@ export default function RoomApp() {
       window.removeEventListener('online', recover);
       document.removeEventListener('visibilitychange', recoverWhenVisible);
     };
-  }, [restartPeerIce, session]);
+  }, [repairPeer, session]);
 
   useEffect(() => {
     if (!session || mode !== 'connected') {
@@ -6127,7 +6227,7 @@ export default function RoomApp() {
     : !signalingConnected ? 'Reconectando'
     : connectedPeerCount
       ? mediaLatency === null ? 'P2P' : `${latencyLabel} ms`
-      : remoteParticipantCount ? 'Conectando P2P' : 'P2P';
+      : remoteParticipantCount ? (error === PEER_RECOVERY_EXHAUSTED ? 'P2P indisponível' : 'Conectando P2P') : 'P2P';
   const desktopApp = Boolean(window.screenLinkDesktop?.isDesktop);
   const showWindowsDownload = !desktopApp && !phone && /Windows/i.test(navigator.userAgent);
   const showAndroidDownload = !desktopApp && !/iPhone|iPad|iPod/i.test(navigator.userAgent);
@@ -6137,6 +6237,7 @@ export default function RoomApp() {
   if (callErrorVisible) callErrorTextRef.current = error;
   const connectionRetryAvailable = Boolean(session && (
     (mode === 'error' && callErrorTextRef.current !== 'O criador encerrou a sala.') ||
+    callErrorTextRef.current === PEER_RECOVERY_EXHAUSTED ||
     /servidor|sincronizar a chamada|conexão será refeita/i.test(callErrorTextRef.current)
   ));
   const savedOwnerSession = useMemo(() => (session ? null : loadOwnerSession()), [session, mode]);

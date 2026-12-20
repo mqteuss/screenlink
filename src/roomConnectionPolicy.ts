@@ -48,3 +48,14 @@ export function isConfirmedInviteJoin(
 ): pending is IncomingInviteJoin {
   return !!pending && pending.ownerId === ownerId && pending.generation === generation && pending.roomId === roomId;
 }
+
+export const PEER_OFFER_ANSWER_MS = 7_000;
+
+/** A pending offer's wire scope. A healthy room can replace its signaling socket without replacing media. */
+export function isCurrentPeerAnswer<T>(state: RTCSignalingState, offerSocket: T | null, source: T) {
+  return state === 'have-local-offer' && offerSocket === source;
+}
+
+export function shouldWaitForPeerAnswer<T>(offerSocket: T | null, source: T, offerSentAt: number | null, now: number) {
+  return offerSocket === source && offerSentAt !== null && now - offerSentAt < PEER_OFFER_ANSWER_MS;
+}
