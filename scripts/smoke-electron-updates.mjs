@@ -7,7 +7,7 @@ import { registerAutoUpdates } from '../electron/update-manager.mjs';
 
 // Drive the same IPC entries that Settings calls, without touching the installed app or downloading anything.
 app.setPath('userData', mkdtempSync(join(tmpdir(), 'sl-update-contract-')));
-await app.whenReady();
+void app.whenReady().then(async () => {
 try {
   const handlers = new Map();
   process.env.PORTABLE_EXECUTABLE_FILE = 'ScreenLink-Portable-test.exe';
@@ -50,3 +50,5 @@ try {
   console.error(error);
   app.exit(1);
 }
+
+});
