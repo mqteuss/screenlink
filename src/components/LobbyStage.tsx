@@ -97,12 +97,16 @@ export const LobbyStage = memo(function LobbyStage({
       animation.cancel();
       reduceToClosed();
     };
+    // A hidden or throttled window may not advance the compositor timeline.
+    // Closing releases focus now and always removes the inert tree shortly after.
+    const closeFallback = !joinModalOpen ? window.setTimeout(reduceToClosed, 230) : null;
     preference.addEventListener('change', stopIfReduced);
     const observer = new MutationObserver(stopIfReduced);
     const shell = surface.closest('.sl-shell');
     if (shell) observer.observe(shell, { attributes: true, attributeFilter: ['class'] });
     const stopWatching = () => {
       preference.removeEventListener('change', stopIfReduced); observer.disconnect();
+      if (closeFallback !== null) window.clearTimeout(closeFallback);
     };
     animation.finished.then(() => { stopWatching(); reduceToClosed(); }, stopWatching);
     // Disjoint from the preference watcher so the next render can measure interrupted motion.
