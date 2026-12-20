@@ -1,3 +1,4 @@
+import '../liquid-chat-motion.css';
 import { preferredScroll } from '../liquidMotion';
 import {
   lazy,
@@ -149,7 +150,7 @@ function MediaProgressRing({ progress }: { progress: number }) {
 
 const AUDIO_WAVEFORM_BARS = 24;
 const AUDIO_PLAYBACK_RATES = [1, 1.5, 2] as const;
-const INITIAL_RECORD_LEVELS = [0.22, 0.22, 0.22, 0.22, 0.22];
+const RECORD_METER_BARS = [0, 1, 2, 3, 4];
 
 let activeAudioPauseFn: (() => void) | null = null;
 
@@ -783,13 +784,19 @@ export const DirectChatPane = memo(function DirectChatPane({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [activeMicLabel, setActiveMicLabel] = useState('');
-  const [recordElapsedMs, setRecordElapsedMs] = useState(0);
-  const [recordLevels, setRecordLevels] = useState<number[]>(INITIAL_RECORD_LEVELS);
+
 
   const threadRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const menuAnchorRef = useRef<HTMLDivElement>(null);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const emojiButtonRef = useRef<HTMLButtonElement>(null);
+  const composerActionRef = useRef<HTMLButtonElement>(null);
+  const recordingFocusRef = useRef(false);
+  const recordingFinishRef = useRef<HTMLButtonElement>(null);
+  const recordingBarsRef = useRef<HTMLDivElement>(null);
+  const recordingTimeRef = useRef<HTMLTimeElement>(null);
   const jumpHighlightTimerRef = useRef<number | null>(null);
   const pendingJumpHighlightIdRef = useRef<string | null>(null);
   const scrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
@@ -945,8 +952,6 @@ export const DirectChatPane = memo(function DirectChatPane({
     isRecordingRef.current = false;
     setIsRecording(false);
     setActiveMicLabel('');
-    setRecordElapsedMs(0);
-    setRecordLevels(INITIAL_RECORD_LEVELS);
     if (wasRecording) {
       emitActivity(null, targetPeer);
     }
@@ -1037,9 +1042,9 @@ export const DirectChatPane = memo(function DirectChatPane({
     recordScopeRef.current = originScope;
     recordStartedAtRef.current = Date.now();
     isRecordingRef.current = true;
+    recordingFocusRef.current = document.activeElement === composerActionRef.current;
     setIsRecording(true);
     setActiveMicLabel(micResult.deviceLabel);
-    setRecordElapsedMs(0);
 
     try {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -1054,15 +1059,22 @@ export const DirectChatPane = memo(function DirectChatPane({
         analyserRef.current = analyser;
 
         const bins = new Uint8Array(analyser.frequencyBinCount);
-        const sample = () => {
+        const systemMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+        let lastPaint = -Infinity;
+        const sample = (now: number) => {
           if (!analyserRef.current || !isRecordingRef.current) return;
-          analyserRef.current.getByteFrequencyData(bins);
-          const nextLevels = [0, 1, 2, 3, 4].map(slot => {
-            const start = slot * 2 + 1;
-            const avg = ((bins[start] ?? 0) + (bins[start + 1] ?? 0)) / 510;
-            return Math.max(0.18, Math.min(1, avg * 1.45 + 0.16));
-          });
-          setRecordLevels(nextLevels);
+          const meter = recordingBarsRef.current;
+          if (now - lastPaint >= 50 && meter && !systemMotion.matches && !meter.closest('.animations-disabled')) {
+            lastPaint = now;
+            analyserRef.current.getByteFrequencyData(bins);
+            // The meter owns five decorative nodes; samples never re-render history or the composer.
+            Array.from(meter.children).forEach((bar, slot) => {
+              const start = slot * 2 + 1;
+              const average = ((bins[start] ?? 0) + (bins[start + 1] ?? 0)) / 510;
+              const level = Math.max(0.18, Math.min(1, average * 1.45 + 0.16));
+              (bar as HTMLElement).style.transform = 'scaleY(' + level.toFixed(2) + ')';
+            });
+          }
           recordRafRef.current = window.requestAnimationFrame(sample);
         };
         recordRafRef.current = window.requestAnimationFrame(sample);
@@ -1073,7 +1085,9 @@ export const DirectChatPane = memo(function DirectChatPane({
 
     recordTimerRef.current = window.setInterval(() => {
       const elapsed = Date.now() - recordStartedAtRef.current;
-      setRecordElapsedMs(elapsed);
+      const time = recordingTimeRef.current;
+      const label = formatMediaDuration(elapsed);
+      if (time && time.textContent !== label) time.textContent = label;
       if (elapsed >= MAX_AUDIO_DURATION_MS) {
         finishRecording();
       }
@@ -1109,8 +1123,6 @@ export const DirectChatPane = memo(function DirectChatPane({
       if (mountedRef.current) {
         setIsRecording(false);
         setActiveMicLabel('');
-        setRecordElapsedMs(0);
-        setRecordLevels(INITIAL_RECORD_LEVELS);
       }
       emitActivity(null, targetPeer);
 
@@ -1242,16 +1254,33 @@ export const DirectChatPane = memo(function DirectChatPane({
       setConfirmClearMedia(false);
       return undefined;
     }
+    const anchor = menuAnchorRef.current;
+    const getItems = () => Array.from(
+      anchor?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []
+    );
+    if (anchor?.contains(document.activeElement)) getItems()[0]?.focus({ preventScroll: true });
     const onPointerDown = (event: PointerEvent) => {
       if (!menuAnchorRef.current?.contains(event.target as Node)) {
         setMenuOpen(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === 'Escape') {
         event.preventDefault();
+        if (anchor?.contains(document.activeElement)) menuButtonRef.current?.focus({ preventScroll: true });
         setMenuOpen(false);
+        return;
       }
+      if (!anchor?.contains(document.activeElement)) return;
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      const items = getItems();
+      if (!items.length) return;
+      event.preventDefault();
+      const current = items.indexOf(document.activeElement as HTMLButtonElement);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
+        (current + (event.key === 'ArrowUp' ? (current < 0 ? 0 : -1) : 1) + items.length) % items.length;
+      items[next]?.focus({ preventScroll: true });
     };
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -1329,6 +1358,18 @@ export const DirectChatPane = memo(function DirectChatPane({
     if (!stickToBottomRef.current || hasNewer) return;
     el.scrollTop = el.scrollHeight;
   }, [messages, conversationId, hasNewer]);
+
+  useLayoutEffect(() => {
+    if (!recordingFocusRef.current) return;
+    if (isRecording) {
+      recordingFinishRef.current?.focus({ preventScroll: true });
+    } else {
+      recordingFocusRef.current = false;
+      if (document.activeElement === document.body) {
+        composerActionRef.current?.focus({ preventScroll: true });
+      }
+    }
+  }, [isRecording]);
 
   useEffect(() => {
     if (!emojiOpen) return undefined;
@@ -1807,10 +1848,12 @@ export const DirectChatPane = memo(function DirectChatPane({
   }, [messages, selfUserId]);
 
   const canSend = Boolean((draft.trim() || pendingMedia.length) && !sending);
+  const composerShowsSend = Boolean(draft.trim() || pendingMedia.length || sending);
+  const composerIcon = composerShowsSend ? 'send' : 'microphone';
 
   return (
     <section
-      className="sl-dm-pane sl-pane-enter"
+      className="sl-dm-pane sl-glass-chat"
       aria-label={`Conversa com ${peerName}`}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -1835,7 +1878,7 @@ export const DirectChatPane = memo(function DirectChatPane({
             title="Ver perfil"
           >
             <Avatar avatar={peerAvatar} name={peerName} size="small" online={peerOnline} />
-            <div className="sl-dm-peer-meta">
+            <div className="sl-dm-peer-meta sl-chat-title-arrival" key={scopeKey}>
               <strong>
                 {peerName}
                 {isMuted && (
@@ -1883,6 +1926,7 @@ export const DirectChatPane = memo(function DirectChatPane({
             <button
               type="button"
               className={`sl-dm-icon-btn ${menuOpen ? 'is-open' : ''}`}
+              ref={menuButtonRef}
               onClick={() => setMenuOpen(open => !open)}
               aria-label="Mais opções da conversa"
               aria-expanded={menuOpen}
@@ -2010,7 +2054,7 @@ export const DirectChatPane = memo(function DirectChatPane({
 
       <div className="sl-dm-thread-wrap">
         {searchOpen && (
-          <div className="sl-dm-search-bar" role="search" aria-label="Buscar mensagens na conversa">
+          <div className="sl-dm-search-bar sl-chat-inline-arrival" role="search" aria-label="Buscar mensagens na conversa">
             <Icon name="search" />
             <input
               ref={searchInputRef}
@@ -2088,11 +2132,11 @@ export const DirectChatPane = memo(function DirectChatPane({
         >
           {groupedMessages.length === 0 ? (
             historyStatus === 'loading' ? (
-              <div className="sl-dm-empty" role="status" aria-live="polite">
+              <div className="sl-dm-empty sl-chat-state is-loading" role="status" aria-live="polite">
                 <p>Carregando histórico local...</p>
               </div>
             ) : historyStatus === 'error' ? (
-              <div className="sl-dm-empty sl-dm-empty-error" role="alert">
+              <div className="sl-dm-empty sl-dm-empty-error sl-chat-state" role="alert">
                 <p>{historyError || 'Não foi possível carregar o histórico local.'}</p>
                 {onRetryLoadHistory && (
                   <button type="button" className="sl-dm-retry-btn" onClick={onRetryLoadHistory}>
@@ -2102,7 +2146,7 @@ export const DirectChatPane = memo(function DirectChatPane({
                 )}
               </div>
             ) : (
-              <div className="sl-dm-empty">
+              <div className="sl-dm-empty sl-chat-state">
                 <p>Nenhuma mensagem ainda · Salvo apenas neste dispositivo</p>
               </div>
             )
@@ -2141,7 +2185,7 @@ export const DirectChatPane = memo(function DirectChatPane({
                     <p className="sl-dm-system">{msg.text}</p>
                   ) : (
                     <div
-                      className={`sl-dm-row sl-msg-in ${own ? 'is-own' : 'is-peer'} ${firstInGroup ? 'is-first' : ''} ${lastInGroup ? 'is-last' : ''}`}
+                      className={`sl-dm-row ${own ? 'is-own' : 'is-peer'} ${firstInGroup ? 'is-first' : ''} ${lastInGroup ? 'is-last' : ''}`}
                     >
                       <div className="sl-dm-bubble-stack">
                         <div className="sl-dm-bubble-line">
@@ -2263,6 +2307,7 @@ export const DirectChatPane = memo(function DirectChatPane({
                                   type="button"
                                   className={`sl-dm-reaction-pill ${reactedBySelf ? 'is-self' : ''}`}
                                   onClick={() => onToggleReaction(msg, emoji)}
+                                  aria-pressed={reactedBySelf}
                                   aria-label={`${emoji} ${users.length}`}
                                 >
                                   <span>{emoji}</span>
@@ -2317,7 +2362,7 @@ export const DirectChatPane = memo(function DirectChatPane({
 
       <footer className="sl-dm-composer-wrap">
         {mediaNotice && (
-          <div className="sl-dm-notice" role="alert">
+          <div className="sl-dm-notice" role="alert" key={mediaNotice}>
             <span>{mediaNotice}</span>
             <button type="button" onClick={() => setNoticeForScope(scopeKeyRef.current, '')} aria-label="Fechar aviso">
               <Icon name="x" />
@@ -2402,13 +2447,9 @@ export const DirectChatPane = memo(function DirectChatPane({
             <div className="sl-dm-rec-center">
               <span className="sl-dm-rec-dot" aria-hidden="true" />
               <span className="sl-dm-rec-label">Gravando áudio</span>
-              <time className="sl-dm-rec-timer" aria-live="off">
-                {formatMediaDuration(recordElapsedMs)}
-              </time>
-              <div className="sl-dm-rec-bars" aria-hidden="true">
-                {recordLevels.map((lvl, idx) => (
-                  <span key={idx} style={{ transform: `scaleY(${lvl.toFixed(2)})` }} />
-                ))}
+              <time ref={recordingTimeRef} className="sl-dm-rec-timer" aria-live="off">{formatMediaDuration(0)}</time>
+              <div ref={recordingBarsRef} className="sl-dm-rec-bars" aria-hidden="true">
+                {RECORD_METER_BARS.map(idx => <span key={idx} />)}
               </div>
               {activeMicLabel && (
                 <span className="sl-dm-rec-mic" title={activeMicLabel}>
@@ -2420,6 +2461,7 @@ export const DirectChatPane = memo(function DirectChatPane({
             <button
               type="button"
               className="sl-dm-send-btn"
+              ref={recordingFinishRef}
               onClick={finishRecording}
               aria-label="Enviar áudio"
               title="Enviar áudio"
@@ -2448,10 +2490,21 @@ export const DirectChatPane = memo(function DirectChatPane({
               <Icon name="image" />
             </button>
 
-            <div className="sl-dm-emoji-anchor" ref={emojiAnchorRef}>
+            <div
+              className="sl-dm-emoji-anchor"
+              ref={emojiAnchorRef}
+              onKeyDown={event => {
+                if (!emojiOpen || event.key !== 'Escape') return;
+                event.preventDefault();
+                event.stopPropagation();
+                setEmojiOpen(false);
+                emojiButtonRef.current?.focus({ preventScroll: true });
+              }}
+            >
               <button
                 type="button"
                 className={`sl-dm-emoji-btn ${emojiOpen ? 'is-open' : ''}`}
+                ref={emojiButtonRef}
                 onClick={() => setEmojiOpen(open => !open)}
                 aria-label="Emojis"
                 aria-expanded={emojiOpen}
@@ -2495,27 +2548,19 @@ export const DirectChatPane = memo(function DirectChatPane({
               }}
             />
 
-            {draft.trim() || pendingMedia.length || sending ? (
-              <button
-                type="submit"
-                className="sl-dm-send-btn"
-                disabled={!canSend}
-                aria-label="Enviar mensagem"
-              >
-                <Icon name="send" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="sl-dm-mic-btn"
-                disabled={sending}
-                onClick={() => void startRecording()}
-                aria-label="Gravar áudio"
-                title="Gravar mensagem de voz"
-              >
-                <Icon name="microphone" />
-              </button>
-            )}
+            <button
+              ref={composerActionRef}
+              type={composerShowsSend ? 'submit' : 'button'}
+              className={composerShowsSend ? 'sl-dm-send-btn sl-chat-action-slot' : 'sl-dm-mic-btn sl-chat-action-slot'}
+              disabled={composerShowsSend ? !canSend : sending}
+              onClick={composerShowsSend ? undefined : () => void startRecording()}
+              aria-label={composerShowsSend ? 'Enviar mensagem' : 'Gravar áudio'}
+              title={composerShowsSend ? undefined : 'Gravar mensagem de voz'}
+            >
+              <span key={composerIcon} className="sl-chat-action-glyph" aria-hidden="true">
+                <Icon name={composerIcon} />
+              </span>
+            </button>
           </form>
         )}
       </footer>

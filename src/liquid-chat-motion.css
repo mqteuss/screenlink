@@ -1,0 +1,127 @@
+/* Small conversation surfaces use the shared Liquid-inspired timing language.
+   Never animate bulk history, the scroll container, or a button's hit area. */
+.sl-glass-chat .sl-dm-reaction-pill {
+  animation: none;
+}
+.sl-glass-chat .sl-dm-drop-overlay {
+  backdrop-filter: none;
+  background: rgb(16 16 16 / 94%);
+}
+.sl-glass-chat .sl-dm-emoji-popover {
+  transform-origin: left bottom;
+}
+[dir="rtl"] .sl-glass-chat .sl-dm-emoji-popover {
+  transform-origin: right bottom;
+}
+.sl-glass-chat .sl-chat-action-glyph {
+  display: grid;
+  place-items: center;
+}
+.sl-glass-chat .sl-dm-mic-btn:not(:disabled):active,
+[data-glass-conversations] .sl-conv-item:active {
+  transform: none;
+}
+.sl-glass-chat .sl-dm-rec-bars span {
+  transform: scaleY(.22);
+}
+[data-glass-conversations] .sl-conv-item {
+  position: relative;
+}
+[data-glass-conversations] .sl-chat-current-rim {
+  position: absolute;
+  inset-block: 5px;
+  inset-inline-start: 0;
+  inline-size: 2px;
+  border-radius: 2px;
+  background: rgb(255 255 255 / 48%);
+  pointer-events: none;
+}
+[data-glass-conversations] .sl-sidebar-add-wrap {
+  transform-origin: 50% 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sl-shell:not(.animations-disabled) .sl-glass-chat :is(
+    .sl-chat-title-arrival, .sl-chat-inline-arrival, .sl-chat-state > p, .sl-dm-pending-status
+  ),
+  .sl-shell:not(.animations-disabled) [data-glass-conversations] :is(
+    .sl-sidebar-feedback, .sl-sidebar-empty > p, .sl-sidebar-empty-auth > p
+  ) {
+    animation: sl-chat-local-reveal 165ms var(--sl-glass-settle) backwards;
+  }
+
+  .sl-shell:not(.animations-disabled) .sl-glass-chat :is(
+    .sl-dm-notice, .sl-dm-reply-bar, .sl-dm-pending-media, .sl-dm-emoji-popover,
+    .sl-dm-composer.is-recording, .sl-dm-drop-card
+  ),
+  .sl-shell:not(.animations-disabled) [data-glass-conversations] :is(.sl-sidebar-add-wrap, .sl-call-minibar) {
+    animation: sl-chat-materialize 195ms var(--sl-glass-settle) backwards;
+  }
+
+  .sl-shell:not(.animations-disabled) .sl-glass-chat .sl-chat-action-glyph {
+    animation: sl-chat-glyph-arrival 185ms var(--sl-glass-return) backwards;
+  }
+  .sl-shell:not(.animations-disabled) [data-glass-conversations] .sl-chat-current-rim {
+    animation: sl-chat-current 185ms var(--sl-glass-return) backwards;
+  }
+  .sl-shell:not(.animations-disabled) .sl-glass-chat :is(
+    .sl-dm-emoji-btn > .icon, .sl-chat-action-glyph > .icon, .sl-dm-rec-cancel > .icon,
+    .is-recording .sl-dm-send-btn > .icon, .sl-dm-bar-close > .icon,
+    .sl-dm-call-btn > .icon, .sl-dm-audio-btn > .icon, .sl-dm-action-btn > .icon,
+    .sl-dm-reaction-pill > span
+  ),
+  .sl-shell:not(.animations-disabled) [data-glass-conversations] :is(
+    .sl-conv-avatar, .sl-sidebar-icon-btn > .icon, .sl-req-btn > .icon,
+    .sl-call-minibar-hangup > .icon
+  ) {
+    transition: scale 175ms var(--sl-glass-return);
+  }
+  .sl-shell:not(.animations-disabled) .sl-glass-chat :is(
+    .sl-dm-emoji-btn:not(:disabled):active > .icon,
+    .sl-chat-action-slot:not(:disabled):active .sl-chat-action-glyph > .icon,
+    .sl-dm-rec-cancel:active > .icon, .is-recording .sl-dm-send-btn:active > .icon,
+    .sl-dm-bar-close:not(:disabled):active > .icon, .sl-dm-call-btn:active > .icon,
+    .sl-dm-audio-btn:not(:disabled):active > .icon, .sl-dm-action-btn:active > .icon,
+    .sl-dm-reaction-pill:active > span
+  ),
+  .sl-shell:not(.animations-disabled) [data-glass-conversations] :is(
+    .sl-conv-item:active .sl-conv-avatar, .sl-sidebar-icon-btn:active > .icon,
+    .sl-req-btn:active > .icon, .sl-call-minibar-hangup:active > .icon
+  ) {
+    scale: .88;
+    transition-duration: var(--sl-glass-press);
+  }
+  .sl-shell:not(.animations-disabled) .sl-glass-chat .sl-dm-reaction-pill > span {
+    display: inline-block;
+  }
+}
+.sl-shell.animations-disabled .sl-glass-chat .sl-dm-rec-bars span {
+  transform: scaleY(.22) !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sl-glass-chat .sl-dm-rec-bars span {
+    transform: scaleY(.22) !important;
+  }
+}
+@media (forced-colors: active) {
+  [data-glass-conversations] .sl-chat-current-rim {
+    background: Highlight;
+  }
+}
+
+@keyframes sl-chat-local-reveal {
+  from { opacity: .65; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes sl-chat-materialize {
+  from { opacity: .38; transform: translateY(4px) scale(.975); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes sl-chat-glyph-arrival {
+  from { opacity: .45; scale: .77 .92; }
+  to { opacity: 1; scale: 1; }
+}
+@keyframes sl-chat-current {
+  from { opacity: .5; scale: 1 .55; }
+  to { opacity: 1; scale: 1; }
+}
