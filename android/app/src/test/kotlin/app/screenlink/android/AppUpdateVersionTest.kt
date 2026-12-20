@@ -119,7 +119,6 @@ class AppUpdateVersionTest {
         assertTrue(result is UpdateCheckResult.Available)
         val update = (result as UpdateCheckResult.Available).update
         assertEquals("1.0.19", update.version)
-        assertFalse(update.requiresVersionCodeCheck)
         assertEquals(12345678L, update.sizeBytes)
         assertTrue(update.downloadUrl.startsWith("https://"))
     }
@@ -182,7 +181,7 @@ class AppUpdateVersionTest {
     }
 
     @Test
-    fun sameVersionNameOffersOnlyAVersionCodeCheckWhenTheReleaseHasAnApk() {
+    fun sameVersionNeverOffersTheApkEvenWhenAnAssetWasRepublished() {
         val release = """
             {
               "tag_name": "v1.0.20",
@@ -194,11 +193,9 @@ class AppUpdateVersionTest {
         """.trimIndent()
 
         val result = AppUpdateManager.parseReleaseResponse(200, release, "1.0.20")
-        assertTrue(result is UpdateCheckResult.Available)
-        val update = (result as UpdateCheckResult.Available).update
-        assertTrue(update.requiresVersionCodeCheck)
-        assertEquals(44L, update.releaseAssetId)
-        assertEquals("1.0.20", update.version)
+        assertTrue(result is UpdateCheckResult.UpToDate)
+        assertEquals("1.0.20", (result as UpdateCheckResult.UpToDate).latestVersion)
+        assertTrue(AppUpdateManager.parseReleaseResponse(200, release, "1.0.20.0") is UpdateCheckResult.UpToDate)
 
         val older = release.replace("v1.0.20", "v1.0.19")
         assertTrue(AppUpdateManager.parseReleaseResponse(200, older, "1.0.20") is UpdateCheckResult.UpToDate)

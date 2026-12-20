@@ -31,8 +31,7 @@ data class AvailableAppUpdate(
     val downloadUrl: String,
     val sizeBytes: Long,
     val releaseUrl: String,
-    val releaseAssetId: Long? = null,
-    val requiresVersionCodeCheck: Boolean = false
+    val releaseAssetId: Long? = null
 )
 
 internal data class ApkSigningIdentity(
@@ -277,7 +276,8 @@ class AppUpdateManager(context: Context) {
             }
             val cleanVersion = normalizeVersionTag(tagName).ifBlank { tagName.removePrefix("v").removePrefix("V") }
             val tagIsNewer = isNewerVersion(tagName, currentVersion)
-            if (!tagIsNewer && isNewerVersion(currentVersion, tagName)) {
+            // Official releases have distinct tags. Never download an APK just to compare build numbers.
+            if (!tagIsNewer) {
                 return UpdateCheckResult.UpToDate(cleanVersion)
             }
             val releaseUrl = obj.str("html_url").orEmpty()
@@ -286,11 +286,7 @@ class AppUpdateManager(context: Context) {
                 runCatching { elem.jsonObject }.getOrNull()
             }?.firstOrNull { asset ->
                 asset.str("name").equals(APK_ASSET_NAME, ignoreCase = true)
-            } ?: return if (tagIsNewer) {
-                UpdateCheckResult.InvalidRelease("Publicação sem o instalador $APK_ASSET_NAME.")
-            } else {
-                UpdateCheckResult.UpToDate(cleanVersion)
-            }
+            } ?: return UpdateCheckResult.InvalidRelease("Publicação sem o instalador $APK_ASSET_NAME.")
 
             val downloadUrl = apkAsset.str("browser_download_url")?.takeIf {
                 it.startsWith("https://", ignoreCase = true)
@@ -303,9 +299,7 @@ class AppUpdateManager(context: Context) {
                     downloadUrl = downloadUrl,
                     sizeBytes = sizeBytes,
                     releaseUrl = releaseUrl,
-                    releaseAssetId = apkAsset.long("id"),
-                    // Releases expose tag_name, not the Android build number. Check the APK itself.
-                    requiresVersionCodeCheck = !tagIsNewer
+                    releaseAssetId = apkAsset.long("id")
                 )
             )
         }

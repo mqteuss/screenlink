@@ -1,5 +1,6 @@
 import { Notification } from 'electron';
 import electronUpdater from 'electron-updater';
+import { portableUpdateState } from './update-release.mjs';
 
 const { autoUpdater } = electronUpdater;
 
@@ -38,8 +39,8 @@ export function registerAutoUpdates({ ipcMain, app, getMainWindow, isTrustedSend
     transferred: null,
     total: null,
     message: portable
-      ? 'A edição portátil avisa sobre versões novas, mas deve ser substituída manualmente.'
-      : app.isPackaged
+      ? 'A edição portátil permite consultar se existe uma versão mais recente.'
+      : enabled ? 'Consulte se há uma nova versão.' : app.isPackaged
         ? 'Atualização automática disponível somente no instalador do Windows.'
         : 'A busca de atualizações fica ativa no aplicativo instalado.',
     notice: false,
@@ -72,7 +73,20 @@ export function registerAutoUpdates({ ipcMain, app, getMainWindow, isTrustedSend
   };
 
   const check = async (manual = false) => {
+    if (['checking', 'downloading', 'downloaded', 'installing'].includes(state.status)) return state;
     userInitiated = manual;
+    if (portable && app.isPackaged && process.platform === 'win32') {
+      publish({ status: 'checking', version: '', message: 'Verificando atualizações…', notice: manual });
+      try {
+        const response = await fetch('https://api.github.com/repos/mqteuss/screenlink/releases/latest', {
+          headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(12_000)
+        });
+        if (!response.ok) throw new Error('Consulta indisponível.');
+        return publish({ ...portableUpdateState(state.currentVersion, await response.json()), notice: manual });
+      } catch {
+        return publish({ status: 'error', version: '', message: 'Não foi possível confirmar uma nova versão. Tente novamente.', notice: manual });
+      }
+    }
     if (!enabled) return publish({ notice: manual });
     publish({ status: 'checking', percent: null, message: manual ? 'Procurando uma versão mais recente…' : '', notice: manual });
     try {
@@ -133,10 +147,10 @@ export function registerAutoUpdates({ ipcMain, app, getMainWindow, isTrustedSend
       showNativeNotification(version);
     });
     autoUpdater.on('update-not-available', () => publish({
-      status: userInitiated ? 'current' : 'idle',
+      status: 'current',
       version: '',
       percent: null,
-      message: userInitiated ? 'Você já está usando a versão mais recente.' : '',
+      message: 'Seu ScreenLink está atualizado. Nenhum download necessário.',
       notice: userInitiated
     }));
     autoUpdater.on('download-progress', progress => publish({

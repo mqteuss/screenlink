@@ -412,7 +412,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 appUpdateState = state.appUpdateState.copy(
                     checking = true,
-                    statusMessage = if (manual) "Verificando atualizações…" else state.appUpdateState.statusMessage
+                    statusMessage = "Verificando atualizações…"
                 )
             )
         }
@@ -425,21 +425,16 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         val found = result.update
                         val isSameOffer = current.available == found
                         val nextDownloadedPath = if (isSameOffer) current.downloadedFilePath else null
-                        val needsCodeCheck = found.requiresVersionCodeCheck
-                        val showOffer = !needsCodeCheck || manual || isSameOffer
                         state.copy(
                             appUpdateState = current.copy(
                                 checking = false,
-                                available = found.takeIf { showOffer },
+                                available = found,
                                 downloadedFilePath = nextDownloadedPath,
-                                dismissed = needsCodeCheck || (!manual && isSameOffer && current.dismissed),
+                                dismissed = !manual && isSameOffer && current.dismissed,
                                 updateCheckError = null,
                                 updateOfferUnverified = false,
                                 statusMessage = when {
-                                    !showOffer -> ""
                                     nextDownloadedPath != null -> "Atualização pronta para instalar"
-                                    needsCodeCheck ->
-                                        "Mesmo nome de versão. Baixe o pacote para verificar se a compilação é mais recente."
                                     else -> "Nova versão v${found.version} disponível"
                                 }
                             )
@@ -453,7 +448,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 downloadedFilePath = null,
                                 updateCheckError = null,
                                 updateOfferUnverified = false,
-                                statusMessage = if (manual) "Nenhuma atualização mais recente foi confirmada." else ""
+                                statusMessage = "Seu ScreenLink está atualizado. Nenhum download necessário."
                             )
                         )
                     }
@@ -464,13 +459,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 checking = false,
                                 updateCheckError = result.reason,
                                 updateOfferUnverified = preserveOffer,
-                                statusMessage = when {
-                                    preserveOffer && manual ->
-                                        "Não foi possível verificar agora. Oferta anterior mantida sem nova confirmação."
-                                    preserveOffer -> current.statusMessage
-                                    manual -> result.reason
-                                    else -> ""
-                                }
+                                statusMessage = "Não foi possível consultar as atualizações. Tente novamente."
                             )
                         )
                     }
@@ -481,13 +470,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 checking = false,
                                 updateCheckError = result.reason,
                                 updateOfferUnverified = preserveOffer,
-                                statusMessage = when {
-                                    preserveOffer && manual ->
-                                        "Não foi possível confirmar a nova publicação. Oferta anterior mantida sem nova confirmação."
-                                    preserveOffer -> current.statusMessage
-                                    manual -> result.reason
-                                    else -> ""
-                                }
+                                statusMessage = "A publicação não pôde ser confirmada. Tente novamente mais tarde."
                             )
                         )
                     }
@@ -498,7 +481,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadAndInstallUpdate(context: Context) {
         val currentUpdate = _uiState.value.appUpdateState
-        if (currentUpdate.checking || currentUpdate.downloading || updaterInstallJob?.isActive == true) return
+        if (currentUpdate.checking || currentUpdate.downloading || currentUpdate.updateOfferUnverified || updaterInstallJob?.isActive == true) return
         val appCtx = context.applicationContext
         val existingPath = currentUpdate.downloadedFilePath
         if (!existingPath.isNullOrBlank()) {
@@ -543,16 +526,6 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            if (available.requiresVersionCodeCheck) {
-                val issue = appUpdateManager.checkDownloadedApk(apkFile)
-                if (issue != null) {
-                    _uiState.update { state ->
-                        state.copy(appUpdateState = state.appUpdateState.copy(downloading = false, progress = 0f))
-                    }
-                    handleUpdateInstallResult(issue)
-                    return@launch
-                }
-            }
             _uiState.update { state ->
                 state.copy(
                     appUpdateState = state.appUpdateState.copy(
@@ -563,9 +536,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             }
-            if (!available.requiresVersionCodeCheck) {
-                handleUpdateInstallResult(appUpdateManager.launchInstaller(appCtx, apkFile))
-            }
+            handleUpdateInstallResult(appUpdateManager.launchInstaller(appCtx, apkFile))
         }
     }
 

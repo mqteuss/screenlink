@@ -1184,18 +1184,16 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                         <Icon name={props.desktopUpdate.status === 'downloaded' ? 'check' : 'refresh'} />
                         <span>
                           <strong>Atualizações do aplicativo</strong>
-                          <small>
-                            {props.desktopUpdate.status === 'portable'
-                              ? 'Edição portátil'
-                              : props.desktopUpdate.status === 'downloaded'
-                                ? `Atualização ${props.desktopUpdate.version} pronta para instalar`
-                                : props.desktopUpdate.status === 'available'
-                                  ? `Nova versão ${props.desktopUpdate.version} disponível`
-                                  : props.desktopUpdate.status === 'checking'
-                                    ? 'Verificando atualizações…'
-                                    : props.desktopUpdate.status === 'downloading'
-                                      ? 'Baixando atualização…'
-                                      : 'Edição instalada'}
+                          <small role="status">
+                            {props.desktopUpdate.status === 'portable' ? 'Edição portátil'
+                              : props.desktopUpdate.status === 'downloaded' ? `Versão ${props.desktopUpdate.version} pronta para instalar`
+                              : props.desktopUpdate.status === 'available' ? `Nova versão ${props.desktopUpdate.version} disponível`
+                              : props.desktopUpdate.status === 'checking' ? 'Verificando atualizações…'
+                              : props.desktopUpdate.status === 'downloading' ? 'Baixando atualização…'
+                              : props.desktopUpdate.status === 'installing' ? 'Instalando atualização…'
+                              : props.desktopUpdate.status === 'current' ? 'Você está em dia'
+                              : props.desktopUpdate.status === 'error' ? 'Falha na atualização'
+                              : 'Edição instalada'}
                           </small>
                         </span>
                       </div>
@@ -1205,20 +1203,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                         </button>
                       ) : props.desktopUpdate.status === 'available' ? (
                         <button type="button" onClick={props.onDownloadDesktopUpdate}>
-                          Baixar {props.desktopUpdate.version}
-                        </button>
-                      ) : props.desktopUpdate.status === 'portable' ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            window.open(
-                              'https://github.com/mqteuss/screenlink/releases/latest',
-                              '_blank',
-                              'noopener,noreferrer'
-                            )
-                          }
-                        >
-                          Abrir downloads
+                          {props.desktopUpdate.canAutoUpdate ? 'Baixar ' + props.desktopUpdate.version : 'Ver nova versão portátil'}
                         </button>
                       ) : props.desktopUpdate.status !== 'development' &&
                         props.desktopUpdate.status !== 'unsupported' ? (
@@ -1227,7 +1212,8 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                           onClick={props.onCheckForDesktopUpdate}
                           disabled={
                             props.desktopUpdate.status === 'checking' ||
-                            props.desktopUpdate.status === 'downloading'
+                            props.desktopUpdate.status === 'downloading' ||
+                            props.desktopUpdate.status === 'installing'
                           }
                         >
                           {props.desktopUpdate.status === 'checking' ? 'Verificando…' : 'Buscar agora'}

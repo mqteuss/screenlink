@@ -6032,6 +6032,14 @@ export default function RoomApp() {
   }
 
   async function downloadDesktopUpdate() {
+    if (!desktopUpdate || desktopUpdate.status !== 'available') return;
+    if (!desktopUpdate.canAutoUpdate) {
+      // Open only the fixed official release page for the exact confirmed portable update.
+      if (/^\d+\.\d+\.\d+$/.test(desktopUpdate.version)) {
+        window.open('https://github.com/mqteuss/screenlink/releases/tag/v' + desktopUpdate.version, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
     const bridge = window.screenLinkDesktop;
     if (!bridge?.downloadUpdate) return;
     try {
@@ -8245,6 +8253,8 @@ export default function RoomApp() {
                     ? 'Pronta para instalar'
                     : desktopUpdate.status === 'checking'
                       ? 'Buscando atualizações'
+                      : desktopUpdate.status === 'installing'
+                        ? 'Instalando atualização'
                       : desktopUpdate.status === 'current'
                         ? 'ScreenLink atualizado'
                         : desktopUpdate.status === 'portable'
@@ -8265,7 +8275,7 @@ export default function RoomApp() {
               {desktopUpdate.status === 'available' && (
                 <button className="is-primary" type="button" onClick={() => void downloadDesktopUpdate()}>
                   <Icon name="download" />
-                  Baixar agora
+                  {desktopUpdate.canAutoUpdate ? 'Baixar agora' : 'Ver nova versão portátil'}
                 </button>
               )}
               {desktopUpdate.status === 'downloaded' && (

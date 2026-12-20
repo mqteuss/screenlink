@@ -348,6 +348,7 @@ fun LandingScreen(
         AnimatedVisibility(
             visible = state.homeTab == HomeTab.CHATS &&
                 state.appUpdateState.available != null &&
+                !state.appUpdateState.checking && !state.appUpdateState.updateOfferUnverified &&
                 !state.appUpdateState.dismissed,
             enter = fadeIn(tween(180)) + expandVertically(tween(200, easing = FastOutSlowInEasing)),
             exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing))
