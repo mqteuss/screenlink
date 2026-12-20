@@ -12,6 +12,9 @@ import { LobbyStage } from './components/LobbyStage';
 import { DirectChatPane, type SendDmOptions } from './components/DirectChatPane';
 import { createDmComposerStore } from './dmComposerState';
 import { KeyboardShortcutsDialog } from './components/KeyboardShortcutsDialog';
+import { useOverlayKeyboard } from './components/useOverlayKeyboard';
+import { preferredScroll } from './liquidMotion';
+import './liquid-room-overlays.css';
 import { MessagingSidebar, type ActiveAppView, type MergedConversationItem } from './components/MessagingSidebar';
 import { HomeNavigation } from './components/HomeNavigation';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
@@ -1500,6 +1503,8 @@ export default function RoomApp() {
   const chatSettingsRef = useRef<HTMLDivElement>(null);
   const chatSettingsPopoverRef = useRef<HTMLElement>(null);
   const desktopDisplayDialogRef = useRef<HTMLElement>(null);
+  const qrDialogRef = useRef<HTMLElement>(null);
+  const qrOriginRef = useRef<HTMLElement | null>(null);
   const joinInputShellRef = useRef<HTMLDivElement>(null);
   const callErrorTextRef = useRef('');
   const reconnectTimerRef = useRef<number | null>(null);
@@ -1843,6 +1848,7 @@ export default function RoomApp() {
   useEffect(() => {
     const dismissOverlays = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key === ',' && !event.altKey) {
+        if (event.defaultPrevented || document.querySelector('.sl-shortcuts-modal:not([inert]), .qr-modal:not([inert]), .desktop-display-picker:not([inert])')) return;
         event.preventDefault();
         setSettingsOpen(open => !open);
         return;
@@ -1891,7 +1897,7 @@ export default function RoomApp() {
     const log = chatLogRef.current;
     if (!log) return;
     chatStickToBottomRef.current = true;
-    log.scrollTo({ top: log.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    log.scrollTo({ top: log.scrollHeight, behavior: smooth ? preferredScroll(log) : 'instant' });
     setNewMessagesBelow(0);
   }, []);
 
@@ -6208,6 +6214,8 @@ export default function RoomApp() {
   const chatSettingsPresence = useMotionPresence(!phone && chatSettingsOpen, '--dropdown-close-dur', 150, animationsEnabled);
   const settingsPresence = useMotionPresence(settingsOpen, '--modal-close-dur', 150, animationsEnabled);
   const qrPresence = useMotionPresence(!phone && qrOpen, '--modal-close-dur', 150, animationsEnabled);
+  const shortcutsPresence = useMotionPresence(!phone && shortcutsOpen, '--modal-close-dur', 150, animationsEnabled);
+  const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
   const desktopDisplayPickerPresence = useMotionPresence(desktopDisplayPickerOpen, '--modal-close-dur', 150, animationsEnabled);
   // The animated host mounts after open flips; capture the dialog only once it exists.
   useEffect(() => {
@@ -6287,6 +6295,15 @@ export default function RoomApp() {
   const [chatSettingsSheetGesture, dismissChatSettingsSheet] = useBottomSheetGesture(phone && chatSettingsOpen, () => setChatSettingsOpen(false));
   const [emojiSheetGesture, dismissEmojiSheet] = useBottomSheetGesture(phone && emojiOpen, () => setEmojiOpen(false));
   const [qrSheetGesture, dismissQrSheet] = useBottomSheetGesture(phone && qrOpen, () => setQrOpen(false));
+  useOverlayKeyboard(qrOpen && (phone || qrPresence.present), qrDialogRef, dismissQrSheet, qrOriginRef);
+  useLayoutEffect(() => {
+    const dialog = qrDialogRef.current;
+    const source = qrOriginRef.current;
+    if (!qrOpen || phone || !qrPresence.present || !animationsEnabled || reducedInterfaceMotion() || !dialog || !source?.isConnected) return;
+    const anchor = source.getBoundingClientRect();
+    const box = dialog.getBoundingClientRect();
+    dialog.style.setProperty('--sl-qr-origin', (anchor.x + anchor.width / 2 - box.x) + 'px ' + (anchor.y + anchor.height / 2 - box.y) + 'px');
+  }, [qrOpen, phone, qrPresence.present, animationsEnabled]);
   dismissMobileOverlayRef.current = () => {
     if (mobileOverlayKey === 'qr') dismissQrSheet();
     else if (mobileOverlayKey === 'chat-settings') dismissChatSettingsSheet();
@@ -7110,7 +7127,10 @@ export default function RoomApp() {
               <Icon name="link" />
               <MotionText value={copied === 'link' ? 'Link copiado' : 'Copiar link'} enabled={animationsEnabled} />
             </button>
-            <button type="button" onClick={() => setQrOpen(true)} disabled={!session.invite.token}>
+            <button type="button" onClick={event => {
+              qrOriginRef.current = event.currentTarget;
+              setQrOpen(true);
+            }} disabled={!session.invite.token}>
               <Icon name="qr" />
               QR Code
             </button>
@@ -7658,7 +7678,7 @@ export default function RoomApp() {
         qrOpen ||
         desktopDisplayPickerOpen ||
         shortcutsOpen ||
-        document.querySelector('[role="dialog"][aria-modal="true"]')
+        document.querySelector('[role="dialog"][aria-modal="true"]:not([inert])')
       );
       const action = resolveDesktopShortcutAction(
         event.target as EventTarget & { tagName?: string; isContentEditable?: boolean; getAttribute?: (name: string) => string | null },
@@ -8151,6 +8171,7 @@ export default function RoomApp() {
       {desktopDisplayPickerPresence.present && (
         <div
           className={`desktop-display-picker-backdrop motion-overlay ${desktopDisplayPickerPresence.className}`}
+          inert={!desktopDisplayPickerOpen}
           role="presentation"
           onPointerDown={event => {
             if (event.target === event.currentTarget) void cancelDesktopDisplayPicker();
@@ -8159,8 +8180,9 @@ export default function RoomApp() {
           <section
             ref={desktopDisplayDialogRef}
             className={`desktop-display-picker t-modal ${desktopDisplayPickerPresence.className}`}
+            inert={!desktopDisplayPickerOpen}
             role="dialog"
-            aria-modal="true"
+            aria-modal={desktopDisplayPickerOpen || undefined}
             aria-labelledby="desktop-display-picker-title"
             aria-describedby="desktop-display-picker-description"
           >
@@ -8246,16 +8268,20 @@ export default function RoomApp() {
 
       {(phone ? qrOpen : qrPresence.present) && (
         <div
-          className={`modal-backdrop ${phone ? '' : `motion-overlay ${qrPresence.className}`}`}
+          className={`modal-backdrop sl-qr-backdrop ${phone ? '' : `motion-overlay ${qrPresence.className}`}`}
+          inert={!qrOpen}
           role="presentation"
           onPointerDown={event => {
             if (event.target === event.currentTarget) dismissQrSheet();
           }}
         >
           <section
+            ref={qrDialogRef}
             className={`qr-modal ${phone ? '' : `t-modal ${qrPresence.className}`}`}
+            inert={!qrOpen}
             role="dialog"
-            aria-modal="true"
+            aria-modal={qrOpen || undefined}
+            tabIndex={-1}
             aria-labelledby="room-qr-title"
             {...qrSheetGesture}
           >
@@ -8345,10 +8371,11 @@ export default function RoomApp() {
         </Suspense>
       )}
 
-      {!phone && (
+      {shortcutsPresence.present && (
         <KeyboardShortcutsDialog
-          open={shortcutsOpen}
-          onClose={() => setShortcutsOpen(false)}
+          open={shortcutsOpen && !phone}
+          motionClass={shortcutsPresence.className}
+          onClose={closeShortcuts}
         />
       )}
 

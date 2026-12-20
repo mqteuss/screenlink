@@ -41,12 +41,14 @@ async function run() {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const origin = 'http://127.0.0.1:' + server.address().port;
     const isolated = session.fromPartition('glass-picker-qa');
+    let blockedSignaling = 0;
     isolated.webRequest.onBeforeRequest((details, callback) => {
+      if (/^wss?:/.test(details.url)) blockedSignaling++;
       callback({ cancel: !(details.url.startsWith(origin + '/') || /^(data|blob):/.test(details.url)) });
     });
     isolated.setPermissionRequestHandler((_wc, _type, callback) => callback(false));
     window = new BrowserWindow({
-      show: false, useContentSize: true, width: 1000, height: 740,
+      show: false, useContentSize: true, width: 1400, height: 820,
       webPreferences: { session: isolated, contextIsolation: true, sandbox: true, backgroundThrottling: false, preload: path.join(root, 'electron', 'preload.cjs') }
     });
     const wc = window.webContents;
@@ -100,10 +102,50 @@ async function run() {
       await wait("!document.querySelector('.desktop-display-picker')", 'Escape did not close');
       await wait("document.activeElement === document.querySelector('.sl-home-nav-button')", 'Focus did not return to opener');
     }
+    await wc.debugger.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+    await evaluate("document.querySelector('.sl-home-nav-button').focus()");
+    key('/', ['control']);
+    await wait("document.activeElement?.matches('.sl-shortcuts-modal button') && document.querySelector('.sl-shortcuts-modal')?.classList.contains('is-open')", 'Shortcut sheet did not open/focus');
+    key('Tab');
+    await wait("document.activeElement?.matches('.sl-shortcuts-modal button')", 'Shortcut sheet focus escaped');
+    key('Escape');
+    // While visible pixels animate out, the surface must already be unusable.
+    await wait("Boolean(document.querySelector('.sl-shortcuts-backdrop[inert]') || !document.querySelector('.sl-shortcuts-backdrop'))", 'Closing shortcut sheet still active');
+    key('/', ['control']);
+    await wait("document.activeElement?.matches('.sl-shortcuts-modal button') && document.querySelector('.sl-shortcuts-modal')?.classList.contains('is-open')", 'Could not reopen shortcut sheet during exit');
+    key('Escape');
+    await wait("!document.querySelector('.sl-shortcuts-modal') && document.activeElement?.matches('.sl-home-nav-button')", 'Shortcut sheet failed to restore focus');
+
+    // Synthetic app room UI only. The fixture disallows all WebSocket and media requests.
+    await evaluate("document.querySelectorAll('.sl-home-nav-button')[1].click()");
+    await wait("Boolean(document.querySelector('.sl-fab-main'))", 'No call action');
+    await evaluate("document.querySelector('.sl-fab-main').click()");
+    await wait("[...document.querySelectorAll('.sl-fab-action')].some(b => b.textContent.includes('Nova chamada'))", 'No create button');
+    await evaluate("[...document.querySelectorAll('.sl-fab-action')].find(b => b.textContent.includes('Nova chamada')).click()");
+    await wait("Boolean(document.querySelector('.view-room .topbar-nav-btn[title=\"Participantes e convite\"]'))", 'Synthetic room did not show invite drawer');
+    await evaluate("document.querySelector('.topbar-nav-btn[title=\"Participantes e convite\"]').click()");
+    await wait("Boolean([...document.querySelectorAll('.invite-actions button')].find(b => b.textContent.includes('QR Code')))", 'No invite QR');
+    await evaluate("const qrOpener = [...document.querySelectorAll('.invite-actions button')].find(b => b.textContent.includes('QR Code')); qrOpener.focus(); qrOpener.click()");
+    await wait("Boolean(document.activeElement?.matches('.qr-modal button') && document.querySelector('.qr-modal img'))", 'QR dialog did not focus or render');
+    await wait("Boolean(document.querySelector('.qr-modal')?.style.getPropertyValue('--sl-qr-origin'))", 'QR opener was not used as motion source');
+    key('Tab', ['shift']);
+    await wait("document.activeElement?.matches('.qr-modal button')", 'QR backward Tab escaped');
+    key('Escape');
+    await wait("!document.querySelector('.qr-modal') && document.activeElement?.matches('.invite-actions button')", 'QR focus did not return');
+
+    await wc.debugger.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    await evaluate("document.activeElement.click()");
+    await wait("document.activeElement?.matches('.qr-modal button')", 'Reduced-motion QR did not receive focus');
+    assert.equal(await evaluate("document.querySelector('.qr-modal').style.getPropertyValue('--sl-qr-origin')"), '');
+    assert(await evaluate("getComputedStyle(document.querySelector('.qr-modal')).transitionDuration.split(',').every(value => parseFloat(value) < .001)"));
+    key('Escape');
+    await wait("!document.querySelector('.qr-modal') && document.activeElement?.matches('.invite-actions button')", 'Reduced-motion QR did not close');
+    assert(blockedSignaling > 0, 'Synthetic room never exercised isolated signaling');
+    assert(!await evaluate("Boolean(document.querySelector('.stage-voice-grid'))"), 'Synthetic room unexpectedly connected');
     assert.equal(cancels, 2);
     assert.equal(selections, 0);
     wc.debugger.detach();
-    console.log('PASS: source selection keyboard navigation, cancellation and return in both motion modes; no media access.');
+    console.log('PASS: source selection, keyboard shortcuts and QR focus/return with isolated synthetic data; no media access.');
     result = 0;
   } catch (error) {
     console.error(error);
