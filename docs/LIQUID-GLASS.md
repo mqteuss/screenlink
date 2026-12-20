@@ -24,18 +24,33 @@ A equivalência buscada é de comportamento: a pessoa deve poder seguir a seleç
 | Transição a partir da origem | A foto abre a partir da miniatura quando sua geometria está disponível. O zoom do conteúdo não disputa o mesmo transform que a entrada. | A foto aberta usa a geometria da miniatura quando disponível. O gesto de retorno acompanha o progresso do sistema. |
 | Acessibilidade | Redução de movimento pelo sistema ou pelo app, inclusive na rolagem programática. Teclado/foco contido no visor e no seletor de fontes. | Respeita o ajuste de movimento e preserva áreas interativas. Folhas de chamada mantêm gestos e ciclo de vida de Material 3, sem substituição do capturador. |
 
-**Fora da alteração:** renderizador óptico da Apple, telas do sistema (por exemplo, consentimento nativo), sinalização, codecs, áudio, armazenamento, mensagens e atualizador. Não foram trocadas funcionalidades do sistema por imitações. Nenhum resultado de compilação prova que a tela compartilhada chegou ao outro participante.
+**Fora da alteração:** renderizador óptico da Apple, telas do sistema (por exemplo, consentimento nativo), sinalização, codecs, áudio, formato do armazenamento, protocolo das mensagens e motor do atualizador. Não foram trocadas funcionalidades do sistema por imitações. Nenhum resultado de compilação prova que a tela compartilhada chegou ao outro participante.
+
+## Inventário do aplicativo completo
+
+| Área | PC e Web | Android |
+| --- | --- | --- |
+| Primeiro uso e conta | Tutorial com progressão e transições; cadastro e entrada nas Configurações, alternância de modo e retorno de foco. | Entrada de visitante, telas de login/cadastro, modos, feedback e animação do avatar; não há tutorial nativo separado. |
+| Navegação principal | Pílula compartilhada, estados vazio/com lista e transição de painéis. | Pílula e painéis governados pelo mesmo progresso; retorno preditivo, cancelamento e exclusão de ações no painel que sai. |
+| Iniciar/entrar em chamada | Menu +, código/link, retomada e estados de conexão. | Ações vinculadas à origem, diálogo de código e aviso de convite com progresso real. |
+| Chamada ativa e compartilhamento | Barra e controles, troca de painéis, seletor Tela/Janelas com foco; fechar e retornar sem interferir no participante ou no capturador. | Dock, ações e folhas nativas; estados de microfone e compartilhamento, participantes, recebimento, tela cheia e mensagens. |
+| Contatos e conversas | Perfil, pedidos/lista de amigos, buscas, respostas, reações, menus, campos de mensagem, anexos e indicação de erros. | Perfil, pedidos/lista, adicionar amigo, conteúdo, anexos, busca, respostas, menus, ações destrutivas, erros e avisos. |
+| Galeria, imagem, vídeo | Pílula da galeria, origem medida na miniatura, zoom independente; reprodução e captura continuam nativas. | Pílula da galeria, abertura pela origem quando medida, zoom com dupla batida ou pinça; player preservado. |
+| Configurações e superfície especial | Seções, alternâncias, avisos, atalhos, QR, updates, entradas e saídas com teclado. | Áudio, armazenamento, vídeo, contatos, avisos, controles e deslizadores; folhas padrão e estados de atualização preservados. |
+| Elementos fora do processo | Permissões e seletores do navegador e fluxo do sistema, janela do SO. | Tela de consentimento do MediaProjection, seletor do sistema, notificações, teclado, navegação e diálogos de permissões. A aparência produzida pelo Android continua nativa. |
+
+**Limite:** inventário da interface controlada pelo app, não uma substituição de cada gesto do sistema. Nenhum enfeite extra foi colocado no conteúdo do vídeo, nas conversas longas ou na tela inteira para simular deslocamento ótico. Revalidar teclado/IME/TalkBack, aumento de fonte, 60/90/120 Hz e cancelamentos no Redmi; a saída do desktop pode ser testada antes com fixture, mas não é prova de gestos, quadros remotos ou persistência no Android.
 
 ## Validação local da integração
 
-- Base: `651157f` (árvore da versão pública 1.0.22). O bundle com as mudanças foi verificado na revisão de código `4a9fdb8`.
-- **Build Web:** TypeScript, Vite e pré-compressão concluídos. O aviso de tamanho do chunk principal também existe na versão base.
-- **Aplicativo em Chrome, 1440 e 320 px:** os botões de chamadas abriram o diálogo, a entrada inválida exibiu o erro, Escape devolveu o foco, a seleção de abas e os controles de senha/volume continuaram funcionando.
-- **Bundle do aplicativo no Electron 44.3, janelas de 1100 e 360 px:** 20 alternâncias rápidas por largura; no fim a seleção e a pílula coincidiram (0 px de diferença entre centros), sem rolagem horizontal. O seletor de compartilhamento com fontes **sintéticas** permitiu trocar tela/janela e cancelar. Um defeito reproduzido na base deixava Tab escapar do modal. Após a correção, Tab/Shift+Tab ficam no seletor e Escape devolve o foco em movimento normal ou reduzido; nenhum display real foi enumerado ou capturado.
-- **Matriz de movimento em Electron:** 2 larguras × 3 preferências (normal, reduzido pelo sistema, desativado no app). Os seis casos passaram: seleção, preferência de rolagem, visor modal com zoom de 1,8×, transição a partir da origem só quando permitida e retorno de foco.
-- **Android físico:** o Redmi não estava disponível via ADB. Nenhuma afirmação de FPS ou de recepção de quadros em outro dispositivo se baseia nestes ensaios.
+Base: `651157f` (árvore pública 1.0.22). Web validado no código `b556bda`; Android no código `50f41d4`, que acrescenta somente a correção do teste Compose ao mesmo código Web.
 
-Para repetir o lote desktop com as dependências do projeto já instaladas: `npm run build`, `node scripts/smoke-web-parity.mjs`, `node scripts/test-liquid-motion.mjs` e `npx --no-install electron scripts/test-glass-desktop-picker-focus.mjs`. Os testes usam perfis separados e dados sintéticos.
+- **Desktop:** TypeScript/Vite/Brotli, smoke no Chrome (1440/320 px) e 20 trocas rápidas em cada janela Electron (1100/360 px). No fim, centro da pílula e aba real coincidiram a 0 px; sem transbordo horizontal. No app real em perfil isolado, tutorial limpo avançou/voltou pelo teclado, o menu + abriu Código ou link, entrada inválida continuou no formulário, atalhos reabriram enquanto a saída corria, e o QR mostrou foco e devolveu ação ao fechar em movimento normal e reduzido.
+- **Seletor de compartilhamento:** fontes sintéticas de tela/janela; Tab/Shift+Tab, cancelamento e retorno de foco passaram. A fixture impediu sinalização e mídia, portanto não valida captura real, áudio, chamada ou recepção.
+- **Matriz de movimento em Electron:** 2 larguras × 3 preferências (normal, reduzido no sistema, desativado no app). Seis combinações passaram na suíte de seleção, rolagem, zoom, origem modal, guias, teclado, menus e feedback de autenticação sintética; quatro combinações na suíte de conversa (1200 e 360 px normal; 1200 px reduzido no sistema; 360 px desativado no app): 160 linhas de histórico, compositor, anexos, reações, foco e microfone sintético.
+- **Android:** 159 testes JVM em 29 suítes, zero falhas, erros ou ignorados. APK de debug e de instrumentação foram compilados. O Redmi não estava disponível via ADB; nenhum desses resultados confirma FPS, gestos físicos, áudio ou vídeo efetivamente recebidos.
+
+Para reproduzir o lote Desktop com as dependências já instaladas: `npm run build`, `node scripts/smoke-web-parity.mjs`, `node scripts/test-liquid-motion.mjs`, `node scripts/test-liquid-chat-motion.mjs` e `npx --no-install electron scripts/test-glass-desktop-picker-focus.mjs`. Para Android, a partir de `android`: `gradlew.bat --offline :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest`.
 
 ## Aceite no Redmi e no PC receptor
 
