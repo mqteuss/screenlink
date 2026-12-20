@@ -671,7 +671,7 @@ internal fun SharedMediaGalleryDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(ScreenLinkColors.SurfaceSecondary)
+                    .background(ScreenLinkColors.SurfaceBar)
                     .statusBarsPadding()
             ) {
                 Row(

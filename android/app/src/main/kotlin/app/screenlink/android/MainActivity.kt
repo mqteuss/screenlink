@@ -38,6 +38,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.screenlink.android.model.PeerActivity
 import app.screenlink.android.model.RoomMode
 import app.screenlink.android.ui.screens.DirectChatScreen
 import app.screenlink.android.ui.screens.IncomingInviteOverlay
@@ -159,7 +160,7 @@ class MainActivity : ComponentActivity() {
                                         peerHandle = friend?.profile?.username ?: conv?.handle.orEmpty(),
                                         peerAvatar = friend?.profile?.avatar ?: conv?.avatar ?: "orbit",
                                         peerOnline = friend?.online ?: false,
-                                        peerTyping = peerId in state.typingPeerIds,
+                                        peerActivity = state.peerActivities[peerId],
                                         isMuted = activeConvId in state.mutedConversationIds,
                                         selfUserId = state.friendsState.ownProfile?.id ?: viewModel.currentAccountUserId.orEmpty(),
                                         messages = state.activeDmMessages,
@@ -181,8 +182,12 @@ class MainActivity : ComponentActivity() {
                                         onDeleteMessage = { messageId ->
                                             viewModel.deleteDirectMessage(messageId)
                                         },
-                                        onTypingChanged = { typing ->
-                                            viewModel.notifyDirectTyping(typing)
+                                        onActivityChanged = { activity ->
+                                            if (activity != null) {
+                                                viewModel.notifyDirectTyping(typing = true, activity = activity)
+                                            } else {
+                                                viewModel.notifyDirectTyping(typing = false)
+                                            }
                                         },
                                         onToggleMute = { viewModel.toggleMuteConversation(activeConvId) },
                                         onClearMedia = { viewModel.clearConversationMedia(activeConvId) },
@@ -354,6 +359,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppForeground()
     }
 
     override fun onNewIntent(intent: Intent) {

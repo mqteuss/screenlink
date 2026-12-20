@@ -115,6 +115,7 @@ import app.screenlink.android.data.LocalMessageDatabase
 import app.screenlink.android.model.AVATAR_PRESETS
 import app.screenlink.android.model.FriendsUiState
 import app.screenlink.android.model.HomeTab
+import app.screenlink.android.model.PeerActivity
 import app.screenlink.android.model.RoomProfile
 import app.screenlink.android.model.RoomUiState
 import app.screenlink.android.protocol.ScreenLinkProtocol
@@ -609,7 +610,7 @@ private fun ChatsTabContent(
                         .weight(1f)
                         .heightIn(min = 46.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0xFF1E1E22))
+                        .background(ScreenLinkColors.Surface)
                         .padding(start = 14.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -669,7 +670,7 @@ private fun ChatsTabContent(
                 modifier = Modifier
                     .size(46.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF1E1E22))
+                    .background(ScreenLinkColors.Surface)
                     .clickable(onClick = onOpenFriendsSheet),
                 contentAlignment = Alignment.Center
             ) {
@@ -807,7 +808,7 @@ private fun ChatsTabContent(
                 itemsIndexed(filteredItems, key = { _, item -> item.conversationId }) { _, item ->
                     ChatInboxRow(
                         item = item,
-                        isTyping = item.peerUserId in state.typingPeerIds,
+                        peerActivity = state.peerActivities[item.peerUserId],
                         isMuted = item.conversationId in state.mutedConversationIds,
                         onClick = {
                             onOpenDirectChat(
@@ -827,7 +828,7 @@ private fun ChatsTabContent(
 @Composable
 private fun ChatInboxRow(
     item: ChatInboxItem,
-    isTyping: Boolean = false,
+    peerActivity: PeerActivity? = null,
     isMuted: Boolean = false,
     onClick: () -> Unit
 ) {
@@ -896,15 +897,17 @@ private fun ChatInboxRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val hasActivity = peerActivity != null
                 val preview = when {
-                    isTyping -> "digitando..."
+                    peerActivity == PeerActivity.RECORDING -> "gravando áudio..."
+                    peerActivity == PeerActivity.TYPING -> "digitando..."
                     item.lastMessageText.isNotBlank() -> item.lastMessageText
                     item.handle.isNotBlank() -> "@${item.handle}"
                     else -> if (item.online) "Online" else "Offline"
                 }
                 val previewColor by animateColorAsState(
                     targetValue = when {
-                        isTyping -> ScreenLinkColors.AccentGreen
+                        hasActivity -> ScreenLinkColors.AccentGreen
                         item.unreadCount > 0 -> ScreenLinkColors.TextPrimary
                         else -> ScreenLinkColors.TextTertiary
                     },
@@ -914,7 +917,7 @@ private fun ChatInboxRow(
                 Text(
                     text = preview,
                     style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (isTyping) FontWeight.Medium else FontWeight.Normal,
+                    fontWeight = if (hasActivity) FontWeight.Medium else FontWeight.Normal,
                     color = previewColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -995,7 +998,7 @@ private fun CallsTabContent(
                         .fillMaxWidth()
                         .heightIn(min = 54.dp)
                         .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFF1C1C20))
+                        .background(ScreenLinkColors.SurfaceSecondary)
                         .clickable(onClick = onResumeRoom)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,

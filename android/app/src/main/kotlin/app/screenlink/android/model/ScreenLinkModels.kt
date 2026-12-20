@@ -21,6 +21,11 @@ enum class ChatDelivery {
     FAILED
 }
 
+enum class PeerActivity {
+    TYPING,
+    RECORDING
+}
+
 enum class MediaKind {
     IMAGE,
     VIDEO,
@@ -351,7 +356,7 @@ data class RoomUiState(
     val mutedConversationIds: Set<String> = emptySet(),
     val activeDmConversationId: String? = null,
     val activeDmMessages: List<ChatMessage> = emptyList(),
-    val typingPeerIds: Set<String> = emptySet(),
+    val peerActivities: Map<String, PeerActivity> = emptyMap(),
     val mediaTransferProgress: Map<String, Float> = emptyMap(),
     val focusedScreenPeerId: String? = null,
     val isFullscreen: Boolean = false,
@@ -369,4 +374,5 @@ data class RoomUiState(
     val sharingParticipants: List<RoomParticipant> get() = connectedParticipants.filter { it.sharing }
     val remoteSharingParticipants: List<RoomParticipant> get() = remoteParticipants.filter { it.sharing }
     val totalUnreadDms: Int get() = conversations.filter { it.kind == "dm" }.sumOf { it.unreadCount }
+    val typingPeerIds: Set<String> get() = peerActivities.keys
 }

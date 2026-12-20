@@ -476,7 +476,7 @@ fun SettingsScreen(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(Color(0xFF24242A))
+                                    .background(ScreenLinkColors.SurfaceFloatingHigh)
                                     .clickable { onTestInterfaceSound() }
                                     .padding(horizontal = 12.dp, vertical = 6.dp)
                             ) {
@@ -1295,7 +1295,7 @@ private fun CompactPillButton(
     val bgColor = when {
         filled -> ScreenLinkColors.PrimarySolid
         danger -> ScreenLinkColors.DangerContainer
-        else -> Color(0xFF24242A)
+        else -> ScreenLinkColors.SurfaceFloatingHigh
     }
     val fgColor = when {
         filled -> ScreenLinkColors.PrimarySolidText
@@ -1338,9 +1338,9 @@ private fun MiniTextActionPill(
     onClick: () -> Unit
 ) {
     val bgColor = when {
-        !enabled -> Color(0xFF1E1E22)
+        !enabled -> ScreenLinkColors.SurfaceTertiary
         danger -> ScreenLinkColors.DangerContainer
-        else -> Color(0xFF24242A)
+        else -> ScreenLinkColors.SurfaceFloatingHigh
     }
     val fgColor = when {
         !enabled -> ScreenLinkColors.TextDisabled
