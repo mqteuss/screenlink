@@ -50,7 +50,7 @@
   background: #2e2e2e;
   pointer-events: none;
   transform: translate3d(0, 0, 0);
-  transition: transform 220ms var(--cubic-enter, ease-out);
+  transition: transform 260ms cubic-bezier(.2,.8,.2,1);
   will-change: transform;
 }
 
@@ -268,3 +268,92 @@
 .animations-disabled .sl-dm-composer-wrap .sl-dm-composer button {
   transition: none !important;
 }
+/* Authentication: preserve browser-managed suggestions without painting a yellow card. */
+.sl-auth-form { color-scheme: dark; }
+.sl-auth-form input:is(:autofill, :-webkit-autofill) {
+  box-shadow: inset 0 0 0 100px #262626;
+  -webkit-text-fill-color: #f6f6f6;
+  caret-color: #fff;
+}
+.sl-auth-form input:focus-visible { outline: 2px solid #989898; outline-offset: 1px; }
+.sl-password-field { min-width: 0; }
+.sl-password-field > label { font-size: 12px; color: var(--color-text-secondary); }
+.sl-password-control {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px;
+  align-items: stretch;
+  background: #262626;
+  border-radius: var(--radius-md);
+}
+.sl-password-control:focus-within { outline: 2px solid #999; outline-offset: 1px; }
+.sl-auth-form .sl-password-control input {
+  min-width: 0; width: 100%; height: 44px;
+  background: transparent; border: 0; outline: none; box-shadow: none;
+}
+.sl-auth-form .sl-password-control input:is(:autofill, :-webkit-autofill) { box-shadow: inset 0 0 0 100px #262626; }
+.sl-auth-form .sl-password-control input::-ms-reveal { display: none; }
+.sl-password-control button {
+  display: grid; place-items: center; width: 44px; height: 44px;
+  padding: 0; border: 0; border-radius: inherit;
+  background: transparent; color: #bcbcbc; cursor: pointer;
+}
+.sl-password-control button:hover { color: white; background: #333; }
+.sl-password-control button:focus-visible { outline: 2px solid #fff; outline-offset: -4px; }
+.sl-password-control svg { width: 18px; height: 18px; }
+.sl-auth-form input[type="email"] { height: 44px; }
+
+/* A moving, persistent indicator. No duplicate live panes or blank fade frame. */
+.sl-auth-tabs { position: relative; isolation: isolate; }
+.sl-auth-tabs::before {
+  content: ''; position: absolute; z-index: -1; inset: 3px auto 3px 3px;
+  width: calc((100% - 9px) / 2); border-radius: var(--radius-sm);
+  background: var(--color-surface-elevated);
+}
+.sl-auth-tabs:has(button:nth-child(2)[aria-selected="true"])::before { transform: translateX(calc(100% + 3px)); }
+.sl-auth-tabs button.is-active { background: transparent; box-shadow: none; }
+.sl-shell.view-lobby .sl-lobby-minimal.sl-pane-enter { animation: none; }
+@keyframes sl-enter-tab-content { from { transform: translateX(var(--sl-tab-offset, 18px)); } to { transform: translateX(0); } }
+@media (prefers-reduced-motion: no-preference) {
+  .sl-shell:not(.animations-disabled) .sl-auth-tabs::before { transition: transform 220ms cubic-bezier(.22,.72,.2,1); }
+  .sl-shell.view-lobby:not(.animations-disabled) :is(.sl-calls-canvas,.sl-home-conversations),
+  .sl-shell:not(.animations-disabled) .settings-content-scroll > .settings-stack {
+    animation: sl-enter-tab-content 235ms cubic-bezier(.18,.72,.22,1);
+  }
+  .sl-home-conversations { --sl-tab-offset: -18px; }
+  @media (max-width: 768px) {
+    .sl-shell.view-lobby:not(.animations-disabled):not(.is-mobile-calls-open) > .sl-sidebar {
+      --sl-tab-offset: -18px;
+      animation: sl-enter-tab-content 235ms cubic-bezier(.18,.72,.22,1);
+    }
+  }
+}
+
+/* Native range behavior; only the small thumb and tonal rail react to a pointer. */
+input.sl-volume-slider {
+  --sl-volume-track: #444; --sl-volume-active: #d6d6d6; --sl-volume-thumb: #ececec;
+  height: 44px; border: 0; background: transparent;
+}
+input.sl-volume-slider:focus-visible { outline: 2px solid #bfbfbf; outline-offset: 1px; border-radius: 7px; }
+input.sl-volume-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  background: linear-gradient(to right,var(--sl-volume-active) var(--sl-volume-fill), var(--sl-volume-track) var(--sl-volume-fill));
+}
+input.sl-volume-slider::-webkit-slider-thumb { background: var(--sl-volume-thumb); }
+input.sl-volume-slider::-moz-range-track { background: var(--sl-volume-track); }
+input.sl-volume-slider::-moz-range-thumb { background: var(--sl-volume-thumb); }
+input.sl-volume-slider::-moz-range-progress { background: var(--sl-volume-active); }
+@media (hover:hover) {
+  input.sl-volume-slider:hover { --sl-volume-active: #fff; --sl-volume-thumb: #fff; }
+  input.sl-volume-slider:hover::-webkit-slider-thumb { box-shadow: 0 0 0 3px rgb(255 255 255 / 12%); }
+  input.sl-volume-slider:hover::-moz-range-thumb { box-shadow: 0 0 0 3px rgb(255 255 255 / 12%); }
+}
+@media (forced-colors: active) {
+  input.sl-volume-slider { appearance: auto; }
+  .sl-password-control { border: 1px solid ButtonText; }
+  .sl-auth-tabs button[aria-selected=true] { outline: 1px solid Highlight; }
+}
+/* A zero-duration approximation can leave a hidden error pending a compositor tick. */
+@media (prefers-reduced-motion: reduce) {
+  .unified-join-form .t-error-msg { transition: none !important; }
+}
+.animations-disabled .unified-join-form .t-error-msg { transition: none !important; }

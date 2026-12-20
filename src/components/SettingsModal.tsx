@@ -1,4 +1,7 @@
-import { memo, useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { PasswordField } from './PasswordField';
+import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ChangeEvent, type FormEvent } from 'react';
+import { TrayResidenceControl } from './TrayResidenceControl';
+import { IncomingAlertsControl } from './IncomingAlertsControl';
 import { AVATARS, Avatar } from './Avatar';
 import { Icon, type IconName } from './Icons';
 import { InlineDeviceSelector, MotionSwitch, SegmentedSelector } from './UiControls';
@@ -529,18 +532,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                               required
                             />
                           </label>
-                          <label className="settings-field">
-                            <span>Senha</span>
-                            <input
-                              type="password"
-                              value={password}
-                              onChange={e => setPassword(e.target.value)}
-                              placeholder="Mínimo 6 caracteres"
-                              autoComplete={authTab === 'signup' ? 'new-password' : 'current-password'}
-                              minLength={6}
-                              required
-                            />
-                          </label>
+                          <PasswordField key={authTab} className="settings-field" value={password} onChange={setPassword} creating={authTab === 'signup'} />
                         </div>
                         {props.authError && <p className="sl-auth-error" role="alert">{props.authError}</p>}
                         {props.authNotice && <p className="sl-auth-notice" role="status">{props.authNotice}</p>}
@@ -588,6 +580,9 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                     </label>
                     <input
                       id="settings-input-volume"
+                      className="sl-volume-slider"
+                      aria-valuetext={`${props.inputVolume}%`}
+                      style={{ '--sl-volume-fill': `${props.inputVolume / 150 * 100}%` } as CSSProperties}
                       type="range"
                       min="0"
                       max="150"
@@ -603,6 +598,9 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                     </label>
                     <input
                       id="settings-output-volume"
+                      className="sl-volume-slider"
+                      aria-valuetext={`${props.outputVolume}%`}
+                      style={{ '--sl-volume-fill': `${props.outputVolume / 100 * 100}%` } as CSSProperties}
                       type="range"
                       min="0"
                       max="100"
@@ -633,6 +631,8 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                       Testar
                     </button>
                   </div>
+                  <IncomingAlertsControl />
+                  <TrayResidenceControl />
                   {props.interfaceSoundFeedback && (
                     <p className="interface-sound-feedback" role="status">
                       {props.interfaceSoundFeedback}
@@ -1184,18 +1184,16 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                         <Icon name={props.desktopUpdate.status === 'downloaded' ? 'check' : 'refresh'} />
                         <span>
                           <strong>Atualizações do aplicativo</strong>
-                          <small>
-                            {props.desktopUpdate.status === 'portable'
-                              ? 'Edição portátil'
-                              : props.desktopUpdate.status === 'downloaded'
-                                ? `Atualização ${props.desktopUpdate.version} pronta para instalar`
-                                : props.desktopUpdate.status === 'available'
-                                  ? `Nova versão ${props.desktopUpdate.version} disponível`
-                                  : props.desktopUpdate.status === 'checking'
-                                    ? 'Verificando atualizações…'
-                                    : props.desktopUpdate.status === 'downloading'
-                                      ? 'Baixando atualização…'
-                                      : 'Edição instalada'}
+                          <small role="status">
+                            {props.desktopUpdate.status === 'portable' ? 'Edição portátil'
+                              : props.desktopUpdate.status === 'downloaded' ? `Versão ${props.desktopUpdate.version} pronta para instalar`
+                              : props.desktopUpdate.status === 'available' ? `Nova versão ${props.desktopUpdate.version} disponível`
+                              : props.desktopUpdate.status === 'checking' ? 'Verificando atualizações…'
+                              : props.desktopUpdate.status === 'downloading' ? 'Baixando atualização…'
+                              : props.desktopUpdate.status === 'installing' ? 'Instalando atualização…'
+                              : props.desktopUpdate.status === 'current' ? 'Você está em dia'
+                              : props.desktopUpdate.status === 'error' ? 'Falha na atualização'
+                              : 'Edição instalada'}
                           </small>
                         </span>
                       </div>
@@ -1205,20 +1203,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                         </button>
                       ) : props.desktopUpdate.status === 'available' ? (
                         <button type="button" onClick={props.onDownloadDesktopUpdate}>
-                          Baixar {props.desktopUpdate.version}
-                        </button>
-                      ) : props.desktopUpdate.status === 'portable' ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            window.open(
-                              'https://github.com/mqteuss/screenlink/releases/latest',
-                              '_blank',
-                              'noopener,noreferrer'
-                            )
-                          }
-                        >
-                          Abrir downloads
+                          {props.desktopUpdate.canAutoUpdate ? 'Baixar ' + props.desktopUpdate.version : 'Ver nova versão portátil'}
                         </button>
                       ) : props.desktopUpdate.status !== 'development' &&
                         props.desktopUpdate.status !== 'unsupported' ? (
@@ -1227,7 +1212,8 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                           onClick={props.onCheckForDesktopUpdate}
                           disabled={
                             props.desktopUpdate.status === 'checking' ||
-                            props.desktopUpdate.status === 'downloading'
+                            props.desktopUpdate.status === 'downloading' ||
+                            props.desktopUpdate.status === 'installing'
                           }
                         >
                           {props.desktopUpdate.status === 'checking' ? 'Verificando…' : 'Buscar agora'}

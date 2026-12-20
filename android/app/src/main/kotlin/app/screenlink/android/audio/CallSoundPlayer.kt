@@ -1,5 +1,9 @@
 package app.screenlink.android.audio
 
+import android.content.Context
+import app.screenlink.android.R
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -20,10 +24,12 @@ enum class CallSoundCue {
     PARTICIPANT_JOINED,
     PARTICIPANT_LEFT,
     SCREEN_STARTED,
-    SCREEN_STOPPED
+    SCREEN_STOPPED,
+    DIRECT_MESSAGE,
+    INCOMING_INVITE
 }
 
-class CallSoundPlayer {
+class CallSoundPlayer(private val context: Context) {
     private data class ToneSpec(
         val offsetMs: Int,
         val durationMs: Int,
@@ -50,9 +56,18 @@ class CallSoundPlayer {
         if (executor.isShutdown) return
         executor.execute {
             runCatching {
-                val tones = tonesFor(cue)
-                val samples = synthesize(tones, clampedVol)
-                playPcm(samples)
+                val alertResource = when (cue) {
+                    CallSoundCue.DIRECT_MESSAGE -> R.raw.sl_message
+                    CallSoundCue.INCOMING_INVITE -> R.raw.sl_invite
+                    else -> null
+                }
+                val samples = if (alertResource == null) synthesize(tonesFor(cue), clampedVol) else {
+                    // Packaged mono 24 kHz PCM16 WAV, canonical 44-byte PCM header.
+                    val bytes = context.resources.openRawResource(alertResource).use { it.readBytes() }
+                    val pcm = ByteBuffer.wrap(bytes, 44, bytes.size - 44).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                    ShortArray(pcm.remaining()) { (pcm.get() * clampedVol).toInt().toShort() }
+                }
+                playPcm(samples, alertResource != null)
             }
         }
     }
@@ -62,6 +77,7 @@ class CallSoundPlayer {
     }
 
     private fun tonesFor(cue: CallSoundCue): List<ToneSpec> = when (cue) {
+        CallSoundCue.DIRECT_MESSAGE, CallSoundCue.INCOMING_INVITE -> error("Packaged alert, not a synthesized UI cue")
         CallSoundCue.CALL_CONNECTED -> listOf(
             ToneSpec(0, 110, 523.25, 523.25, 0.22),
             ToneSpec(85, 160, 659.25, 659.25, 0.24)
@@ -132,12 +148,12 @@ class CallSoundPlayer {
         return pcm
     }
 
-    private fun playPcm(samples: ShortArray) {
+    private fun playPcm(samples: ShortArray, alert: Boolean) {
         val byteLen = samples.size * 2
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setUsage(if (alert) AudioAttributes.USAGE_NOTIFICATION else AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build()
             )

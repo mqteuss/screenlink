@@ -388,6 +388,8 @@ fun SettingsScreen(
                     )
 
                     // Section 3 — Áudio e chamadas
+                    SettingsSectionCard(title = "Notificações") { SocialAlertPreferences() }
+
                     val audio = state.audioSettings
                     SettingsSectionCard(title = "Áudio e chamadas") {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1276,12 +1278,12 @@ private fun StorageLegendRow(
 }
 
 @Composable
-private fun AppUpdatesSectionCard(
+internal fun AppUpdatesSectionCard(
     updateState: AppUpdateUiState,
     onCheckForUpdate: () -> Unit,
     onDownloadUpdate: () -> Unit
 ) {
-    val available = updateState.available
+    val available = updateState.available.takeIf { !updateState.checking && !updateState.updateOfferUnverified }
     val hasDownloadedFile = remember(updateState.downloadedFilePath) {
         val path = updateState.downloadedFilePath
         !path.isNullOrBlank() && File(path).let { it.isFile && it.length() > 0L }
@@ -1302,7 +1304,7 @@ private fun AppUpdatesSectionCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            if (available != null && !available.requiresVersionCodeCheck) {
+            if (available != null) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
@@ -1326,7 +1328,7 @@ private fun AppUpdatesSectionCard(
                 text = updateState.statusMessage,
                 style = MaterialTheme.typography.bodySmall,
                 color = when {
-                    updateState.updateOfferUnverified || (available?.requiresVersionCodeCheck == true && !hasDownloadedFile) ->
+                    updateState.updateOfferUnverified ->
                         ScreenLinkColors.AccentOrange
                     updateState.updateCheckError != null && available == null -> ScreenLinkColors.AccentRed
                     available != null && !updateState.downloading -> ScreenLinkColors.AccentGreen
@@ -1392,7 +1394,7 @@ private fun AppUpdatesSectionCard(
                         )
                     }
                 }
-                hasDownloadedFile -> {
+                available != null && hasDownloadedFile -> {
                     CompactPillButton(
                         icon = Icons.Rounded.Download,
                         label = "Instalar atualização",
@@ -1403,7 +1405,7 @@ private fun AppUpdatesSectionCard(
                 available != null -> {
                     CompactPillButton(
                         icon = Icons.Rounded.Download,
-                        label = if (available.requiresVersionCodeCheck) "Baixar para verificar" else "Baixar v${available.version}",
+                        label = "Baixar v${available.version}",
                         filled = true,
                         onClick = onDownloadUpdate
                     )

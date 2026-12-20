@@ -5,6 +5,8 @@ export type InterfaceSoundName =
   | 'microphoneEnabled'
   | 'outputMuted'
   | 'outputEnabled'
+  | 'messageReceived'
+  | 'incomingInvite'
   | 'participantJoined'
   | 'participantLeft'
   | 'screenStarted'
@@ -52,7 +54,7 @@ function clamp(value: number, minimum: number, maximum: number) {
 }
 
 function ensureGraph(): SoundGraph | null {
-  if (graph?.context.state !== 'closed') return graph;
+  if (graph && graph.context.state !== 'closed') return graph;
   const AudioContextClass = globalThis.AudioContext
     ?? (globalThis as typeof globalThis & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioContextClass) return null;
@@ -235,6 +237,19 @@ function scheduleSound(name: InterfaceSoundName, soundGraph: SoundGraph) {
       glassNote(soundGraph, at + 0.055, 440, 0.046, 0.08, 0.3);
       glassNote(soundGraph, at + 0.105, 659.25, 0.035, 0.16, 0.34);
       break;
+    case 'messageReceived':
+    case 'incomingInvite': {
+      // Original earcons share the Android melodies, separate from the participant-join chime.
+      const notes = name === 'messageReceived'
+        ? [[0, .21, 659.25, .24], [.092, .265, 987.77, .19]]
+        : [[0, .24, 392, .22], [.11, .27, 493.88, .22], [.27, .34, 659.25, .19],
+           [.68, .27, 493.88, .22], [.80, .40, 739.99, .20]];
+      for (const [offset, duration, frequency, level] of notes) {
+        tone(soundGraph, { at: at + offset, duration, frequency, gain: level * .22, attack: .009 });
+        tone(soundGraph, { at: at + offset, duration: duration * .42, frequency: frequency * 2, gain: level * .066, attack: .009 });
+      }
+      break;
+    }
     case 'participantJoined':
       glassNote(soundGraph, at, 523.25, 0.037, -0.16, 0.28);
       glassNote(soundGraph, at + 0.07, 783.99, 0.043, 0.18, 0.36);

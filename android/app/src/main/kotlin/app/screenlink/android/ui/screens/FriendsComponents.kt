@@ -1,5 +1,14 @@
 package app.screenlink.android.ui.screens
 
+import androidx.compose.foundation.text.LocalAutofillHighlightBrush
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentType
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -76,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import app.screenlink.android.model.FriendsUiState
 import app.screenlink.android.model.IncomingRoomInvite
 import app.screenlink.android.model.RoomInviteSendStatus
+import app.screenlink.android.ui.components.SegmentedOptionRow
 import app.screenlink.android.ui.components.AvatarBadge
 import app.screenlink.android.ui.theme.ScreenLinkColors
 
@@ -515,7 +525,9 @@ fun AuthBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var isSignUp by rememberSaveable { mutableStateOf(false) }
     var email by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
+    var revealPassword by remember(isSignUp) { mutableStateOf(false) }
+    // Do not serialize the secret to the saved instance bundle.
+    var password by remember { mutableStateOf("") }
     var username by rememberSaveable { mutableStateOf("") }
 
     ModalBottomSheet(
@@ -539,41 +551,14 @@ fun AuthBottomSheet(
                 color = ScreenLinkColors.TextPrimary
             )
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(ScreenLinkColors.SurfaceSecondary)
-                    .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(10.dp))
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                for ((signupTab, title) in listOf(false to "Entrar", true to "Criar conta")) {
-                    val selected = isSignUp == signupTab
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 38.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(if (selected) ScreenLinkColors.SurfaceElevated else Color.Transparent)
-                            .clickable {
-                                isSignUp = signupTab
-                                onClearMessages()
-                            }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (selected) ScreenLinkColors.TextPrimary else ScreenLinkColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+            SegmentedOptionRow(
+                options = listOf(false to "Entrar", true to "Criar conta"),
+                selected = isSignUp,
+                onSelect = { signUp ->
+                    isSignUp = signUp
+                    onClearMessages()
                 }
-            }
+            )
 
             AnimatedVisibility(
                 visible = isSignUp,
@@ -604,53 +589,69 @@ fun AuthBottomSheet(
                 )
             }
 
-            OutlinedTextField(
-                value = email,
-                onValueChange = { email = it; onClearMessages() },
-                label = { Text("E-mail") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = ScreenLinkColors.BorderStrong,
-                    unfocusedBorderColor = ScreenLinkColors.Border,
-                    focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
-                    unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
-                    focusedTextColor = ScreenLinkColors.TextPrimary,
-                    unfocusedTextColor = ScreenLinkColors.TextPrimary,
-                    cursorColor = ScreenLinkColors.PrimarySolid
-                )
-            )
-
             val canSubmit = !friendsState.authBusy && email.isNotBlank() && password.length >= 6 && (!isSignUp || username.length >= 3)
 
-            OutlinedTextField(
-                value = password,
-                onValueChange = { password = it; onClearMessages() },
-                label = { Text("Senha") },
-                placeholder = { Text("Mínimo 6 caracteres") },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = {
-                    if (canSubmit) {
-                        if (isSignUp) onSignUp(email, password, username)
-                        else onSignIn(email, password)
-                    }
-                }),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = ScreenLinkColors.BorderStrong,
-                    unfocusedBorderColor = ScreenLinkColors.Border,
-                    focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
-                    unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
-                    focusedTextColor = ScreenLinkColors.TextPrimary,
-                    unfocusedTextColor = ScreenLinkColors.TextPrimary,
-                    cursorColor = ScreenLinkColors.PrimarySolid
+            CompositionLocalProvider(LocalAutofillHighlightBrush provides SolidColor(Color.White.copy(alpha = 0.065f))) {
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it; onClearMessages() },
+                    label = { Text("E-mail") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth().semantics {
+                        // Sign-in uses the email address, not the public @handle.
+                        contentType = (if (isSignUp) ContentType.NewUsername else ContentType.Username) + ContentType.EmailAddress
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ScreenLinkColors.BorderStrong,
+                        unfocusedBorderColor = ScreenLinkColors.Border,
+                        focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
+                        unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
+                        focusedTextColor = ScreenLinkColors.TextPrimary,
+                        unfocusedTextColor = ScreenLinkColors.TextPrimary,
+                        cursorColor = ScreenLinkColors.PrimarySolid
+                    )
                 )
-            )
+
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it; onClearMessages() },
+                    label = { Text("Senha") },
+                    placeholder = { Text("Mínimo 6 caracteres") },
+                    singleLine = true,
+                    visualTransformation = if (revealPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { revealPassword = !revealPassword }, modifier = Modifier.size(48.dp)) {
+                            Icon(
+                                imageVector = if (revealPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (revealPassword) "Ocultar senha" else "Mostrar senha",
+                                tint = ScreenLinkColors.IconSecondary, modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        if (canSubmit) {
+                            if (isSignUp) onSignUp(email, password, username)
+                            else onSignIn(email, password)
+                        }
+                    }),
+                    modifier = Modifier.fillMaxWidth().semantics {
+                        contentType = if (isSignUp) ContentType.NewPassword else ContentType.Password
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ScreenLinkColors.BorderStrong,
+                        unfocusedBorderColor = ScreenLinkColors.Border,
+                        focusedContainerColor = ScreenLinkColors.SurfaceSecondary,
+                        unfocusedContainerColor = ScreenLinkColors.SurfaceSecondary,
+                        focusedTextColor = ScreenLinkColors.TextPrimary,
+                        unfocusedTextColor = ScreenLinkColors.TextPrimary,
+                        cursorColor = ScreenLinkColors.PrimarySolid
+                    )
+                )
+            }
 
             if (friendsState.authError.isNotBlank()) {
                 Text(friendsState.authError, style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.AccentRed)

@@ -18,6 +18,9 @@ import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.screenlink.android.BuildConfig
+import app.screenlink.android.alerts.AlertRoute
+import app.screenlink.android.alerts.SocialAlertPolicy
+import app.screenlink.android.alerts.SocialAlerts
 import app.screenlink.android.audio.CallSoundCue
 import app.screenlink.android.audio.CallSoundPlayer
 import app.screenlink.android.data.AccountScopePolicy
@@ -119,7 +122,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val localDb = LocalMessageDatabase(appContext)
     private val appUpdateManager = AppUpdateManager(appContext)
     private var updaterInstallJob: Job? = null
-    private val soundPlayer = CallSoundPlayer()
+    private val soundPlayer = CallSoundPlayer(appContext)
+    private val socialAlerts = SocialAlerts(appContext)
+    private val alertSessionStartedMs = System.currentTimeMillis()
     private val initialAudioSettings = preferences.loadAudioSettings()
     private val initialScreenSettings = preferences.loadScreenSettings()
 
@@ -344,6 +349,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         AccountScopePolicy.resolveRoomOwnerScope(currentAccountScope())
 
     private fun resetAccountScopedUiState(nextAccountId: String?) {
+        socialAlerts.clearAll()
         directReadVisibility.clearViewport()
         directComposerDrafts.clear()
         directReadJob?.cancel()
@@ -412,7 +418,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 appUpdateState = state.appUpdateState.copy(
                     checking = true,
-                    statusMessage = if (manual) "Verificando atualizações…" else state.appUpdateState.statusMessage
+                    statusMessage = "Verificando atualizações…"
                 )
             )
         }
@@ -425,21 +431,16 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         val found = result.update
                         val isSameOffer = current.available == found
                         val nextDownloadedPath = if (isSameOffer) current.downloadedFilePath else null
-                        val needsCodeCheck = found.requiresVersionCodeCheck
-                        val showOffer = !needsCodeCheck || manual || isSameOffer
                         state.copy(
                             appUpdateState = current.copy(
                                 checking = false,
-                                available = found.takeIf { showOffer },
+                                available = found,
                                 downloadedFilePath = nextDownloadedPath,
-                                dismissed = needsCodeCheck || (!manual && isSameOffer && current.dismissed),
+                                dismissed = !manual && isSameOffer && current.dismissed,
                                 updateCheckError = null,
                                 updateOfferUnverified = false,
                                 statusMessage = when {
-                                    !showOffer -> ""
                                     nextDownloadedPath != null -> "Atualização pronta para instalar"
-                                    needsCodeCheck ->
-                                        "Mesmo nome de versão. Baixe o pacote para verificar se a compilação é mais recente."
                                     else -> "Nova versão v${found.version} disponível"
                                 }
                             )
@@ -453,7 +454,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 downloadedFilePath = null,
                                 updateCheckError = null,
                                 updateOfferUnverified = false,
-                                statusMessage = if (manual) "Nenhuma atualização mais recente foi confirmada." else ""
+                                statusMessage = "Seu ScreenLink está atualizado. Nenhum download necessário."
                             )
                         )
                     }
@@ -464,13 +465,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 checking = false,
                                 updateCheckError = result.reason,
                                 updateOfferUnverified = preserveOffer,
-                                statusMessage = when {
-                                    preserveOffer && manual ->
-                                        "Não foi possível verificar agora. Oferta anterior mantida sem nova confirmação."
-                                    preserveOffer -> current.statusMessage
-                                    manual -> result.reason
-                                    else -> ""
-                                }
+                                statusMessage = "Não foi possível consultar as atualizações. Tente novamente."
                             )
                         )
                     }
@@ -481,13 +476,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 checking = false,
                                 updateCheckError = result.reason,
                                 updateOfferUnverified = preserveOffer,
-                                statusMessage = when {
-                                    preserveOffer && manual ->
-                                        "Não foi possível confirmar a nova publicação. Oferta anterior mantida sem nova confirmação."
-                                    preserveOffer -> current.statusMessage
-                                    manual -> result.reason
-                                    else -> ""
-                                }
+                                statusMessage = "A publicação não pôde ser confirmada. Tente novamente mais tarde."
                             )
                         )
                     }
@@ -498,7 +487,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun downloadAndInstallUpdate(context: Context) {
         val currentUpdate = _uiState.value.appUpdateState
-        if (currentUpdate.checking || currentUpdate.downloading || updaterInstallJob?.isActive == true) return
+        if (currentUpdate.checking || currentUpdate.downloading || currentUpdate.updateOfferUnverified || updaterInstallJob?.isActive == true) return
         val appCtx = context.applicationContext
         val existingPath = currentUpdate.downloadedFilePath
         if (!existingPath.isNullOrBlank()) {
@@ -543,16 +532,6 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            if (available.requiresVersionCodeCheck) {
-                val issue = appUpdateManager.checkDownloadedApk(apkFile)
-                if (issue != null) {
-                    _uiState.update { state ->
-                        state.copy(appUpdateState = state.appUpdateState.copy(downloading = false, progress = 0f))
-                    }
-                    handleUpdateInstallResult(issue)
-                    return@launch
-                }
-            }
             _uiState.update { state ->
                 state.copy(
                     appUpdateState = state.appUpdateState.copy(
@@ -563,9 +542,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             }
-            if (!available.requiresVersionCodeCheck) {
-                handleUpdateInstallResult(appUpdateManager.launchInstaller(appCtx, apkFile))
-            }
+            handleUpdateInstallResult(appUpdateManager.launchInstaller(appCtx, apkFile))
         }
     }
 
@@ -722,6 +699,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     if (marked && currentAccountScope() == key.ownerId) {
+                        socialAlerts.clearMessage(key.conversationId)
                         _uiState.update { state ->
                             state.copy(conversations = state.conversations.map { conversation ->
                                 if (conversation.id == key.conversationId && conversation.unreadCount == candidate.expectedUnread) {
@@ -2111,7 +2089,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun persistIncomingDm(dm: IncomingDirectMessage) {
         val selfId = currentAccountScope() ?: return
-        if (dm.senderId.isBlank() || dm.senderId == selfId) return
+        if (dm.recipientId != selfId || selfId != lastActiveAccountScope || dm.senderId.isBlank() || dm.senderId == selfId) return
         val normalizedText = ScreenLinkProtocol.normalizeChatText(dm.text)
         val dmMedia = dm.media
         if (normalizedText.isBlank() && dmMedia == null) return
@@ -2206,8 +2184,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 reconcileDirectRead()
-                if (inserted && convId !in _uiState.value.mutedConversationIds) {
-                    playCue(CallSoundCue.PARTICIPANT_JOINED)
+                val state = _uiState.value
+                if (lastActiveAccountScope == selfId && state.friendsState.signedIn) {
+                    val route = SocialAlertPolicy.route(inserted, convId in state.mutedConversationIds,
+                        directReadVisibility.foreground, state.activeDmConversationId == convId &&
+                            state.mode == RoomMode.LANDING && !state.settingsOpen, socialAlerts.optedIn)
+                    when (route) {
+                        AlertRoute.IN_APP_SOUND -> if (socialAlerts.mayPlayInsideApp(false)) playCue(CallSoundCue.DIRECT_MESSAGE)
+                        AlertRoute.SYSTEM -> socialAlerts.postMessage(convId,
+                            state.audioSettings.interfaceSoundsEnabled && state.audioSettings.outputVolume > 0)
+                        AlertRoute.NONE -> Unit
+                    }
                 }
             }
         }
@@ -2762,6 +2749,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val current = _uiState.value.mutedConversationIds
         val nowMuted = conversationId !in current
         val updated = if (nowMuted) current + conversationId else current - conversationId
+        if (nowMuted) {
+            socialAlerts.clearMessage(conversationId)
+            val owner = currentAccountScope()
+            if (owner != null) _uiState.value.friendsState.incomingInvites
+                .filter { AccountScopePolicy.scopedConversationId(owner, it.senderId) == conversationId }
+                .forEach { socialAlerts.clearInvite(it.id) }
+        }
         preferences.saveMutedConversations(updated)
         _uiState.update { it.copy(mutedConversationIds = updated) }
         showStatusNotice(if (nowMuted) "Conversa silenciada." else "Som ativado.")
@@ -3241,9 +3235,23 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val epoch = inviteAccountEpoch
         val snap = supabaseRepo.fetchFriendsSnapshot() ?: return
         if (!isInviteAccountCurrent(ownerId, epoch)) return
+        val inviteIds = snap.incomingInvites.mapTo(mutableSetOf()) { it.id }
+        socialAlerts.retainInvites(inviteIds - answeredRoomInviteIds)
         for (inv in snap.incomingInvites) {
-            if (seenIncomingInviteIds.add(inv.id)) {
-                playCue(CallSoundCue.PARTICIPANT_JOINED)
+            if (!seenIncomingInviteIds.add(inv.id)) continue
+            val state = _uiState.value
+            val ttl = SocialAlertPolicy.inviteAlertLifetime(inv.createdAtMs, inv.expiresAtMs,
+                System.currentTimeMillis(), alertSessionStartedMs)
+            val peerConv = AccountScopePolicy.scopedConversationId(ownerId, inv.senderId)
+            val route = SocialAlertPolicy.route(ttl > 0 && inv.id !in answeredRoomInviteIds &&
+                inv.senderId != ownerId && lastActiveAccountScope == ownerId,
+                peerConv in state.mutedConversationIds, directReadVisibility.foreground,
+                alreadyReading = false, optedIn = socialAlerts.optedIn)
+            when (route) {
+                AlertRoute.IN_APP_SOUND -> if (socialAlerts.mayPlayInsideApp(true)) playCue(CallSoundCue.INCOMING_INVITE)
+                AlertRoute.SYSTEM -> socialAlerts.postInvite(inv.id, ttl,
+                    state.audioSettings.interfaceSoundsEnabled && state.audioSettings.outputVolume > 0)
+                AlertRoute.NONE -> Unit
             }
         }
         val syncedConversations = withContext(Dispatchers.IO) {
@@ -3588,7 +3596,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 supabaseRepo.respondToRoomInvite(inviteId, if (accepted) "accepted" else "declined", accountId)
             }
             if (!isInviteAccountCurrent(accountId, epoch)) return@launch
-            if (confirmed) answeredRoomInviteIds.add(inviteId)
+            if (confirmed) {
+                answeredRoomInviteIds.add(inviteId)
+                socialAlerts.clearInvite(inviteId)
+            }
             val message = if (accepted) {
                 "Você entrou na chamada, mas a confirmação do convite falhou. Você pode confirmá-lo depois, sem entrar novamente."
             } else {

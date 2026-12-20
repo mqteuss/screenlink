@@ -45,7 +45,12 @@ import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -290,6 +295,7 @@ fun ScreenLinkSwitch(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScreenLinkSlider(
     value: Float,
@@ -320,6 +326,17 @@ fun ScreenLinkSlider(
         Modifier
     }
 
+    // The shell keeps the native range, keyboard, TalkBack and drag behavior.
+    // A constant-size thumb avoids moving the ends of the track on hover or press.
+    val interactions = remember { MutableInteractionSource() }
+    val hovered by interactions.collectIsHoveredAsState()
+    val dragged by interactions.collectIsDraggedAsState()
+    val pressed by interactions.collectIsPressedAsState()
+    val focused by interactions.collectIsFocusedAsState()
+    val emphasis = animateFloatAsState(
+        if (enabled && (dragged || pressed || hovered || focused)) 1f else 0f,
+        animationSpec = tween(120), label = "rangeEmphasis"
+    )
     Slider(
         value = value.coerceIn(valueRange.start, valueRange.endInclusive),
         onValueChange = { raw ->
@@ -336,19 +353,36 @@ fun ScreenLinkSlider(
         enabled = enabled,
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .hoverable(interactions, enabled)
             .then(semanticsModifier),
-        colors = SliderDefaults.colors(
-            thumbColor = ScreenLinkColors.PrimarySolid,
-            activeTrackColor = ScreenLinkColors.PrimarySolid,
-            inactiveTrackColor = ScreenLinkColors.SurfaceElevatedSecondary,
-            activeTickColor = Color.Transparent,
-            inactiveTickColor = Color.Transparent,
-            disabledThumbColor = ScreenLinkColors.TextDisabled,
-            disabledActiveTrackColor = ScreenLinkColors.TextDisabled,
-            disabledInactiveTrackColor = ScreenLinkColors.SurfaceElevatedSecondary.copy(alpha = 0.38f),
-            disabledActiveTickColor = Color.Transparent,
-            disabledInactiveTickColor = Color.Transparent
-        )
+        interactionSource = interactions,
+        thumb = {
+            Canvas(Modifier.size(26.dp)) {
+                val emphasisFraction = emphasis.value
+                val radius = (7.5.dp.toPx() + 1.5.dp.toPx() * emphasisFraction)
+                if (focused && enabled) {
+                    drawCircle(ScreenLinkColors.FocusRing, radius = 12.dp.toPx(), style = Stroke(1.dp.toPx()))
+                }
+                drawCircle(
+                    color = if (enabled) ScreenLinkColors.PrimarySolid else ScreenLinkColors.TextDisabled,
+                    radius = radius
+                )
+            }
+        },
+        track = { state ->
+            val fraction = ((state.value - valueRange.start) / span).coerceIn(0f, 1f)
+            Box(
+                Modifier.fillMaxWidth().height(4.dp)
+                    .clip(CircleShape).background(ScreenLinkColors.ControlBorder)
+            ) {
+                Box(
+                    Modifier.align(Alignment.CenterStart)
+                        .fillMaxWidth(fraction).height(4.dp)
+                        .background(if (enabled) ScreenLinkColors.TextSecondary else ScreenLinkColors.TextDisabled)
+                )
+            }
+        }
     )
 }
 
