@@ -44,6 +44,23 @@ data class FriendsSnapshotData(
     val incomingInvites: List<IncomingRoomInvite> = emptyList()
 )
 
+data class RemoteE2eeDevice(
+    val deviceId: String,
+    val publicKeySpki: String
+)
+
+data class RelayQueueRow(
+    val id: String,
+    val senderId: String,
+    val recipientId: String,
+    val recipientDeviceId: String,
+    val messageId: String,
+    val epkSpki: String,
+    val ivB64: String,
+    val ciphertextB64: String,
+    val createdAt: String
+)
+
 class SupabaseRepository(context: Context) {
 
     private data class StoredSession(
@@ -387,6 +404,115 @@ class SupabaseRepository(context: Context) {
         val active = validSession() ?: return@withContext
         val body = buildJsonObject { put("status", status) }.toString()
         executeRaw("PATCH", "$SUPABASE_URL/rest/v1/room_invites?id=eq.${enc(inviteId)}", body, active.accessToken)
+    }
+
+    suspend fun registerE2eeDevice(deviceId: String, publicKeySpki: String): Boolean = withContext(Dispatchers.IO) {
+        val active = validSession() ?: return@withContext false
+        if (deviceId.isBlank() || publicKeySpki.isBlank()) return@withContext false
+        val body = buildJsonObject {
+            put("user_id", active.userId)
+            put("device_id", deviceId)
+            put("public_key_spki", publicKeySpki)
+            put("platform", "android")
+            put("updated_at", Instant.now().toString())
+        }.toString()
+        val (code, _) = executeRaw(
+            method = "POST",
+            url = "$SUPABASE_URL/rest/v1/user_e2ee_devices?on_conflict=user_id,device_id",
+            body = body,
+            accessToken = active.accessToken,
+            extraHeaders = mapOf("Prefer" to "resolution=merge-duplicates,return=minimal")
+        )
+        code in 200..299
+    }
+
+    suspend fun fetchRecipientE2eeDevices(recipientId: String): List<RemoteE2eeDevice> = withContext(Dispatchers.IO) {
+        val active = validSession() ?: return@withContext emptyList()
+        if (recipientId.isBlank()) return@withContext emptyList()
+        val url = "$SUPABASE_URL/rest/v1/user_e2ee_devices?user_id=eq.${enc(recipientId)}" +
+            "&select=device_id,public_key_spki&order=updated_at.desc&limit=10"
+        val (code, raw) = executeRaw("GET", url, null, active.accessToken)
+        if (code !in 200..299) return@withContext emptyList()
+        parseArr(raw)?.mapNotNull { elem ->
+            val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val deviceId = obj.str("device_id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val pub = obj.str("public_key_spki")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            RemoteE2eeDevice(deviceId = deviceId, publicKeySpki = pub)
+        }.orEmpty()
+    }
+
+    suspend fun enqueueEncryptedRelayRows(rows: List<JsonObject>): Boolean = withContext(Dispatchers.IO) {
+        if (rows.isEmpty()) return@withContext false
+        val active = validSession() ?: return@withContext false
+        val body = JsonArray(rows).toString()
+        val (code, _) = executeRaw(
+            method = "POST",
+            url = "$SUPABASE_URL/rest/v1/dm_relay_queue?on_conflict=recipient_id,recipient_device_id,message_id",
+            body = body,
+            accessToken = active.accessToken,
+            extraHeaders = mapOf("Prefer" to "resolution=ignore-duplicates,return=minimal")
+        )
+        code in 200..299
+    }
+
+    suspend fun fetchPendingRelayRows(recipientDeviceId: String): List<RelayQueueRow> = withContext(Dispatchers.IO) {
+        val active = validSession() ?: return@withContext emptyList()
+        if (recipientDeviceId.isBlank()) return@withContext emptyList()
+        val url = "$SUPABASE_URL/rest/v1/dm_relay_queue?recipient_id=eq.${enc(active.userId)}" +
+            "&recipient_device_id=eq.${enc(recipientDeviceId)}" +
+            "&select=id,sender_id,recipient_id,recipient_device_id,message_id,epk_spki,iv_b64,ciphertext_b64,created_at" +
+            "&order=created_at.asc&limit=100"
+        val (code, raw) = executeRaw("GET", url, null, active.accessToken)
+        if (code !in 200..299) return@withContext emptyList()
+        parseArr(raw)?.mapNotNull { elem ->
+            val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val id = obj.str("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val senderId = obj.str("sender_id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val recipientId = obj.str("recipient_id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val devId = obj.str("recipient_device_id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val messageId = obj.str("message_id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val epkSpki = obj.str("epk_spki")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val ivB64 = obj.str("iv_b64")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val ciphertextB64 = obj.str("ciphertext_b64")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            RelayQueueRow(
+                id = id,
+                senderId = senderId,
+                recipientId = recipientId,
+                recipientDeviceId = devId,
+                messageId = messageId,
+                epkSpki = epkSpki,
+                ivB64 = ivB64,
+                ciphertextB64 = ciphertextB64,
+                createdAt = obj.str("created_at").orEmpty()
+            )
+        }.orEmpty()
+    }
+
+    suspend fun deleteRelayRowsByIds(ids: List<String>) = withContext(Dispatchers.IO) {
+        val clean = ids.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (clean.isEmpty()) return@withContext
+        val active = validSession() ?: return@withContext
+        clean.chunked(50).forEach { batch ->
+            val inList = batch.joinToString(",")
+            executeRaw(
+                method = "DELETE",
+                url = "$SUPABASE_URL/rest/v1/dm_relay_queue?id=in.(${enc(inList)})",
+                body = null,
+                accessToken = active.accessToken
+            )
+        }
+    }
+
+    suspend fun deleteRelayRowByMessageId(recipientDeviceId: String, messageId: String) = withContext(Dispatchers.IO) {
+        if (recipientDeviceId.isBlank() || messageId.isBlank()) return@withContext
+        val active = validSession() ?: return@withContext
+        executeRaw(
+            method = "DELETE",
+            url = "$SUPABASE_URL/rest/v1/dm_relay_queue?recipient_id=eq.${enc(active.userId)}" +
+                "&recipient_device_id=eq.${enc(recipientDeviceId)}&message_id=eq.${enc(messageId)}",
+            body = null,
+            accessToken = active.accessToken
+        )
     }
 
     private fun validSession(): StoredSession? {

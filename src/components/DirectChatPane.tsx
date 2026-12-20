@@ -653,7 +653,7 @@ export interface DirectChatPaneProps {
   peerHandle: string;
   peerAvatar: string;
   peerOnline: boolean;
-  peerTyping?: boolean;
+  peerActivity?: 'typing' | 'recording' | null;
   selfUserId: string;
   messages: LocalMessage[];
   transferProgress?: Record<string, number>;
@@ -672,7 +672,7 @@ export interface DirectChatPaneProps {
   onToggleReaction: (message: LocalMessage, emoji: string) => void;
   onDeleteMessage: (message: LocalMessage) => void;
   onRequestMedia: (message: LocalMessage) => void;
-  onTypingChange?: (peerUserId: string, typing: boolean) => void;
+  onActivityChange?: (peerUserId: string, activity: 'typing' | 'recording' | null) => void;
 }
 
 type PendingMediaDraft = {
@@ -690,7 +690,7 @@ export const DirectChatPane = memo(function DirectChatPane({
   peerHandle,
   peerAvatar,
   peerOnline,
-  peerTyping = false,
+  peerActivity = null,
   selfUserId,
   messages,
   transferProgress,
@@ -709,7 +709,7 @@ export const DirectChatPane = memo(function DirectChatPane({
   onToggleReaction,
   onDeleteMessage,
   onRequestMedia,
-  onTypingChange
+  onActivityChange
 }: DirectChatPaneProps) {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -745,8 +745,9 @@ export const DirectChatPane = memo(function DirectChatPane({
   const stickToBottomRef = useRef(true);
   const dragCounterRef = useRef(0);
   const pendingMediaRef = useRef<PendingMediaDraft | null>(null);
-  const lastTypingSentRef = useRef<{ value: boolean; at: number }>({ value: false, at: 0 });
+  const lastActivitySentRef = useRef<{ value: 'typing' | 'recording' | null; at: number }>({ value: null, at: 0 });
   const typingIdleTimerRef = useRef<number | null>(null);
+  const recordActivityTimerRef = useRef<number | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -770,6 +771,10 @@ export const DirectChatPane = memo(function DirectChatPane({
       window.clearInterval(recordTimerRef.current);
       recordTimerRef.current = null;
     }
+    if (recordActivityTimerRef.current !== null) {
+      window.clearInterval(recordActivityTimerRef.current);
+      recordActivityTimerRef.current = null;
+    }
     analyserRef.current = null;
     if (audioCtxRef.current) {
       void audioCtxRef.current.close().catch(() => undefined);
@@ -783,8 +788,44 @@ export const DirectChatPane = memo(function DirectChatPane({
     }
   }, []);
 
+  const emitActivity = useCallback((activity: 'typing' | 'recording' | null, targetPeer = peerUserId) => {
+    if (!onActivityChange) return;
+    const now = Date.now();
+    if (activity === 'typing') {
+      if (lastActivitySentRef.current.value === 'typing' && now - lastActivitySentRef.current.at < 1800) return;
+      lastActivitySentRef.current = { value: 'typing', at: now };
+      onActivityChange(targetPeer, 'typing');
+      if (typingIdleTimerRef.current !== null) window.clearTimeout(typingIdleTimerRef.current);
+      typingIdleTimerRef.current = window.setTimeout(() => {
+        typingIdleTimerRef.current = null;
+        if (lastActivitySentRef.current.value === 'typing') {
+          lastActivitySentRef.current = { value: null, at: Date.now() };
+          onActivityChange(targetPeer, null);
+        }
+      }, 2600);
+    } else if (activity === 'recording') {
+      if (typingIdleTimerRef.current !== null) {
+        window.clearTimeout(typingIdleTimerRef.current);
+        typingIdleTimerRef.current = null;
+      }
+      if (lastActivitySentRef.current.value === 'recording' && now - lastActivitySentRef.current.at < 1800) return;
+      lastActivitySentRef.current = { value: 'recording', at: now };
+      onActivityChange(targetPeer, 'recording');
+    } else {
+      if (typingIdleTimerRef.current !== null) {
+        window.clearTimeout(typingIdleTimerRef.current);
+        typingIdleTimerRef.current = null;
+      }
+      if (lastActivitySentRef.current.value === null) return;
+      lastActivitySentRef.current = { value: null, at: now };
+      onActivityChange(targetPeer, null);
+    }
+  }, [onActivityChange, peerUserId]);
+
   const cancelRecording = useCallback(() => {
     recordCancelRef.current = true;
+    const wasRecording = isRecordingRef.current;
+    const targetPeer = recordPeerRef.current;
     const recorder = mediaRecorderRef.current;
     mediaRecorderRef.current = null;
     if (recorder && recorder.state !== 'inactive') {
@@ -801,33 +842,10 @@ export const DirectChatPane = memo(function DirectChatPane({
     setIsRecording(false);
     setRecordElapsedMs(0);
     setRecordLevels(INITIAL_RECORD_LEVELS);
-  }, [cleanupRecordingResources]);
-
-  const emitTyping = useCallback((typing: boolean) => {
-    if (!onTypingChange) return;
-    const now = Date.now();
-    if (typing) {
-      if (lastTypingSentRef.current.value && now - lastTypingSentRef.current.at < 1800) return;
-      lastTypingSentRef.current = { value: true, at: now };
-      onTypingChange(peerUserId, true);
-      if (typingIdleTimerRef.current !== null) window.clearTimeout(typingIdleTimerRef.current);
-      typingIdleTimerRef.current = window.setTimeout(() => {
-        typingIdleTimerRef.current = null;
-        if (lastTypingSentRef.current.value) {
-          lastTypingSentRef.current = { value: false, at: Date.now() };
-          onTypingChange(peerUserId, false);
-        }
-      }, 2600);
-    } else {
-      if (typingIdleTimerRef.current !== null) {
-        window.clearTimeout(typingIdleTimerRef.current);
-        typingIdleTimerRef.current = null;
-      }
-      if (!lastTypingSentRef.current.value) return;
-      lastTypingSentRef.current = { value: false, at: now };
-      onTypingChange(peerUserId, false);
+    if (wasRecording) {
+      emitActivity(null, targetPeer);
     }
-  }, [onTypingChange, peerUserId]);
+  }, [cleanupRecordingResources, emitActivity]);
 
   const finishRecording = useCallback(() => {
     const recorder = mediaRecorderRef.current;
@@ -854,7 +872,7 @@ export const DirectChatPane = memo(function DirectChatPane({
     }
     setEmojiOpen(false);
     setMediaNotice('');
-    emitTyping(false);
+    emitActivity(null);
 
     let stream: MediaStream;
     try {
@@ -930,6 +948,13 @@ export const DirectChatPane = memo(function DirectChatPane({
       }
     }, 200);
 
+    emitActivity('recording', peerUserId);
+    recordActivityTimerRef.current = window.setInterval(() => {
+      if (isRecordingRef.current) {
+        emitActivity('recording', recordPeerRef.current);
+      }
+    }, 2000);
+
     recorder.ondataavailable = event => {
       if (event.data && event.data.size > 0) {
         recordChunksRef.current.push(event.data);
@@ -952,6 +977,7 @@ export const DirectChatPane = memo(function DirectChatPane({
       setIsRecording(false);
       setRecordElapsedMs(0);
       setRecordLevels(INITIAL_RECORD_LEVELS);
+      emitActivity(null, targetPeer);
 
       if (cancelled || chunks.length === 0) return;
       const blob = new Blob(chunks, { type: mime });
@@ -979,7 +1005,7 @@ export const DirectChatPane = memo(function DirectChatPane({
       cancelRecording();
       setMediaNotice('Não foi possível iniciar a gravação.');
     }
-  }, [cancelRecording, cleanupRecordingResources, emitTyping, finishRecording, onSendAudio, peerUserId, replyTarget, sending]);
+  }, [cancelRecording, cleanupRecordingResources, emitActivity, finishRecording, onSendAudio, peerUserId, replyTarget, sending]);
 
   useEffect(() => {
     pendingMediaRef.current = pendingMedia;
@@ -1019,6 +1045,11 @@ export const DirectChatPane = memo(function DirectChatPane({
     });
     stickToBottomRef.current = true;
     dragCounterRef.current = 0;
+    lastActivitySentRef.current = { value: null, at: 0 };
+    if (typingIdleTimerRef.current !== null) {
+      window.clearTimeout(typingIdleTimerRef.current);
+      typingIdleTimerRef.current = null;
+    }
   }, [conversationId, cancelRecording]);
 
   useEffect(() => {
@@ -1230,7 +1261,7 @@ export const DirectChatPane = memo(function DirectChatPane({
     setDraft('');
     setEmojiOpen(false);
     setReplyTarget(null);
-    emitTyping(false);
+    emitActivity(null);
     if (inputRef.current) {
       inputRef.current.style.height = '';
       inputRef.current.style.overflowY = 'hidden';
@@ -1462,7 +1493,15 @@ export const DirectChatPane = memo(function DirectChatPane({
                   </span>
                 )}
               </strong>
-              {peerTyping ? (
+              {peerActivity === 'recording' ? (
+                <small className="is-recording">
+                  <span className="sl-rec-mini-dot" aria-hidden="true" />
+                  gravando áudio
+                  <span className="sl-typing-dots" aria-hidden="true">
+                    <i /><i /><i />
+                  </span>
+                </small>
+              ) : peerActivity === 'typing' ? (
                 <small className="is-typing">
                   digitando
                   <span className="sl-typing-dots" aria-hidden="true">
@@ -1936,6 +1975,7 @@ export const DirectChatPane = memo(function DirectChatPane({
 
             <div className="sl-dm-rec-center">
               <span className="sl-dm-rec-dot" aria-hidden="true" />
+              <span className="sl-dm-rec-label">Gravando áudio</span>
               <time className="sl-dm-rec-timer" aria-live="off">
                 {formatMediaDuration(recordElapsedMs)}
               </time>
@@ -2012,7 +2052,7 @@ export const DirectChatPane = memo(function DirectChatPane({
                 const val = event.target.value;
                 setDraft(val);
                 resizeTextarea(event.currentTarget);
-                emitTyping(Boolean(val.trim()));
+                emitActivity(val.trim() ? 'typing' : null);
               }}
               onKeyDown={event => {
                 if (!phone && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {

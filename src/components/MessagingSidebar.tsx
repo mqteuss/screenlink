@@ -48,7 +48,7 @@ export interface MessagingSidebarProps {
   friends: FriendItem[];
   incomingRequests: FriendRequestItem[];
   conversations: LocalConversation[];
-  typingPeerIds?: Set<string>;
+  peerActivities?: Record<string, 'typing' | 'recording'>;
   mutedConversationIds?: Set<string>;
   inRoom: boolean;
   roomLabel: string;
@@ -79,7 +79,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
   friends,
   incomingRequests,
   conversations,
-  typingPeerIds,
+  peerActivities,
   mutedConversationIds,
   inRoom,
   roomLabel,
@@ -334,7 +334,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
           <ul className="sl-conv-list" role="list">
             {mergedItems.map(item => {
               const isSelected = activeView === 'dm' && activeDmId === item.conversationId;
-              const isTyping = Boolean(typingPeerIds?.has(item.peerUserId));
+              const activity = peerActivities?.[item.peerUserId];
               const isMuted = Boolean(mutedConversationIds?.has(item.conversationId));
               const preview = item.lastMessageText
                 ? item.lastMessageText
@@ -374,7 +374,15 @@ export const MessagingSidebar = memo(function MessagingSidebar({
                         </span>
                       </span>
                       <span className="sl-conv-row-bottom">
-                        {isTyping ? (
+                        {activity === 'recording' ? (
+                          <span className="sl-conv-preview is-recording">
+                            <span className="sl-rec-mini-dot" aria-hidden="true" />
+                            gravando áudio
+                            <span className="sl-typing-dots" aria-hidden="true">
+                              <i /><i /><i />
+                            </span>
+                          </span>
+                        ) : activity === 'typing' ? (
                           <span className="sl-conv-preview is-typing">
                             digitando
                             <span className="sl-typing-dots" aria-hidden="true">

@@ -132,6 +132,32 @@ class ProfilePreferences(context: Context) {
             .apply()
     }
 
+    fun loadOrCreateE2eeDevice(): LocalE2eeDevice {
+        val storedId = prefs.getString(KEY_E2EE_DEVICE_ID, null)?.trim()
+        val storedPub = prefs.getString(KEY_E2EE_PUB_SPKI, null)?.trim()
+        val storedPriv = prefs.getString(KEY_E2EE_PRIV_PKCS8, null)?.trim()
+        if (
+            !storedId.isNullOrBlank() &&
+            E2eeCrypto.DEVICE_ID_REGEX.matches(storedId) &&
+            !storedPub.isNullOrBlank() &&
+            !storedPriv.isNullOrBlank() &&
+            E2eeCrypto.isValidKeyPair(storedPub, storedPriv)
+        ) {
+            return LocalE2eeDevice(
+                deviceId = storedId,
+                publicKeySpki = storedPub,
+                privateKeyPkcs8 = storedPriv
+            )
+        }
+        val created = E2eeCrypto.generateDeviceIdentity(existingDeviceId = storedId)
+        prefs.edit()
+            .putString(KEY_E2EE_DEVICE_ID, created.deviceId)
+            .putString(KEY_E2EE_PUB_SPKI, created.publicKeySpki)
+            .putString(KEY_E2EE_PRIV_PKCS8, created.privateKeyPkcs8)
+            .apply()
+        return created
+    }
+
     private companion object {
         const val PREFS_NAME = "screenlink_android_prefs"
         const val KEY_NAME = "profile_name"
@@ -156,5 +182,8 @@ class ProfilePreferences(context: Context) {
         const val KEY_VIDEO_MANUAL_MBPS = "video_manual_mbps"
         const val KEY_VIDEO_SYSTEM_AUDIO = "video_system_audio"
         const val KEY_MUTED_CONVS = "muted_conversation_ids"
+        const val KEY_E2EE_DEVICE_ID = "e2ee_device_id"
+        const val KEY_E2EE_PUB_SPKI = "e2ee_public_key_spki"
+        const val KEY_E2EE_PRIV_PKCS8 = "e2ee_private_key_pkcs8"
     }
 }

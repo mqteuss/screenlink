@@ -98,7 +98,8 @@ data class DirectReactionEvent(
 data class DirectTypingEvent(
     val senderId: String,
     val recipientId: String,
-    val typing: Boolean
+    val typing: Boolean,
+    val activity: String = "typing"
 )
 
 data class DirectAvatarUpdate(
@@ -189,39 +190,7 @@ class RealtimeDmClient(
     ): Boolean = withContext(Dispatchers.IO) {
         if (recipientId.isBlank() || accessToken.isNullOrBlank()) return@withContext false
         val topic = inboxTopic(recipientId)
-        val payload = buildJsonObject {
-            put("id", message.id)
-            put("senderId", message.senderId)
-            put("senderName", message.senderName)
-            put("senderHandle", message.senderHandle)
-            put("senderAvatar", message.senderAvatar)
-            put("recipientId", recipientId)
-            put("text", message.text)
-            put("sentAt", message.sentAt)
-            message.replyTo?.let { reply ->
-                put("replyTo", buildJsonObject {
-                    put("id", reply.id)
-                    put("senderName", reply.senderName)
-                    put("text", reply.text)
-                })
-            }
-            message.media?.let { media ->
-                put("media", buildJsonObject {
-                    put("id", media.id)
-                    put("kind", media.kind)
-                    put("mime", media.mime)
-                    put("name", media.name)
-                    put("size", media.size)
-                    put("width", media.width)
-                    put("height", media.height)
-                    put("durationMs", media.durationMs)
-                    put("totalChunks", media.totalChunks)
-                    if (!media.thumbBase64.isNullOrBlank()) {
-                        put("thumbBase64", media.thumbBase64)
-                    }
-                })
-            }
-        }
+        val payload = buildDmPayload(recipientId, message)
         sendBroadcastEvent(topic = topic, event = EVENT_DM, payload = payload, accessToken = accessToken)
     }
 
@@ -287,12 +256,7 @@ class RealtimeDmClient(
     ): Boolean = withContext(Dispatchers.IO) {
         if (recipientId.isBlank() || messageId.isBlank() || emoji.isBlank() || accessToken.isNullOrBlank()) return@withContext false
         val topic = inboxTopic(recipientId)
-        val payload = buildJsonObject {
-            put("messageId", messageId)
-            put("senderId", senderId)
-            put("recipientId", recipientId)
-            put("emoji", emoji)
-        }
+        val payload = buildReactionPayload(recipientId, messageId, senderId, emoji)
         sendBroadcastEvent(topic = topic, event = EVENT_DM_REACT, payload = payload, accessToken = accessToken)
     }
 
@@ -300,14 +264,17 @@ class RealtimeDmClient(
         recipientId: String,
         senderId: String,
         typing: Boolean,
+        activity: String = "typing",
         accessToken: String?
     ): Boolean = withContext(Dispatchers.IO) {
         if (recipientId.isBlank() || senderId.isBlank() || accessToken.isNullOrBlank()) return@withContext false
         val topic = inboxTopic(recipientId)
+        val safeActivity = if (activity.equals("recording", ignoreCase = true)) "recording" else "typing"
         val payload = buildJsonObject {
             put("senderId", senderId)
             put("recipientId", recipientId)
             put("typing", typing)
+            put("activity", safeActivity)
         }
         sendBroadcastEvent(topic = topic, event = EVENT_DM_TYPING, payload = payload, accessToken = accessToken)
     }
@@ -320,14 +287,8 @@ class RealtimeDmClient(
         accessToken: String?
     ): Boolean = withContext(Dispatchers.IO) {
         if (recipientId.isBlank() || senderId.isBlank() || accessToken.isNullOrBlank()) return@withContext false
-        val safeAvatar = ScreenLinkProtocol.normalizeAvatar(avatar)
         val topic = inboxTopic(recipientId)
-        val payload = buildJsonObject {
-            put("senderId", senderId)
-            put("recipientId", recipientId)
-            put("avatar", safeAvatar)
-            put("updatedAt", updatedAt)
-        }
+        val payload = buildAvatarPayload(recipientId, senderId, avatar, updatedAt)
         sendBroadcastEvent(topic = topic, event = EVENT_DM_AVATAR, payload = payload, accessToken = accessToken)
     }
 
@@ -526,6 +487,66 @@ class RealtimeDmClient(
             }.toString()
         }
 
+        fun buildDmPayload(recipientId: String, message: IncomingDirectMessage): JsonObject {
+            return buildJsonObject {
+                put("id", message.id)
+                put("senderId", message.senderId)
+                put("senderName", message.senderName)
+                put("senderHandle", message.senderHandle)
+                put("senderAvatar", message.senderAvatar)
+                put("recipientId", recipientId)
+                put("text", message.text)
+                put("sentAt", message.sentAt)
+                message.replyTo?.let { reply ->
+                    put("replyTo", buildJsonObject {
+                        put("id", reply.id)
+                        put("senderName", reply.senderName)
+                        put("text", reply.text)
+                    })
+                }
+                message.media?.let { media ->
+                    put("media", buildJsonObject {
+                        put("id", media.id)
+                        put("kind", media.kind)
+                        put("mime", media.mime)
+                        put("name", media.name)
+                        put("size", media.size)
+                        put("width", media.width)
+                        put("height", media.height)
+                        put("durationMs", media.durationMs)
+                        put("totalChunks", media.totalChunks)
+                        if (!media.thumbBase64.isNullOrBlank()) {
+                            put("thumbBase64", media.thumbBase64)
+                        }
+                    })
+                }
+            }
+        }
+
+        fun buildReactionPayload(
+            recipientId: String,
+            messageId: String,
+            senderId: String,
+            emoji: String
+        ): JsonObject = buildJsonObject {
+            put("messageId", messageId)
+            put("senderId", senderId)
+            put("recipientId", recipientId)
+            put("emoji", emoji)
+        }
+
+        fun buildAvatarPayload(
+            recipientId: String,
+            senderId: String,
+            avatar: String,
+            updatedAt: Long = System.currentTimeMillis()
+        ): JsonObject = buildJsonObject {
+            put("senderId", senderId)
+            put("recipientId", recipientId)
+            put("avatar", ScreenLinkProtocol.normalizeAvatar(avatar))
+            put("updatedAt", updatedAt)
+        }
+
         fun parseIncomingBroadcastFrame(rawJson: String): ParsedBroadcastEvent? {
             val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
             val outerEvent = root.str("event") ?: return null
@@ -542,7 +563,10 @@ class RealtimeDmClient(
             } else {
                 return null
             }
+            return parseEventPayload(eventName, data)
+        }
 
+        fun parseEventPayload(eventName: String, data: JsonObject): ParsedBroadcastEvent? {
             return when (eventName) {
                 EVENT_DM -> {
                     val id = data.str("id")?.takeIf { it.isNotBlank() } ?: return null
@@ -673,11 +697,17 @@ class RealtimeDmClient(
                 EVENT_DM_TYPING -> {
                     val senderId = data.str("senderId")?.takeIf { it.isNotBlank() } ?: return null
                     val typing = data.boolFlexible("typing") ?: return null
+                    val activity = if (data.str("activity")?.equals("recording", ignoreCase = true) == true) {
+                        "recording"
+                    } else {
+                        "typing"
+                    }
                     ParsedBroadcastEvent.Typing(
                         DirectTypingEvent(
                             senderId = senderId,
                             recipientId = data.str("recipientId").orEmpty(),
-                            typing = typing
+                            typing = typing,
+                            activity = activity
                         )
                     )
                 }

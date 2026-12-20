@@ -46,11 +46,27 @@ import {
   sliceMediaIntoChunks
 } from './mediaHelpers';
 import {
+  decryptRelayEnvelope,
+  encryptRelayEnvelope,
+  getOrCreateLocalE2eeDevice,
+  type E2eeEnvelope,
+  type E2eeLocalDevice
+} from './e2eeCrypto';
+import {
   acceptFriendRequest,
+  deleteRelayRowByMessageId,
+  deleteRelayRowsByIds,
+  enqueueEncryptedRelayRows,
   ensureOwnProfile,
   fetchFriendsSnapshot,
+  fetchPendingRelayRows,
+  fetchRecipientE2eeDevices,
+  registerE2eeDevice,
   removeFriendship,
   respondToRoomInvite,
+  sanitizeIncomingAvatarPayload,
+  sanitizeIncomingDmPayload,
+  sanitizeIncomingReactionPayload,
   sendDirectAvatarBroadcast,
   sendDirectAvatarRequest,
   sendDirectMediaChunk,
@@ -66,11 +82,15 @@ import {
   signUpAccount,
   subscribeDirectMessages,
   subscribeFriendsRealtime,
+  subscribeRelayQueueInserts,
   supabase,
   syncCloudProfile,
   touchPresenceHeartbeat,
   type CloudProfile,
+  type EphemeralDmActivity,
+  type EphemeralDmAvatarPayload,
   type EphemeralDmPayload,
+  type EphemeralDmReactionPayload,
   type EphemeralMediaMeta,
   type FriendsSnapshot,
   type IncomingRoomInvite
@@ -1236,7 +1256,7 @@ export default function RoomApp() {
   const [sidebarOpenInRoom, setSidebarOpenInRoom] = useState<boolean>(() => window.matchMedia(SIDEBAR_DESKTOP_QUERY).matches);
   const [localConversations, setLocalConversations] = useState<LocalConversation[]>([]);
   const [activeDmMessages, setActiveDmMessages] = useState<LocalMessage[]>([]);
-  const [typingPeerIds, setTypingPeerIds] = useState<Set<string>>(() => new Set());
+  const [peerActivities, setPeerActivities] = useState<Record<string, EphemeralDmActivity>>({});
   const [mutedConversationIds, setMutedConversationIds] = useState<Set<string>>(() => {
     try {
       const raw = window.localStorage.getItem('screenlink:muted-conversations:v1');
@@ -1331,6 +1351,10 @@ export default function RoomApp() {
   const seenRoomInviteIdsRef = useRef<Set<string>>(new Set());
   const pendingFriendInviteIdsRef = useRef<Set<string>>(new Set());
   const typingTimersRef = useRef<Map<string, number>>(new Map());
+  const e2eeDeviceRef = useRef<E2eeLocalDevice | null>(null);
+  const e2eeRecipientCacheRef = useRef<Map<string, { fetchedAt: number; devices: Array<{ device_id: string; public_key_spki: string }> }>>(new Map());
+  const drainingRelayRef = useRef(false);
+  const drainQueuedAgainRef = useRef(false);
   const mediaRequestTimersRef = useRef<Map<string, number>>(new Map());
   const sentAvatarPeersRef = useRef<Set<string>>(new Set());
   const requestedAvatarPeersRef = useRef<Set<string>>(new Set());
@@ -3367,32 +3391,149 @@ export default function RoomApp() {
       }
     };
 
-    const setPeerTyping = (peerId: string, typing: boolean) => {
+    const setPeerActivity = (peerId: string, activity: EphemeralDmActivity | null) => {
       clearTypingTimer(peerId);
-      if (typing) {
-        setTypingPeerIds(prev => {
-          if (prev.has(peerId)) return prev;
-          const next = new Set(prev);
-          next.add(peerId);
-          return next;
+      if (activity) {
+        setPeerActivities(prev => {
+          if (prev[peerId] === activity) return prev;
+          return { ...prev, [peerId]: activity };
         });
         const timer = window.setTimeout(() => {
           typingTimersRef.current.delete(peerId);
-          setTypingPeerIds(prev => {
-            if (!prev.has(peerId)) return prev;
-            const next = new Set(prev);
-            next.delete(peerId);
+          setPeerActivities(prev => {
+            if (!(peerId in prev)) return prev;
+            const next = { ...prev };
+            delete next[peerId];
             return next;
           });
-        }, 3500);
+        }, 3800);
         typingTimersRef.current.set(peerId, timer);
       } else {
-        setTypingPeerIds(prev => {
-          if (!prev.has(peerId)) return prev;
-          const next = new Set(prev);
-          next.delete(peerId);
+        setPeerActivities(prev => {
+          if (!(peerId in prev)) return prev;
+          const next = { ...prev };
+          delete next[peerId];
           return next;
         });
+      }
+    };
+
+    const handleIncomingDm = async (payload: EphemeralDmPayload, fromLiveBroadcast: boolean): Promise<void> => {
+      if (!payload.senderId || payload.senderId === authUserId) return;
+      setPeerActivity(payload.senderId, null);
+      const convId = dmConversationId(payload.senderId);
+      const friendMatch = friendsSnapshotRef.current.friends.find(f => f.profile.id === payload.senderId);
+      const cachedConvAvatar = localConversationsRef.current.find(c => c.id === convId)?.avatar || '';
+      const title = friendMatch?.profile.display_name || payload.senderName || payload.senderHandle || 'Amigo';
+      const handle = friendMatch?.profile.username || payload.senderHandle || '';
+      const avatar = cachedConvAvatar.startsWith('data:image/')
+        ? cachedConvAvatar
+        : friendMatch?.profile.avatar || payload.senderAvatar || 'orbit';
+      const isOpenHere = activeViewRef.current === 'dm' && activeDmIdRef.current === convId;
+
+      const mediaAttachment: LocalMediaAttachment | undefined = payload.media
+        ? {
+            id: payload.media.id,
+            kind: payload.media.kind,
+            mime: payload.media.mime,
+            name: payload.media.name,
+            size: payload.media.size,
+            width: payload.media.width,
+            height: payload.media.height,
+            durationMs: payload.media.durationMs,
+            thumbBase64: payload.media.thumbBase64,
+            totalChunks: payload.media.totalChunks,
+            status: 'missing'
+          }
+        : undefined;
+
+      const msg: LocalMessage = {
+        id: payload.id,
+        conversationId: convId,
+        senderId: payload.senderId,
+        senderName: title,
+        text: payload.text,
+        sentAt: payload.sentAt,
+        system: false,
+        delivery: null,
+        ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+        ...(mediaAttachment ? { media: mediaAttachment } : {})
+      };
+
+      try {
+        const result = await saveMessage(msg, {
+          incrementUnread: !isOpenHere,
+          conversationMeta: {
+            kind: 'dm',
+            peerUserId: payload.senderId,
+            title,
+            handle,
+            avatar
+          }
+        });
+        if (isOpenHere && result.inserted) {
+          setActiveDmMessages(prev => {
+            if (prev.some(item => item.id === result.message.id)) return prev;
+            return [...prev, result.message].sort((a, b) => a.sentAt - b.sentAt);
+          });
+        }
+        if (!isOpenHere && result.inserted && !mutedConversationIdsRef.current.has(convId)) {
+          playSound('participantJoined');
+        }
+        void refreshLocalConversations();
+      } catch {
+        // Ignora erro local transitório; ack abaixo não será travado.
+      }
+
+      void sendDirectMessageAck({
+        messageId: payload.id,
+        senderId: authUserId,
+        recipientId: payload.senderId
+      }).catch(() => undefined);
+
+      if (fromLiveBroadcast && e2eeDeviceRef.current) {
+        void deleteRelayRowByMessageId(authUserId, e2eeDeviceRef.current.deviceId, payload.id);
+      }
+    };
+
+    const handleIncomingReaction = async (react: EphemeralDmReactionPayload): Promise<void> => {
+      if (!react.senderId || react.senderId === authUserId) return;
+      try {
+        const reactions: LocalReactionsMap = await toggleMessageReaction(react.messageId, react.emoji, react.senderId);
+        setActiveDmMessages(prev =>
+          prev.map(m => {
+            if (m.id !== react.messageId) return m;
+            const nextMsg = { ...m };
+            if (Object.keys(reactions).length > 0) nextMsg.reactions = reactions;
+            else delete nextMsg.reactions;
+            return nextMsg;
+          })
+        );
+      } catch {
+        // Ignora erro local de reação.
+      }
+    };
+
+    const handleIncomingAvatar = async (avatarPayload: EphemeralDmAvatarPayload): Promise<void> => {
+      if (!avatarPayload.senderId || avatarPayload.senderId === authUserId) return;
+      const friendMatch = friendsSnapshotRef.current.friends.find(f => f.profile.id === avatarPayload.senderId);
+      try {
+        await upsertConversation({
+          id: dmConversationId(avatarPayload.senderId),
+          kind: 'dm',
+          peerUserId: avatarPayload.senderId,
+          ...(friendMatch
+            ? {
+                title: friendMatch.profile.display_name || friendMatch.profile.username,
+                handle: friendMatch.profile.username
+              }
+            : {}),
+          avatar: avatarPayload.avatar,
+          forceAvatar: true
+        });
+        void refreshLocalConversations();
+      } catch {
+        // Ignora erro local de avatar.
       }
     };
 
@@ -3428,76 +3569,7 @@ export default function RoomApp() {
 
     const unsubscribeDm = subscribeDirectMessages(authUserId, {
       onMessage: payload => {
-        if (!payload.senderId || payload.senderId === authUserId) return;
-        setPeerTyping(payload.senderId, false);
-        const convId = dmConversationId(payload.senderId);
-        const friendMatch = friendsSnapshotRef.current.friends.find(f => f.profile.id === payload.senderId);
-        const cachedConvAvatar = localConversationsRef.current.find(c => c.id === convId)?.avatar || '';
-        const title = friendMatch?.profile.display_name || payload.senderName || payload.senderHandle || 'Amigo';
-        const handle = friendMatch?.profile.username || payload.senderHandle || '';
-        const avatar = cachedConvAvatar.startsWith('data:image/')
-          ? cachedConvAvatar
-          : friendMatch?.profile.avatar || payload.senderAvatar || 'orbit';
-        const isOpenHere = activeViewRef.current === 'dm' && activeDmIdRef.current === convId;
-
-        const mediaAttachment: LocalMediaAttachment | undefined = payload.media
-          ? {
-              id: payload.media.id,
-              kind: payload.media.kind,
-              mime: payload.media.mime,
-              name: payload.media.name,
-              size: payload.media.size,
-              width: payload.media.width,
-              height: payload.media.height,
-              durationMs: payload.media.durationMs,
-              thumbBase64: payload.media.thumbBase64,
-              totalChunks: payload.media.totalChunks,
-              status: 'missing'
-            }
-          : undefined;
-
-        const msg: LocalMessage = {
-          id: payload.id,
-          conversationId: convId,
-          senderId: payload.senderId,
-          senderName: title,
-          text: payload.text,
-          sentAt: payload.sentAt,
-          system: false,
-          delivery: null,
-          ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
-          ...(mediaAttachment ? { media: mediaAttachment } : {})
-        };
-
-        void saveMessage(msg, {
-          incrementUnread: !isOpenHere,
-          conversationMeta: {
-            kind: 'dm',
-            peerUserId: payload.senderId,
-            title,
-            handle,
-            avatar
-          }
-        })
-          .then(result => {
-            if (isOpenHere && result.inserted) {
-              setActiveDmMessages(prev => {
-                if (prev.some(item => item.id === result.message.id)) return prev;
-                return [...prev, result.message].sort((a, b) => a.sentAt - b.sentAt);
-              });
-            }
-            if (!isOpenHere && result.inserted && !mutedConversationIdsRef.current.has(convId)) {
-              playSound('participantJoined');
-            }
-            void refreshLocalConversations();
-          })
-          .catch(() => undefined);
-
-        void sendDirectMessageAck({
-          messageId: payload.id,
-          senderId: authUserId,
-          recipientId: payload.senderId
-        }).catch(() => undefined);
+        void handleIncomingDm(payload, true);
       },
       onAck: ack => {
         if (!ack.messageId) return;
@@ -3622,43 +3694,17 @@ export default function RoomApp() {
         })();
       },
       onReaction: react => {
-        if (!react.senderId || react.senderId === authUserId) return;
-        void toggleMessageReaction(react.messageId, react.emoji, react.senderId)
-          .then((reactions: LocalReactionsMap) => {
-            setActiveDmMessages(prev =>
-              prev.map(m => {
-                if (m.id !== react.messageId) return m;
-                const nextMsg = { ...m };
-                if (Object.keys(reactions).length > 0) nextMsg.reactions = reactions;
-                else delete nextMsg.reactions;
-                return nextMsg;
-              })
-            );
-          })
-          .catch(() => undefined);
+        void handleIncomingReaction(react);
       },
       onTyping: typing => {
         if (!typing.senderId || typing.senderId === authUserId) return;
-        setPeerTyping(typing.senderId, typing.typing);
+        const nextActivity: EphemeralDmActivity | null = typing.typing
+          ? (typing.activity === 'recording' ? 'recording' : 'typing')
+          : null;
+        setPeerActivity(typing.senderId, nextActivity);
       },
       onAvatar: avatarPayload => {
-        if (!avatarPayload.senderId || avatarPayload.senderId === authUserId) return;
-        const friendMatch = friendsSnapshotRef.current.friends.find(f => f.profile.id === avatarPayload.senderId);
-        void upsertConversation({
-          id: dmConversationId(avatarPayload.senderId),
-          kind: 'dm',
-          peerUserId: avatarPayload.senderId,
-          ...(friendMatch
-            ? {
-                title: friendMatch.profile.display_name || friendMatch.profile.username,
-                handle: friendMatch.profile.username
-              }
-            : {}),
-          avatar: avatarPayload.avatar,
-          forceAvatar: true
-        })
-          .then(() => refreshLocalConversations())
-          .catch(() => undefined);
+        void handleIncomingAvatar(avatarPayload);
       },
       onAvatarRequest: req => {
         if (!req.senderId || req.senderId === authUserId) return;
@@ -3673,8 +3719,92 @@ export default function RoomApp() {
       }
     });
 
+    let cancelled = false;
+
+    const drainPendingRelayQueue = async () => {
+      if (cancelled || authUserIdRef.current !== authUserId) return;
+      const device = e2eeDeviceRef.current;
+      if (!device) return;
+      if (drainingRelayRef.current) {
+        drainQueuedAgainRef.current = true;
+        return;
+      }
+      drainingRelayRef.current = true;
+      try {
+        do {
+          drainQueuedAgainRef.current = false;
+          const rows = await fetchPendingRelayRows(authUserId, device.deviceId);
+          if (rows.length === 0 || cancelled) break;
+          const idsToDelete: string[] = [];
+          for (const row of rows) {
+            if (cancelled) break;
+            const envelope = await decryptRelayEnvelope({
+              senderId: row.sender_id,
+              recipientId: row.recipient_id,
+              recipientDeviceId: row.recipient_device_id,
+              messageId: row.message_id,
+              epkSpki: row.epk_spki,
+              ivB64: row.iv_b64,
+              ciphertextB64: row.ciphertext_b64,
+              privateKey: device.privateKey
+            });
+            if (envelope) {
+              if (envelope.kind === 'dm') {
+                const dm = sanitizeIncomingDmPayload(envelope.payload);
+                if (dm && dm.senderId === row.sender_id && dm.recipientId === authUserId) {
+                  await handleIncomingDm(dm, false);
+                }
+              } else if (envelope.kind === 'dm-react') {
+                const react = sanitizeIncomingReactionPayload(envelope.payload);
+                if (react && react.senderId === row.sender_id && react.recipientId === authUserId) {
+                  await handleIncomingReaction(react);
+                }
+              } else if (envelope.kind === 'dm-avatar') {
+                const av = sanitizeIncomingAvatarPayload(envelope.payload);
+                if (av && av.senderId === row.sender_id && av.recipientId === authUserId) {
+                  await handleIncomingAvatar(av);
+                }
+              }
+            }
+            idsToDelete.push(row.id);
+          }
+          if (idsToDelete.length > 0) {
+            await deleteRelayRowsByIds(idsToDelete);
+          }
+        } while (drainQueuedAgainRef.current && !cancelled);
+      } finally {
+        drainingRelayRef.current = false;
+      }
+    };
+
+    void getOrCreateLocalE2eeDevice()
+      .then(async device => {
+        if (cancelled || authUserIdRef.current !== authUserId) return;
+        e2eeDeviceRef.current = device;
+        const platform = window.screenLinkDesktop?.isDesktop ? 'desktop' : 'web';
+        await registerE2eeDevice(authUserId, device.deviceId, device.publicKeySpki, platform);
+        await drainPendingRelayQueue();
+      })
+      .catch(() => undefined);
+
+    const unsubscribeRelay = subscribeRelayQueueInserts(authUserId, () => {
+      void drainPendingRelayQueue();
+    });
+
+    const handleWakeDrain = () => {
+      void drainPendingRelayQueue();
+    };
+    window.addEventListener('focus', handleWakeDrain);
+    window.addEventListener('online', handleWakeDrain);
+    const relayPollTimer = window.setInterval(handleWakeDrain, 30_000);
+
     return () => {
+      cancelled = true;
       unsubscribeDm();
+      unsubscribeRelay();
+      window.removeEventListener('focus', handleWakeDrain);
+      window.removeEventListener('online', handleWakeDrain);
+      window.clearInterval(relayPollTimer);
       for (const timer of typingTimersRef.current.values()) {
         window.clearTimeout(timer);
       }
@@ -3683,7 +3813,8 @@ export default function RoomApp() {
         window.clearTimeout(timer);
       }
       mediaRequestTimersRef.current.clear();
-      setTypingPeerIds(new Set());
+      e2eeRecipientCacheRef.current.clear();
+      setPeerActivities({});
     };
   }, [armMediaRequestTimer, authUserId, clearMediaRequestTimer, playSound, refreshLocalConversations]);
 
@@ -3715,6 +3846,56 @@ export default function RoomApp() {
         if (activeDmIdRef.current === convId) setActiveDmMessages([]);
       });
   }, [refreshLocalConversations]);
+
+  const enqueueE2eeForRecipient = useCallback(async (
+    recipientId: string,
+    messageId: string,
+    envelope: E2eeEnvelope
+  ): Promise<boolean> => {
+    const uid = authUserIdRef.current;
+    if (!uid || !recipientId || !messageId) return false;
+    try {
+      const now = Date.now();
+      const cached = e2eeRecipientCacheRef.current.get(recipientId);
+      const ttl = cached && cached.devices.length > 0 ? 120_000 : 15_000;
+      let devices: Array<{ device_id: string; public_key_spki: string }>;
+      if (cached && now - cached.fetchedAt < ttl) {
+        devices = cached.devices;
+      } else {
+        devices = await fetchRecipientE2eeDevices(recipientId);
+        e2eeRecipientCacheRef.current.set(recipientId, { fetchedAt: now, devices });
+      }
+      const myDeviceId = e2eeDeviceRef.current?.deviceId;
+      const targets = devices.filter(
+        d => !(recipientId === uid && myDeviceId && d.device_id === myDeviceId)
+      );
+      if (targets.length === 0) return false;
+      const rows = await Promise.all(
+        targets.map(async target => {
+          const encrypted = await encryptRelayEnvelope({
+            senderId: uid,
+            recipientId,
+            recipientDeviceId: target.device_id,
+            recipientPublicKeySpki: target.public_key_spki,
+            messageId,
+            envelope
+          });
+          return {
+            sender_id: uid,
+            recipient_id: recipientId,
+            recipient_device_id: target.device_id,
+            message_id: messageId,
+            epk_spki: encrypted.epkSpki,
+            iv_b64: encrypted.ivB64,
+            ciphertext_b64: encrypted.ciphertextB64
+          };
+        })
+      );
+      return await enqueueEncryptedRelayRows(rows);
+    } catch {
+      return false;
+    }
+  }, []);
 
   const handleSendDm = useCallback(async (
     peerUserId: string,
@@ -3839,7 +4020,11 @@ export default function RoomApp() {
       ...(ephemeralMedia ? { media: ephemeralMedia } : {})
     };
 
-    const sentOk = await sendDirectMessageBroadcast(payload);
+    const [broadcastOk, queueOk] = await Promise.all([
+      sendDirectMessageBroadcast(payload),
+      enqueueE2eeForRecipient(peerUserId, id, { kind: 'dm', payload })
+    ]);
+    const sentOk = broadcastOk || queueOk;
     if (!sentOk) {
       setActiveDmMessages(prev => prev.map(m => (m.id === id && m.delivery !== 'delivered' ? { ...m, delivery: 'failed' } : m)));
       void updateDelivery(id, 'failed').catch(() => undefined);
@@ -3861,7 +4046,7 @@ export default function RoomApp() {
       void updateDelivery(id, 'sent').catch(() => undefined);
     }
     return true;
-  }, [refreshLocalConversations]);
+  }, [enqueueE2eeForRecipient, refreshLocalConversations]);
 
   const handleSendAudio = useCallback(async (
     peerUserId: string,
@@ -3948,7 +4133,7 @@ export default function RoomApp() {
     }
 
     const ownAvatar = AVATARS.some(item => item.id === profileRef.current.avatar) ? profileRef.current.avatar : 'orbit';
-    const sentOk = await sendDirectMessageBroadcast({
+    const audioPayload: EphemeralDmPayload = {
       id,
       senderId: uid,
       senderName: profileRef.current.name,
@@ -3959,7 +4144,12 @@ export default function RoomApp() {
       sentAt,
       ...(replyTo ? { replyTo } : {}),
       media: ephemeralMedia
-    });
+    };
+    const [broadcastOk, queueOk] = await Promise.all([
+      sendDirectMessageBroadcast(audioPayload),
+      enqueueE2eeForRecipient(peerUserId, id, { kind: 'dm', payload: audioPayload })
+    ]);
+    const sentOk = broadcastOk || queueOk;
 
     if (!sentOk) {
       setActiveDmMessages(prev => prev.map(m => (m.id === id && m.delivery !== 'delivered' ? { ...m, delivery: 'failed' } : m)));
@@ -3982,7 +4172,7 @@ export default function RoomApp() {
       void updateDelivery(id, 'sent').catch(() => undefined);
     }
     return true;
-  }, [refreshLocalConversations]);
+  }, [enqueueE2eeForRecipient, refreshLocalConversations]);
 
   const handleRetryDm = useCallback((message: LocalMessage) => {
     const uid = authUserIdRef.current;
@@ -4017,7 +4207,7 @@ export default function RoomApp() {
         };
       }
 
-      const ok = await sendDirectMessageBroadcast({
+      const retryPayload: EphemeralDmPayload = {
         id: message.id,
         senderId: uid,
         senderName: profileRef.current.name,
@@ -4028,7 +4218,12 @@ export default function RoomApp() {
         sentAt: message.sentAt,
         ...(message.replyTo ? { replyTo: message.replyTo } : {}),
         ...(ephemeralMedia ? { media: ephemeralMedia } : {})
-      });
+      };
+      const [broadcastOk, queueOk] = await Promise.all([
+        sendDirectMessageBroadcast(retryPayload),
+        enqueueE2eeForRecipient(peerUserId, message.id, { kind: 'dm', payload: retryPayload })
+      ]);
+      const ok = broadcastOk || queueOk;
 
       if (ok) {
         let alreadyDelivered = false;
@@ -4048,7 +4243,7 @@ export default function RoomApp() {
         void updateDelivery(message.id, 'failed').catch(() => undefined);
       }
     })();
-  }, []);
+  }, [enqueueE2eeForRecipient]);
 
   const handleToggleDmReaction = useCallback((message: LocalMessage, emoji: string) => {
     const uid = authUserIdRef.current;
@@ -4071,14 +4266,20 @@ export default function RoomApp() {
       .catch(() => undefined);
 
     if (peerUserId) {
-      void sendDirectReaction({
+      const reactPayload: EphemeralDmReactionPayload = {
         messageId: message.id,
         senderId: uid,
         recipientId: peerUserId,
         emoji
-      }).catch(() => undefined);
+      };
+      void sendDirectReaction(reactPayload).catch(() => undefined);
+      const reactMsgId = `react:${message.id}:${uid}:${Date.now()}`;
+      void enqueueE2eeForRecipient(peerUserId, reactMsgId, {
+        kind: 'dm-react',
+        payload: reactPayload
+      });
     }
-  }, []);
+  }, [enqueueE2eeForRecipient]);
 
   const handleDeleteDmMessage = useCallback((message: LocalMessage) => {
     void deleteLocalMessage(message.id)
@@ -4113,13 +4314,14 @@ export default function RoomApp() {
     }).catch(() => undefined);
   }, [armMediaRequestTimer]);
 
-  const handleDmTypingChange = useCallback((peerUserId: string, typing: boolean) => {
+  const handleDmActivityChange = useCallback((peerUserId: string, activity: EphemeralDmActivity | null) => {
     const uid = authUserIdRef.current;
     if (!uid || !peerUserId) return;
     void sendDirectTyping({
       senderId: uid,
       recipientId: peerUserId,
-      typing
+      typing: activity !== null,
+      ...(activity ? { activity } : {})
     }).catch(() => undefined);
   }, []);
 
@@ -4418,12 +4620,17 @@ export default function RoomApp() {
       if (payloadAvatar.startsWith('data:image/') && friend.online) {
         sentAvatarPeersRef.current.add(`${peerId}:${avatarKey}`);
       }
-      void sendDirectAvatarBroadcast({
+      const avatarPayload: EphemeralDmAvatarPayload = {
         senderId: uid,
         recipientId: peerId,
         avatar: payloadAvatar,
         updatedAt: now
-      }).catch(() => undefined);
+      };
+      void sendDirectAvatarBroadcast(avatarPayload).catch(() => undefined);
+      void enqueueE2eeForRecipient(peerId, `avatar:${uid}:${now}`, {
+        kind: 'dm-avatar',
+        payload: avatarPayload
+      });
     }
   }
 
@@ -6736,7 +6943,7 @@ export default function RoomApp() {
           friends={friendsSnapshotWithAvatars.friends}
           incomingRequests={friendsSnapshot.incomingRequests}
           conversations={localConversations}
-          typingPeerIds={typingPeerIds}
+          peerActivities={peerActivities}
           mutedConversationIds={mutedConversationIds}
           inRoom={Boolean(session)}
           roomLabel={roomLabel}
@@ -6927,7 +7134,7 @@ export default function RoomApp() {
             peerHandle={activeDmPeer.handle}
             peerAvatar={activeDmPeer.avatar}
             peerOnline={activeDmPeer.online}
-            peerTyping={typingPeerIds.has(activeDmPeer.peerUserId)}
+            peerActivity={peerActivities[activeDmPeer.peerUserId] ?? null}
             selfUserId={authUserId || ''}
             messages={activeDmMessages}
             transferProgress={mediaTransferProgress}
@@ -6949,7 +7156,7 @@ export default function RoomApp() {
             onToggleReaction={handleToggleDmReaction}
             onDeleteMessage={handleDeleteDmMessage}
             onRequestMedia={handleRequestMissingMedia}
-            onTypingChange={handleDmTypingChange}
+            onActivityChange={handleDmActivityChange}
           />
         ) : (
           <main className="sl-lobby-pane">

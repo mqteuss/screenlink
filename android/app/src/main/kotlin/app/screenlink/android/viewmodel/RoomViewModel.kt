@@ -27,8 +27,11 @@ import app.screenlink.android.data.DirectMessageAck
 import app.screenlink.android.data.DirectReactionEvent
 import app.screenlink.android.data.DirectReplyPayload
 import app.screenlink.android.data.DirectTypingEvent
+import app.screenlink.android.data.E2eeCrypto
 import app.screenlink.android.data.IncomingDirectMessage
+import app.screenlink.android.data.LocalE2eeDevice
 import app.screenlink.android.data.LocalMessageDatabase
+import app.screenlink.android.data.ParsedBroadcastEvent
 import app.screenlink.android.data.ProfilePreferences
 import app.screenlink.android.data.RealtimeDmClient
 import app.screenlink.android.data.SupabaseRepository
@@ -44,6 +47,7 @@ import app.screenlink.android.model.MediaAttachment
 import app.screenlink.android.model.MediaKind
 import app.screenlink.android.model.MediaStatus
 import app.screenlink.android.model.OwnedRoomSession
+import app.screenlink.android.model.PeerActivity
 import app.screenlink.android.model.ReplyPreview
 import app.screenlink.android.model.RoomEntry
 import app.screenlink.android.model.RoomMode
@@ -62,6 +66,7 @@ import app.screenlink.android.webrtc.SignalingClient
 import app.screenlink.android.webrtc.WebRtcManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -71,12 +76,20 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import org.webrtc.EglBase
 import org.webrtc.VideoTrack
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -125,7 +138,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var lastTypingSentValue = false
     @Volatile
+    private var lastActivitySentValue: PeerActivity = PeerActivity.TYPING
+    @Volatile
     private var lastTypingRecipientId: String? = null
+    @Volatile
+    private var localE2eeDevice: LocalE2eeDevice = preferences.loadOrCreateE2eeDevice()
+    private val drainingRelay = AtomicBoolean(false)
+    private val e2eeJson = Json { ignoreUnknownKeys = true; isLenient = true }
     @Volatile
     private var chatSheetOpen = false
     @Volatile
@@ -164,6 +183,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         scope = viewModelScope,
         onIncomingDm = { dm ->
             viewModelScope.launch(Dispatchers.Main) { handleIncomingDm(dm) }
+            val deviceId = localE2eeDevice.deviceId
+            viewModelScope.launch(Dispatchers.IO) {
+                supabaseRepo.deleteRelayRowByMessageId(deviceId, dm.id)
+            }
         },
         onDmAck = { ack ->
             viewModelScope.launch(Dispatchers.Main) { handleDmAck(ack) }
@@ -353,7 +376,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         reloadConversations()
     }
 
-    fun notifyDirectTyping(typing: Boolean) {
+    fun notifyDirectTyping(typing: Boolean, activity: PeerActivity = PeerActivity.TYPING) {
         val state = _uiState.value
         val convId = state.activeDmConversationId ?: return
         val selfId = supabaseRepo.currentUserId ?: return
@@ -361,7 +384,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: return
         val now = System.currentTimeMillis()
         if (typing) {
-            if (lastTypingRecipientId == peerUserId && lastTypingSentValue && (now - lastTypingSentAtMs) < 2_000L) {
+            if (
+                lastTypingRecipientId == peerUserId &&
+                lastTypingSentValue &&
+                lastActivitySentValue == activity &&
+                (now - lastTypingSentAtMs) < 2_000L
+            ) {
                 return
             }
         } else {
@@ -371,6 +399,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         }
         lastTypingSentAtMs = now
         lastTypingSentValue = typing
+        lastActivitySentValue = activity
         lastTypingRecipientId = peerUserId
         viewModelScope.launch {
             val token = supabaseRepo.currentAccessToken()
@@ -378,6 +407,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 recipientId = peerUserId,
                 senderId = selfId,
                 typing = typing,
+                activity = if (activity == PeerActivity.RECORDING) "recording" else "typing",
                 accessToken = token
             )
         }
@@ -450,23 +480,33 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            val token = supabaseRepo.currentAccessToken()
-            val deliveredToRelay = dmClient.sendDm(
+            val outgoingDm = IncomingDirectMessage(
+                id = messageId,
+                senderId = selfId,
+                senderName = senderName,
+                senderHandle = senderHandle,
+                senderAvatar = senderAvatar,
                 recipientId = peerUserId,
-                message = IncomingDirectMessage(
-                    id = messageId,
-                    senderId = selfId,
-                    senderName = senderName,
-                    senderHandle = senderHandle,
-                    senderAvatar = senderAvatar,
-                    recipientId = peerUserId,
-                    text = text,
-                    sentAt = now,
-                    replyTo = replyTo?.let { DirectReplyPayload(it.id, it.senderName, it.text) }
-                ),
-                accessToken = token
+                text = text,
+                sentAt = now,
+                replyTo = replyTo?.let { DirectReplyPayload(it.id, it.senderName, it.text) }
             )
-            if (!deliveredToRelay) {
+            val dmPayload = RealtimeDmClient.buildDmPayload(peerUserId, outgoingDm)
+            val token = supabaseRepo.currentAccessToken()
+            val liveDeferred = async(Dispatchers.IO) {
+                dmClient.sendDm(recipientId = peerUserId, message = outgoingDm, accessToken = token)
+            }
+            val queueDeferred = async(Dispatchers.IO) {
+                enqueueE2eeEnvelope(
+                    recipientId = peerUserId,
+                    messageId = messageId,
+                    kind = RealtimeDmClient.EVENT_DM,
+                    payload = dmPayload
+                )
+            }
+            val deliveredLive = liveDeferred.await()
+            val queuedE2ee = queueDeferred.await()
+            if (!deliveredLive && !queuedE2ee) {
                 val updatedMsgs = withContext(Dispatchers.IO) {
                     localDb.updateMessageDelivery(messageId, ChatDelivery.FAILED)
                     localDb.getMessages(convId)
@@ -570,43 +610,53 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            val token = supabaseRepo.currentAccessToken()
-            val headerOk = dmClient.sendDm(
+            val outgoingDm = IncomingDirectMessage(
+                id = messageId,
+                senderId = selfId,
+                senderName = senderName,
+                senderHandle = senderHandle,
+                senderAvatar = senderAvatar,
                 recipientId = peerUserId,
-                message = IncomingDirectMessage(
-                    id = messageId,
-                    senderId = selfId,
-                    senderName = senderName,
-                    senderHandle = senderHandle,
-                    senderAvatar = senderAvatar,
-                    recipientId = peerUserId,
-                    text = normalizedCaption,
-                    sentAt = now,
-                    replyTo = replyTo?.let { DirectReplyPayload(it.id, it.senderName, it.text) },
-                    media = DirectMediaMetadata(
-                        id = mediaId,
-                        kind = when (prepared.kind) {
-                            MediaKind.VIDEO -> "video"
-                            MediaKind.AUDIO -> "audio"
-                            MediaKind.IMAGE -> "image"
-                        },
-                        mime = prepared.mime,
-                        name = prepared.name,
-                        size = prepared.bytes.size.toLong(),
-                        width = prepared.width,
-                        height = prepared.height,
-                        durationMs = prepared.durationMs,
-                        totalChunks = totalChunks,
-                        thumbBase64 = prepared.thumbBase64
-                    )
-                ),
-                accessToken = token
+                text = normalizedCaption,
+                sentAt = now,
+                replyTo = replyTo?.let { DirectReplyPayload(it.id, it.senderName, it.text) },
+                media = DirectMediaMetadata(
+                    id = mediaId,
+                    kind = when (prepared.kind) {
+                        MediaKind.VIDEO -> "video"
+                        MediaKind.AUDIO -> "audio"
+                        MediaKind.IMAGE -> "image"
+                    },
+                    mime = prepared.mime,
+                    name = prepared.name,
+                    size = prepared.bytes.size.toLong(),
+                    width = prepared.width,
+                    height = prepared.height,
+                    durationMs = prepared.durationMs,
+                    totalChunks = totalChunks,
+                    thumbBase64 = prepared.thumbBase64
+                )
             )
+            val dmPayload = RealtimeDmClient.buildDmPayload(peerUserId, outgoingDm)
+            val token = supabaseRepo.currentAccessToken()
+            val liveDeferred = async(Dispatchers.IO) {
+                dmClient.sendDm(recipientId = peerUserId, message = outgoingDm, accessToken = token)
+            }
+            val queueDeferred = async(Dispatchers.IO) {
+                enqueueE2eeEnvelope(
+                    recipientId = peerUserId,
+                    messageId = messageId,
+                    kind = RealtimeDmClient.EVENT_DM,
+                    payload = dmPayload
+                )
+            }
+            val headerOk = liveDeferred.await()
+            val queuedE2ee = queueDeferred.await()
             // On-demand download: do NOT auto-stream chunks; wait for recipient's dm-media-req.
             markMessageDeliveryAndClearProgress(
                 convId = convId,
                 messageId = messageId,
-                delivery = if (headerOk) ChatDelivery.SENT else ChatDelivery.FAILED
+                delivery = if (headerOk || queuedE2ee) ChatDelivery.SENT else ChatDelivery.FAILED
             )
         }
     }
@@ -729,39 +779,49 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            val token = supabaseRepo.currentAccessToken()
-            val headerOk = dmClient.sendDm(
+            val outgoingDm = IncomingDirectMessage(
+                id = messageId,
+                senderId = selfId,
+                senderName = senderName,
+                senderHandle = senderHandle,
+                senderAvatar = senderAvatar,
                 recipientId = peerUserId,
-                message = IncomingDirectMessage(
-                    id = messageId,
-                    senderId = selfId,
-                    senderName = senderName,
-                    senderHandle = senderHandle,
-                    senderAvatar = senderAvatar,
-                    recipientId = peerUserId,
-                    text = "",
-                    sentAt = now,
-                    replyTo = replyTo?.let { DirectReplyPayload(it.id, it.senderName, it.text) },
-                    media = DirectMediaMetadata(
-                        id = mediaId,
-                        kind = "audio",
-                        mime = "audio/mp4",
-                        name = "audio.m4a",
-                        size = byteCount.toLong(),
-                        width = 0,
-                        height = 0,
-                        durationMs = safeDurationMs,
-                        totalChunks = totalChunks,
-                        thumbBase64 = null
-                    )
-                ),
-                accessToken = token
+                text = "",
+                sentAt = now,
+                replyTo = replyTo?.let { DirectReplyPayload(it.id, it.senderName, it.text) },
+                media = DirectMediaMetadata(
+                    id = mediaId,
+                    kind = "audio",
+                    mime = "audio/mp4",
+                    name = "audio.m4a",
+                    size = byteCount.toLong(),
+                    width = 0,
+                    height = 0,
+                    durationMs = safeDurationMs,
+                    totalChunks = totalChunks,
+                    thumbBase64 = null
+                )
             )
+            val dmPayload = RealtimeDmClient.buildDmPayload(peerUserId, outgoingDm)
+            val token = supabaseRepo.currentAccessToken()
+            val liveDeferred = async(Dispatchers.IO) {
+                dmClient.sendDm(recipientId = peerUserId, message = outgoingDm, accessToken = token)
+            }
+            val queueDeferred = async(Dispatchers.IO) {
+                enqueueE2eeEnvelope(
+                    recipientId = peerUserId,
+                    messageId = messageId,
+                    kind = RealtimeDmClient.EVENT_DM,
+                    payload = dmPayload
+                )
+            }
+            val headerOk = liveDeferred.await()
+            val queuedE2ee = queueDeferred.await()
             // On-demand download: do NOT auto-stream chunks; wait for recipient's dm-media-req.
             markMessageDeliveryAndClearProgress(
                 convId = convId,
                 messageId = messageId,
-                delivery = if (headerOk) ChatDelivery.SENT else ChatDelivery.FAILED
+                delivery = if (headerOk || queuedE2ee) ChatDelivery.SENT else ChatDelivery.FAILED
             )
         }
     }
@@ -919,13 +979,25 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             val token = supabaseRepo.currentAccessToken()
-            dmClient.sendReaction(
-                recipientId = peerUserId,
-                messageId = messageId,
-                senderId = selfId,
-                emoji = emoji,
-                accessToken = token
-            )
+            val reactPayload = RealtimeDmClient.buildReactionPayload(peerUserId, messageId, selfId, emoji)
+            val reactMessageId = "react-$messageId-$selfId-${System.currentTimeMillis()}"
+            launch(Dispatchers.IO) {
+                dmClient.sendReaction(
+                    recipientId = peerUserId,
+                    messageId = messageId,
+                    senderId = selfId,
+                    emoji = emoji,
+                    accessToken = token
+                )
+            }
+            launch(Dispatchers.IO) {
+                enqueueE2eeEnvelope(
+                    recipientId = peerUserId,
+                    messageId = reactMessageId,
+                    kind = RealtimeDmClient.EVENT_DM_REACT,
+                    payload = reactPayload
+                )
+            }
         }
     }
 
@@ -948,6 +1020,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun handleIncomingDm(dm: IncomingDirectMessage) {
+        viewModelScope.launch {
+            persistIncomingDm(dm)
+        }
+    }
+
+    private suspend fun persistIncomingDm(dm: IncomingDirectMessage) {
         val selfId = supabaseRepo.currentUserId ?: return
         if (dm.senderId.isBlank() || dm.senderId == selfId) return
         val normalizedText = ScreenLinkProtocol.normalizeChatText(dm.text)
@@ -1011,23 +1089,23 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         // Clear typing indicator for sender since they sent a message
         typingClearJobs.remove(dm.senderId)?.cancel()
 
-        viewModelScope.launch {
-            val (inserted, msgs, convs) = withContext(Dispatchers.IO) {
-                val wasInserted = localDb.saveMessage(
-                    conversationId = convId,
-                    message = message,
-                    incrementUnread = !isOpen,
-                    conversationMeta = meta
-                )
-                if (isOpen) {
-                    localDb.markConversationRead(convId)
-                }
-                val loadedMsgs = if (isOpen) localDb.getMessages(convId) else emptyList()
-                Triple(wasInserted, loadedMsgs, localDb.listConversations())
+        val (inserted, msgs, convs) = withContext(Dispatchers.IO) {
+            val wasInserted = localDb.saveMessage(
+                conversationId = convId,
+                message = message,
+                incrementUnread = !isOpen,
+                conversationMeta = meta
+            )
+            if (isOpen) {
+                localDb.markConversationRead(convId)
             }
+            val loadedMsgs = if (isOpen) localDb.getMessages(convId) else emptyList()
+            Triple(wasInserted, loadedMsgs, localDb.listConversations())
+        }
+        withContext(Dispatchers.Main) {
             _uiState.update { state ->
                 state.copy(
-                    typingPeerIds = state.typingPeerIds - dm.senderId,
+                    peerActivities = state.peerActivities - dm.senderId,
                     conversations = convs,
                     activeDmMessages = if (state.activeDmConversationId == convId) msgs else state.activeDmMessages
                 )
@@ -1035,14 +1113,14 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             if (inserted && convId !in _uiState.value.mutedConversationIds) {
                 playCue(CallSoundCue.PARTICIPANT_JOINED)
             }
-            val token = supabaseRepo.currentAccessToken()
-            dmClient.sendAck(
-                recipientId = dm.senderId,
-                messageId = dm.id,
-                senderId = selfId,
-                accessToken = token
-            )
         }
+        val token = supabaseRepo.currentAccessToken()
+        dmClient.sendAck(
+            recipientId = dm.senderId,
+            messageId = dm.id,
+            senderId = selfId,
+            accessToken = token
+        )
     }
 
     private suspend fun handleIncomingMediaChunk(chunk: DirectMediaChunk) {
@@ -1145,12 +1223,18 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun handleIncomingReaction(event: DirectReactionEvent) {
+        viewModelScope.launch {
+            persistIncomingReaction(event)
+        }
+    }
+
+    private suspend fun persistIncomingReaction(event: DirectReactionEvent) {
         val selfId = supabaseRepo.currentUserId ?: return
         if (event.senderId == selfId) return
-        viewModelScope.launch {
-            val newReactions = withContext(Dispatchers.IO) {
-                localDb.toggleReaction(event.messageId, event.emoji, event.senderId)
-            }
+        val newReactions = withContext(Dispatchers.IO) {
+            localDb.toggleReaction(event.messageId, event.emoji, event.senderId)
+        }
+        withContext(Dispatchers.Main) {
             _uiState.update { state ->
                 if (state.activeDmMessages.any { it.id == event.messageId }) {
                     state.copy(
@@ -1170,24 +1254,35 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         if (event.senderId == selfId) return
         typingClearJobs.remove(event.senderId)?.cancel()
         if (event.typing) {
+            val activity = if (event.activity.equals("recording", ignoreCase = true)) {
+                PeerActivity.RECORDING
+            } else {
+                PeerActivity.TYPING
+            }
             _uiState.update { state ->
-                state.copy(typingPeerIds = state.typingPeerIds + event.senderId)
+                state.copy(peerActivities = state.peerActivities + (event.senderId to activity))
             }
             typingClearJobs[event.senderId] = viewModelScope.launch {
                 delay(3_500L)
                 _uiState.update { state ->
-                    state.copy(typingPeerIds = state.typingPeerIds - event.senderId)
+                    state.copy(peerActivities = state.peerActivities - event.senderId)
                 }
                 typingClearJobs.remove(event.senderId)
             }
         } else {
             _uiState.update { state ->
-                state.copy(typingPeerIds = state.typingPeerIds - event.senderId)
+                state.copy(peerActivities = state.peerActivities - event.senderId)
             }
         }
     }
 
     private fun handleIncomingAvatar(update: DirectAvatarUpdate) {
+        viewModelScope.launch {
+            persistIncomingAvatar(update)
+        }
+    }
+
+    private suspend fun persistIncomingAvatar(update: DirectAvatarUpdate) {
         val selfId = supabaseRepo.currentUserId ?: return
         if (update.senderId.isBlank() || update.senderId == selfId) return
         val normalized = ScreenLinkProtocol.normalizeAvatar(update.avatar)
@@ -1197,11 +1292,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             localPeerAvatars.remove(update.senderId)
         }
         val convId = LocalMessageDatabase.dmConversationId(update.senderId)
-        viewModelScope.launch {
-            val convs = withContext(Dispatchers.IO) {
-                localDb.updateConversationAvatar(convId, normalized)
-                localDb.listConversations()
-            }
+        val convs = withContext(Dispatchers.IO) {
+            localDb.updateConversationAvatar(convId, normalized)
+            localDb.listConversations()
+        }
+        withContext(Dispatchers.Main) {
             _uiState.update { state ->
                 state.copy(
                     conversations = convs,
@@ -1242,18 +1337,37 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val updatedAt = System.currentTimeMillis()
         val isCustom = avatar.startsWith("data:image/", ignoreCase = true)
         viewModelScope.launch {
-            val token = supabaseRepo.currentAccessToken() ?: return@launch
+            val token = supabaseRepo.currentAccessToken()
+            val avatarMessageId = "avatar-$selfId-$updatedAt"
             for (friend in friends) {
                 if (isCustom && friend.online) {
                     avatarBroadcastedToPeers.add(friend.profile.id)
                 }
-                dmClient.sendAvatarBroadcast(
+                val avatarPayload = RealtimeDmClient.buildAvatarPayload(
                     recipientId = friend.profile.id,
                     senderId = selfId,
                     avatar = avatar,
-                    updatedAt = updatedAt,
-                    accessToken = token
+                    updatedAt = updatedAt
                 )
+                if (!token.isNullOrBlank()) {
+                    launch(Dispatchers.IO) {
+                        dmClient.sendAvatarBroadcast(
+                            recipientId = friend.profile.id,
+                            senderId = selfId,
+                            avatar = avatar,
+                            updatedAt = updatedAt,
+                            accessToken = token
+                        )
+                    }
+                }
+                launch(Dispatchers.IO) {
+                    enqueueE2eeEnvelope(
+                        recipientId = friend.profile.id,
+                        messageId = avatarMessageId,
+                        kind = RealtimeDmClient.EVENT_DM_AVATAR,
+                        payload = avatarPayload
+                    )
+                }
             }
         }
     }
@@ -1783,6 +1897,135 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
+    fun onAppForeground() {
+        if (!supabaseRepo.isSignedIn) return
+        val uid = supabaseRepo.currentUserId
+        if (!uid.isNullOrBlank()) {
+            dmClient.connect(uid)
+        }
+        viewModelScope.launch {
+            val device = ensureLocalE2eeDevice()
+            supabaseRepo.registerE2eeDevice(device.deviceId, device.publicKeySpki)
+            drainPendingRelayQueue()
+            supabaseRepo.touchHeartbeat()
+            refreshFriendsNow()
+        }
+    }
+
+    private fun ensureLocalE2eeDevice(): LocalE2eeDevice {
+        val loaded = preferences.loadOrCreateE2eeDevice()
+        localE2eeDevice = loaded
+        return loaded
+    }
+
+    private suspend fun enqueueE2eeEnvelope(
+        recipientId: String,
+        messageId: String,
+        kind: String,
+        payload: JsonObject
+    ): Boolean {
+        val selfId = supabaseRepo.currentUserId ?: return false
+        if (recipientId.isBlank() || messageId.isBlank()) return false
+        val devices = supabaseRepo.fetchRecipientE2eeDevices(recipientId)
+        if (devices.isEmpty()) return false
+        val plaintextJson = buildJsonObject {
+            put("kind", kind)
+            put("payload", payload)
+        }.toString()
+        val rows = devices.mapNotNull { device ->
+            runCatching {
+                val env = E2eeCrypto.encryptEnvelope(
+                    senderId = selfId,
+                    recipientId = recipientId,
+                    recipientDeviceId = device.deviceId,
+                    recipientPublicKeySpki = device.publicKeySpki,
+                    messageId = messageId,
+                    plaintextJson = plaintextJson
+                )
+                buildJsonObject {
+                    put("sender_id", selfId)
+                    put("recipient_id", recipientId)
+                    put("recipient_device_id", device.deviceId)
+                    put("message_id", messageId)
+                    put("epk_spki", env.epkSpki)
+                    put("iv_b64", env.ivB64)
+                    put("ciphertext_b64", env.ciphertextB64)
+                }
+            }.getOrNull()
+        }
+        if (rows.isEmpty()) return false
+        return supabaseRepo.enqueueEncryptedRelayRows(rows)
+    }
+
+    private suspend fun drainPendingRelayQueue() {
+        val selfId = supabaseRepo.currentUserId ?: return
+        if (!drainingRelay.compareAndSet(false, true)) return
+        try {
+            val device = ensureLocalE2eeDevice()
+            val rows = supabaseRepo.fetchPendingRelayRows(device.deviceId)
+            if (rows.isEmpty()) return
+
+            val processedIds = ArrayList<String>(rows.size)
+            for (row in rows) {
+                if (row.recipientId != selfId || row.recipientDeviceId != device.deviceId) {
+                    continue
+                }
+                val plaintext = E2eeCrypto.decryptEnvelope(
+                    senderId = row.senderId,
+                    recipientId = row.recipientId,
+                    recipientDeviceId = row.recipientDeviceId,
+                    messageId = row.messageId,
+                    epkSpki = row.epkSpki,
+                    ivB64 = row.ivB64,
+                    ciphertextB64 = row.ciphertextB64,
+                    privateKeyPkcs8 = device.privateKeyPkcs8
+                )
+                if (plaintext.isNullOrBlank()) {
+                    processedIds.add(row.id)
+                    continue
+                }
+
+                val envelope = runCatching { e2eeJson.parseToJsonElement(plaintext).jsonObject }.getOrNull()
+                val kind = (envelope?.get("kind") as? JsonPrimitive)?.contentOrNull
+                val payload = runCatching { envelope?.get("payload")?.jsonObject }.getOrNull()
+                if (kind == null || payload == null) {
+                    processedIds.add(row.id)
+                    continue
+                }
+
+                when (val parsed = RealtimeDmClient.parseEventPayload(kind, payload)) {
+                    is ParsedBroadcastEvent.Dm -> {
+                        if (parsed.message.senderId == row.senderId) {
+                            persistIncomingDm(parsed.message)
+                        }
+                        processedIds.add(row.id)
+                    }
+
+                    is ParsedBroadcastEvent.React -> {
+                        if (parsed.reaction.senderId == row.senderId) {
+                            persistIncomingReaction(parsed.reaction)
+                        }
+                        processedIds.add(row.id)
+                    }
+
+                    is ParsedBroadcastEvent.Avatar -> {
+                        if (parsed.update.senderId == row.senderId) {
+                            persistIncomingAvatar(parsed.update)
+                        }
+                        processedIds.add(row.id)
+                    }
+
+                    else -> processedIds.add(row.id)
+                }
+            }
+            if (processedIds.isNotEmpty()) {
+                supabaseRepo.deleteRelayRowsByIds(processedIds)
+            }
+        } finally {
+            drainingRelay.set(false)
+        }
+    }
+
     private fun bootstrapSignedInSocial() {
         supabaseRepo.currentUserId?.let { dmClient.connect(it) }
         viewModelScope.launch {
@@ -1813,6 +2056,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+            val device = ensureLocalE2eeDevice()
+            supabaseRepo.registerE2eeDevice(device.deviceId, device.publicKeySpki)
+            drainPendingRelayQueue()
             supabaseRepo.touchHeartbeat()
             refreshFriendsNow()
             startFriendsPolling()
@@ -1827,6 +2073,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 delay(4_000L)
                 if (!supabaseRepo.isSignedIn) break
                 tick += 1
+                if (tick % 6 == 0) {
+                    drainPendingRelayQueue()
+                }
                 if (tick % 11 == 0) {
                     supabaseRepo.touchHeartbeat()
                 }
@@ -1985,7 +2234,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     friendsState = FriendsUiState(signedIn = false),
                     activeDmConversationId = null,
-                    activeDmMessages = emptyList()
+                    activeDmMessages = emptyList(),
+                    peerActivities = emptyMap()
                 )
             }
         }

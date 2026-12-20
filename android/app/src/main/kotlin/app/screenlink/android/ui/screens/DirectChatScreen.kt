@@ -174,6 +174,7 @@ import app.screenlink.android.model.ChatMessage
 import app.screenlink.android.model.MediaAttachment
 import app.screenlink.android.model.MediaKind
 import app.screenlink.android.model.MediaStatus
+import app.screenlink.android.model.PeerActivity
 import app.screenlink.android.model.ReplyPreview
 import app.screenlink.android.ui.components.AvatarBadge
 import app.screenlink.android.ui.theme.ScreenLinkColors
@@ -364,7 +365,7 @@ fun DirectChatScreen(
     peerHandle: String,
     peerAvatar: String,
     peerOnline: Boolean,
-    peerTyping: Boolean = false,
+    peerActivity: PeerActivity? = null,
     isMuted: Boolean = false,
     selfUserId: String,
     messages: List<ChatMessage>,
@@ -380,7 +381,7 @@ fun DirectChatScreen(
     onRequestMissingMedia: (messageId: String, mediaId: String) -> Unit = { _, _ -> },
     onToggleReaction: (messageId: String, emoji: String) -> Unit = { _, _ -> },
     onDeleteMessage: (messageId: String) -> Unit = {},
-    onTypingChanged: (Boolean) -> Unit = {},
+    onActivityChanged: (PeerActivity?) -> Unit = {},
     onToggleMute: () -> Unit = {},
     onClearMedia: () -> Unit = {},
     onClearConversation: () -> Unit
@@ -453,24 +454,24 @@ fun DirectChatScreen(
 
     fun cancelVoiceRecording() {
         releaseRecorderAndClear(deleteFile = true)
+        onActivityChanged(null)
     }
 
     fun finishAndSendVoiceRecording() {
         val currentReply = replyTarget
         val (file, elapsed) = releaseRecorderAndClear(deleteFile = false)
+        onActivityChanged(null)
         if (file == null || !file.isFile || file.length() <= 0L || elapsed < MIN_VOICE_RECORDING_MS) {
             file?.let { runCatching { it.delete() } }
             return
         }
         replyTarget = null
-        onTypingChanged(false)
         onSendAudio(file, elapsed.coerceAtMost(MAX_VOICE_RECORDING_MS), currentReply)
     }
 
     fun beginVoiceRecording() {
         if (isRecording) return
         audioPlayer.pauseIfPlaying()
-        onTypingChanged(false)
         val outFile = File(context.cacheDir, "rec_${System.currentTimeMillis()}.m4a")
         val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
@@ -503,6 +504,7 @@ fun DirectChatScreen(
             recordingElapsedMs = 0L
             recordingAmplitudes = List(5) { 0.2f }
             isRecording = true
+            onActivityChanged(PeerActivity.RECORDING)
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         } else {
             runCatching { recorder.reset() }
@@ -520,9 +522,18 @@ fun DirectChatScreen(
     }
 
     LaunchedEffect(isRecording) {
+        var lastPingAt = SystemClock.elapsedRealtime()
+        if (isRecording) {
+            onActivityChanged(PeerActivity.RECORDING)
+        }
         while (isActive && isRecording) {
-            val elapsed = (SystemClock.elapsedRealtime() - recordingStartElapsedMs).coerceAtLeast(0L)
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val elapsed = (nowElapsed - recordingStartElapsedMs).coerceAtLeast(0L)
             recordingElapsedMs = elapsed
+            if (nowElapsed - lastPingAt >= 2_000L) {
+                lastPingAt = nowElapsed
+                onActivityChanged(PeerActivity.RECORDING)
+            }
             val rawAmp = runCatching { activeRecorder?.maxAmplitude ?: 0 }.getOrDefault(0)
             val norm = (rawAmp.toFloat() / 16_000f).coerceIn(0.15f, 1f)
             recordingAmplitudes = recordingAmplitudes.drop(1) + norm
@@ -536,6 +547,7 @@ fun DirectChatScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            onActivityChanged(null)
             releaseRecorderAndClear(deleteFile = true)
             audioPlayer.stop()
         }
@@ -630,8 +642,10 @@ fun DirectChatScreen(
         }
     }
 
-    LaunchedEffect(draft) {
-        onTypingChanged(draft.isNotBlank())
+    LaunchedEffect(draft, isRecording) {
+        if (!isRecording) {
+            onActivityChanged(if (draft.isNotBlank()) PeerActivity.TYPING else null)
+        }
     }
 
     val canSend = draft.isNotBlank() || pendingMediaUri != null
@@ -645,12 +659,12 @@ fun DirectChatScreen(
             pendingMediaIsVideo = false
             draft = ""
             replyTarget = null
-            onTypingChanged(false)
+            onActivityChanged(null)
         } else if (draft.isNotBlank()) {
             if (onSendMessage(draft, currentReply)) {
                 draft = ""
                 replyTarget = null
-                onTypingChanged(false)
+                onActivityChanged(null)
             }
         }
     }
@@ -668,11 +682,11 @@ fun DirectChatScreen(
             .background(ScreenLinkColors.SurfaceTertiary)
             .imePadding()
     ) {
-        // Minimal Obsidian Top Bar (zero wireframe divider)
+        // Minimal Neutral Top Bar (zero wireframe divider)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(ScreenLinkColors.SurfaceSecondary)
+                .background(ScreenLinkColors.SurfaceBar)
                 .statusBarsPadding()
         ) {
             Row(
@@ -717,7 +731,7 @@ fun DirectChatScreen(
                                     if (peerOnline) ScreenLinkColors.AccentGreen
                                     else ScreenLinkColors.TextDisabled
                                 )
-                                .border(2.dp, ScreenLinkColors.SurfaceSecondary, CircleShape)
+                                .border(2.dp, ScreenLinkColors.SurfaceBar, CircleShape)
                         )
                     }
 
@@ -749,24 +763,25 @@ fun DirectChatScreen(
                             }
                         }
                         AnimatedContent(
-                            targetState = peerTyping,
+                            targetState = peerActivity,
                             transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
                             label = "chatHeaderStatus"
-                        ) { typing ->
+                        ) { activity ->
                             Text(
                                 text = when {
-                                    typing -> "digitando..."
+                                    activity == PeerActivity.RECORDING -> "gravando áudio..."
+                                    activity == PeerActivity.TYPING -> "digitando..."
                                     peerOnline -> "Online"
                                     peerHandle.isNotBlank() -> "@$peerHandle"
                                     else -> "Offline"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = when {
-                                    typing -> ScreenLinkColors.AccentGreen
+                                    activity != null -> ScreenLinkColors.AccentGreen
                                     peerOnline -> ScreenLinkColors.AccentGreen
                                     else -> ScreenLinkColors.TextTertiary
                                 },
-                                fontWeight = if (typing) FontWeight.Medium else FontWeight.Normal,
+                                fontWeight = if (activity != null) FontWeight.Medium else FontWeight.Normal,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1005,7 +1020,7 @@ fun DirectChatScreen(
                                             color = ScreenLinkColors.TextSecondary,
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(999.dp))
-                                                .background(Color(0xFF1A1A1E))
+                                                .background(ScreenLinkColors.SurfaceBar)
                                                 .padding(horizontal = 12.dp, vertical = 4.dp)
                                         )
                                     }
@@ -1079,8 +1094,8 @@ fun DirectChatScreen(
                         Brush.verticalGradient(
                             colors = listOf(
                                 Color.Transparent,
-                                Color(0xCC111113),
-                                Color(0xFF111113)
+                                ScreenLinkColors.SurfaceTertiary.copy(alpha = 0.80f),
+                                ScreenLinkColors.SurfaceTertiary
                             )
                         )
                     )
@@ -1151,7 +1166,7 @@ fun DirectChatScreen(
                                     spotColor = Color.Black.copy(alpha = 0.5f)
                                 )
                                 .clip(RoundedCornerShape(18.dp))
-                                .background(Color(0xFF1F1F24))
+                                .background(ScreenLinkColors.SurfaceFloating)
                                 .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1239,7 +1254,7 @@ fun DirectChatScreen(
                                     spotColor = Color.Black.copy(alpha = 0.6f)
                                 )
                                 .clip(RoundedCornerShape(28.dp))
-                                .background(Color(0xFF1F1F24))
+                                .background(ScreenLinkColors.SurfaceFloating)
                                 .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                             verticalAlignment = Alignment.Bottom,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1596,7 +1611,7 @@ private fun MessageBubbleRow(
     }
     val bubbleBg by animateColorAsState(
         targetValue = when {
-            highlighted -> Color(0xFF424256)
+            highlighted -> Color(0xFF4F4F4F)
             own -> ScreenLinkColors.BubbleOutgoing
             else -> ScreenLinkColors.BubbleIncoming
         },
@@ -1831,7 +1846,7 @@ private fun MessageBubbleRow(
                             .clip(RoundedCornerShape(999.dp))
                             .background(
                                 if (mine) ScreenLinkColors.BubbleOutgoing
-                                else Color(0xFF1C1C20)
+                                else ScreenLinkColors.SurfaceSecondary
                             )
                             .clickable { onToggleReaction(emoji) }
                             .padding(horizontal = 8.dp, vertical = 3.dp),
@@ -1881,7 +1896,7 @@ private fun VoiceRecordingBar(
                 spotColor = Color.Black.copy(alpha = 0.6f)
             )
             .clip(RoundedCornerShape(28.dp))
-            .background(Color(0xFF1F1F24))
+            .background(ScreenLinkColors.SurfaceFloating)
             .padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1927,12 +1942,18 @@ private fun VoiceRecordingBar(
                 maxLines = 1,
                 softWrap = false
             )
+            Text(
+                text = "Gravando áudio",
+                style = MaterialTheme.typography.labelSmall,
+                color = ScreenLinkColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
             Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(22.dp),
+                modifier = Modifier.height(22.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)
+                horizontalArrangement = Arrangement.spacedBy(3.5.dp, Alignment.End)
             ) {
                 amplitudes.forEach { level ->
                     val animatedHeight by animateFloatAsState(
@@ -2453,7 +2474,7 @@ private fun PendingMediaPreviewStrip(
                 spotColor = Color.Black.copy(alpha = 0.5f)
             )
             .clip(RoundedCornerShape(18.dp))
-            .background(Color(0xFF1F1F24))
+            .background(ScreenLinkColors.SurfaceFloating)
             .padding(8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)

@@ -3,25 +3,25 @@ package app.screenlink.android.ui.theme
 import androidx.compose.ui.graphics.Color
 
 object ScreenLinkColors {
-    // Refined obsidian tonal layering
-    val SurfaceTertiary = Color(0xFF111113)         // Deep canvas
-    val SurfaceBar = Color(0xFF151518)              // Top/bottom bars on home
-    val SurfaceSecondary = Color(0xFF18181B)        // Cards, headers, sheets
-    val SurfaceFloating = Color(0xFF202024)         // Floating composer, overflow menu, cards
-    val Surface = Color(0xFF222226)                 // Pills, inputs, incoming bubbles
-    val SurfaceFloatingHigh = Color(0xFF242429)     // Elevated tonal pills & overlays
-    val SurfaceElevated = Color(0xFF27272C)         // Dialogs, elevated containers
-    val SurfaceElevatedSecondary = Color(0xFF34343B)
+    // Pure neutral ChatGPT charcoal layering (zero blue cast: R == G == B)
+    val SurfaceTertiary = Color(0xFF212121)         // Main chat & list canvas
+    val SurfaceBar = Color(0xFF171717)              // Top bar & bottom nav
+    val SurfaceSecondary = Color(0xFF2A2A2A)        // Settings cards, chips, headers
+    val Surface = Color(0xFF2B2B2B)                 // Subtle pills, search bar, surfaces
+    val SurfaceFloating = Color(0xFF2F2F2F)         // Floating composer, overflow menu, cards
+    val SurfaceFloatingHigh = Color(0xFF383838)     // Elevated hover/active pills & overlays
+    val SurfaceElevated = Color(0xFF343434)         // Dialogs, elevated buttons
+    val SurfaceElevatedSecondary = Color(0xFF424242)
 
-    // Chat bubbles (borderless tonal contrast)
-    val BubbleIncoming = Color(0xFF222226)
-    val BubbleOutgoing = Color(0xFF2E2E36)
+    // Chat bubbles (borderless tonal contrast on #212121)
+    val BubbleIncoming = Color(0xFF2A2A2A)
+    val BubbleOutgoing = Color(0xFF3A3A3A)
 
     val TextPrimary = Color(0xFFFFFFFF)
-    val TextSecondary = Color(0xFFAFAFB8)
-    val TextTertiary = Color(0xFF8C8C96)
+    val TextSecondary = Color(0xFFB4B4B4)
+    val TextTertiary = Color(0xFF8E8E8E)
     val TextInverse = Color(0xFF0D0D0D)
-    val TextDisabled = Color(0xFF5A5A63)
+    val TextDisabled = Color(0xFF5E5E5E)
 
     val BorderSubtle = Color(0x0DFFFFFF)            // 5% hairline
     val Border = Color(0x16FFFFFF)                  // ~8.5%

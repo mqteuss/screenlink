@@ -516,10 +516,13 @@ export type EphemeralDmReactionPayload = {
   emoji: string;
 };
 
+export type EphemeralDmActivity = 'typing' | 'recording';
+
 export type EphemeralDmTypingPayload = {
   senderId: string;
   recipientId: string;
   typing: boolean;
+  activity?: EphemeralDmActivity;
 };
 
 export type EphemeralDmAckPayload = {
@@ -685,11 +688,51 @@ function isValidReactionPayload(raw: unknown): raw is EphemeralDmReactionPayload
 function isValidTypingPayload(raw: unknown): raw is EphemeralDmTypingPayload {
   if (!raw || typeof raw !== 'object') return false;
   const p = raw as Record<string, unknown>;
+  const validActivity = p.activity === undefined || p.activity === 'typing' || p.activity === 'recording';
   return (
     typeof p.senderId === 'string' && p.senderId.length > 0 &&
     typeof p.recipientId === 'string' && p.recipientId.length > 0 &&
-    typeof p.typing === 'boolean'
+    typeof p.typing === 'boolean' &&
+    validActivity
   );
+}
+
+export function sanitizeIncomingDmPayload(raw: unknown): EphemeralDmPayload | null {
+  if (!isValidDmPayload(raw)) return null;
+  const replyTo = sanitizeReplyMeta(raw.replyTo);
+  const media = sanitizeMediaMeta(raw.media);
+  return {
+    id: raw.id.slice(0, 128),
+    senderId: raw.senderId.slice(0, 128),
+    senderName: typeof raw.senderName === 'string' ? raw.senderName.slice(0, 64) : 'Participante',
+    senderHandle: typeof raw.senderHandle === 'string' ? raw.senderHandle.slice(0, 40) : '',
+    senderAvatar: typeof raw.senderAvatar === 'string' ? raw.senderAvatar : '',
+    recipientId: raw.recipientId.slice(0, 128),
+    text: raw.text.slice(0, 4_000),
+    sentAt: raw.sentAt,
+    ...(replyTo ? { replyTo } : {}),
+    ...(media ? { media } : {})
+  };
+}
+
+export function sanitizeIncomingReactionPayload(raw: unknown): EphemeralDmReactionPayload | null {
+  if (!isValidReactionPayload(raw)) return null;
+  return {
+    messageId: raw.messageId.slice(0, 128),
+    senderId: raw.senderId.slice(0, 128),
+    recipientId: raw.recipientId.slice(0, 128),
+    emoji: raw.emoji.trim().slice(0, 16)
+  };
+}
+
+export function sanitizeIncomingAvatarPayload(raw: unknown): EphemeralDmAvatarPayload | null {
+  if (!isValidAvatarPayload(raw)) return null;
+  return {
+    senderId: raw.senderId.slice(0, 128),
+    recipientId: raw.recipientId.slice(0, 128),
+    avatar: raw.avatar.trim(),
+    updatedAt: raw.updatedAt
+  };
 }
 
 function isValidAvatarPayload(raw: unknown): raw is EphemeralDmAvatarPayload {
@@ -732,21 +775,9 @@ export function subscribeDirectMessages(
 
   channel
     .on('broadcast', { event: 'dm' }, ({ payload }) => {
-      if (!isValidDmPayload(payload)) return;
-      const replyTo = sanitizeReplyMeta(payload.replyTo);
-      const media = sanitizeMediaMeta(payload.media);
-      callbacks.onMessage({
-        id: payload.id.slice(0, 128),
-        senderId: payload.senderId.slice(0, 128),
-        senderName: typeof payload.senderName === 'string' ? payload.senderName.slice(0, 64) : 'Participante',
-        senderHandle: typeof payload.senderHandle === 'string' ? payload.senderHandle.slice(0, 40) : '',
-        senderAvatar: typeof payload.senderAvatar === 'string' ? payload.senderAvatar : '',
-        recipientId: payload.recipientId.slice(0, 128),
-        text: payload.text.slice(0, 4_000),
-        sentAt: payload.sentAt,
-        ...(replyTo ? { replyTo } : {}),
-        ...(media ? { media } : {})
-      });
+      const sanitized = sanitizeIncomingDmPayload(payload);
+      if (!sanitized) return;
+      callbacks.onMessage(sanitized);
     })
     .on('broadcast', { event: 'dm-ack' }, ({ payload }) => {
       if (!isValidDmAckPayload(payload)) return;
@@ -778,30 +809,25 @@ export function subscribeDirectMessages(
       });
     })
     .on('broadcast', { event: 'dm-react' }, ({ payload }) => {
-      if (!callbacks.onReaction || !isValidReactionPayload(payload)) return;
-      callbacks.onReaction({
-        messageId: payload.messageId.slice(0, 128),
-        senderId: payload.senderId.slice(0, 128),
-        recipientId: payload.recipientId.slice(0, 128),
-        emoji: payload.emoji.trim().slice(0, 16)
-      });
+      if (!callbacks.onReaction) return;
+      const sanitized = sanitizeIncomingReactionPayload(payload);
+      if (!sanitized) return;
+      callbacks.onReaction(sanitized);
     })
     .on('broadcast', { event: 'dm-typing' }, ({ payload }) => {
       if (!callbacks.onTyping || !isValidTypingPayload(payload)) return;
       callbacks.onTyping({
         senderId: payload.senderId.slice(0, 128),
         recipientId: payload.recipientId.slice(0, 128),
-        typing: payload.typing
+        typing: payload.typing,
+        activity: payload.activity === 'recording' ? 'recording' : 'typing'
       });
     })
     .on('broadcast', { event: 'dm-avatar' }, ({ payload }) => {
-      if (!callbacks.onAvatar || !isValidAvatarPayload(payload)) return;
-      callbacks.onAvatar({
-        senderId: payload.senderId.slice(0, 128),
-        recipientId: payload.recipientId.slice(0, 128),
-        avatar: payload.avatar.trim(),
-        updatedAt: payload.updatedAt
-      });
+      if (!callbacks.onAvatar) return;
+      const sanitized = sanitizeIncomingAvatarPayload(payload);
+      if (!sanitized) return;
+      callbacks.onAvatar(sanitized);
     })
     .on('broadcast', { event: 'dm-avatar-req' }, ({ payload }) => {
       if (!callbacks.onAvatarRequest || !isValidAvatarReqPayload(payload)) return;
@@ -913,4 +939,170 @@ export async function sendDirectAvatarRequest(payload: EphemeralDmAvatarReqPaylo
     senderId: payload.senderId.slice(0, 128),
     recipientId: payload.recipientId.slice(0, 128)
   });
+}
+
+/* ==========================================================================
+   E2EE Device Registry & Auto-Deleting Encrypted Offline Relay Queue
+   ZERO plaintext ever enters Postgres — only ECDH P-256 + AES-256-GCM ciphertexts.
+   ========================================================================== */
+
+export type RelayQueueRow = {
+  id: string;
+  sender_id: string;
+  recipient_id: string;
+  recipient_device_id: string;
+  message_id: string;
+  epk_spki: string;
+  iv_b64: string;
+  ciphertext_b64: string;
+  created_at: string;
+};
+
+export type RelayQueueInsertRow = {
+  sender_id: string;
+  recipient_id: string;
+  recipient_device_id: string;
+  message_id: string;
+  epk_spki: string;
+  iv_b64: string;
+  ciphertext_b64: string;
+};
+
+export async function registerE2eeDevice(
+  userId: string,
+  deviceId: string,
+  publicKeySpki: string,
+  platform: 'web' | 'desktop'
+): Promise<boolean> {
+  if (!userId || !deviceId || !publicKeySpki) return false;
+  try {
+    const { error } = await supabase
+      .from('user_e2ee_devices')
+      .upsert(
+        {
+          user_id: userId,
+          device_id: deviceId,
+          public_key_spki: publicKeySpki,
+          platform,
+          updated_at: new Date().toISOString()
+        },
+        { onConflict: 'user_id,device_id' }
+      );
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchRecipientE2eeDevices(
+  recipientId: string
+): Promise<Array<{ device_id: string; public_key_spki: string }>> {
+  if (!recipientId) return [];
+  try {
+    const { data, error } = await supabase
+      .from('user_e2ee_devices')
+      .select('device_id, public_key_spki')
+      .eq('user_id', recipientId)
+      .order('updated_at', { ascending: false })
+      .limit(10);
+    if (error || !Array.isArray(data)) return [];
+    return data.filter(
+      (row): row is { device_id: string; public_key_spki: string } =>
+        typeof row?.device_id === 'string' &&
+        row.device_id.length > 0 &&
+        typeof row?.public_key_spki === 'string' &&
+        row.public_key_spki.length > 0
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function enqueueEncryptedRelayRows(rows: RelayQueueInsertRow[]): Promise<boolean> {
+  if (rows.length === 0) return false;
+  try {
+    const { error } = await supabase
+      .from('dm_relay_queue')
+      .upsert(rows, {
+        onConflict: 'recipient_id,recipient_device_id,message_id',
+        ignoreDuplicates: true
+      });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchPendingRelayRows(
+  recipientId: string,
+  recipientDeviceId: string
+): Promise<RelayQueueRow[]> {
+  if (!recipientId || !recipientDeviceId) return [];
+  try {
+    const { data, error } = await supabase
+      .from('dm_relay_queue')
+      .select('id, sender_id, recipient_id, recipient_device_id, message_id, epk_spki, iv_b64, ciphertext_b64, created_at')
+      .eq('recipient_id', recipientId)
+      .eq('recipient_device_id', recipientDeviceId)
+      .order('created_at', { ascending: true })
+      .limit(100);
+    if (error || !Array.isArray(data)) return [];
+    return data as RelayQueueRow[];
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteRelayRowsByIds(ids: string[]): Promise<void> {
+  const uniqueIds = [...new Set(ids.filter(id => typeof id === 'string' && id.length > 0))];
+  if (uniqueIds.length === 0) return;
+  try {
+    await supabase.from('dm_relay_queue').delete().in('id', uniqueIds);
+  } catch {
+    // Melhor esforço; será removido no próximo ciclo de drenagem.
+  }
+}
+
+export async function deleteRelayRowByMessageId(
+  recipientId: string,
+  recipientDeviceId: string,
+  messageId: string
+): Promise<void> {
+  if (!recipientId || !recipientDeviceId || !messageId) return;
+  try {
+    await supabase
+      .from('dm_relay_queue')
+      .delete()
+      .eq('recipient_id', recipientId)
+      .eq('recipient_device_id', recipientDeviceId)
+      .eq('message_id', messageId);
+  } catch {
+    // Melhor esforço.
+  }
+}
+
+export function subscribeRelayQueueInserts(
+  recipientId: string,
+  onInsert: () => void
+): () => void {
+  if (!recipientId) return () => undefined;
+  const channel = supabase
+    .channel(`sl-relay-queue-${recipientId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'dm_relay_queue',
+        filter: `recipient_id=eq.${recipientId}`
+      },
+      () => {
+        onInsert();
+      }
+    )
+    .subscribe();
+
+  return () => {
+    void supabase.removeChannel(channel);
+  };
 }

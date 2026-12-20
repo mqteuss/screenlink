@@ -210,11 +210,32 @@ class RealtimeDmClientTest {
         val typingOn = RealtimeDmClient.parseIncomingBroadcastFrame(typingOnFrame)
         assertTrue(typingOn is ParsedBroadcastEvent.Typing)
         assertTrue((typingOn as ParsedBroadcastEvent.Typing).typing.typing)
+        assertEquals("typing", typingOn.typing.activity)
 
         val typingOffFrame = typingOnFrame.replace("true", "false")
         val typingOff = RealtimeDmClient.parseIncomingBroadcastFrame(typingOffFrame)
         assertTrue(typingOff is ParsedBroadcastEvent.Typing)
         assertFalse((typingOff as ParsedBroadcastEvent.Typing).typing.typing)
+
+        val recordingFrame = """
+            {
+              "event": "broadcast",
+              "payload": {
+                "event": "dm-typing",
+                "payload": {
+                  "senderId": "user-2",
+                  "recipientId": "user-1",
+                  "typing": true,
+                  "activity": "recording"
+                }
+              }
+            }
+        """.trimIndent()
+        val recording = RealtimeDmClient.parseIncomingBroadcastFrame(recordingFrame)
+        assertTrue(recording is ParsedBroadcastEvent.Typing)
+        val recEvent = (recording as ParsedBroadcastEvent.Typing).typing
+        assertTrue(recEvent.typing)
+        assertEquals("recording", recEvent.activity)
     }
 
     @Test
