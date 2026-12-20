@@ -1,5 +1,6 @@
 import { PasswordField } from './PasswordField';
 import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ChangeEvent, type FormEvent } from 'react';
+import { TrayResidenceControl } from './TrayResidenceControl';
 import { IncomingAlertsControl } from './IncomingAlertsControl';
 import { AVATARS, Avatar } from './Avatar';
 import { Icon, type IconName } from './Icons';
@@ -631,6 +632,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                     </button>
                   </div>
                   <IncomingAlertsControl />
+                  <TrayResidenceControl />
                   {props.interfaceSoundFeedback && (
                     <p className="interface-sound-feedback" role="status">
                       {props.interfaceSoundFeedback}

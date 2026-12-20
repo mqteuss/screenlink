@@ -247,6 +247,12 @@ contextBridge.exposeInMainWorld('screenLinkMessagesDb', Object.freeze({
   openStorageFolder: target => ipcRenderer.invoke('screenlink:messages:open-storage-folder', target)
 }));
 
+contextBridge.exposeInMainWorld('screenLinkTray', Object.freeze({
+  get: () => ipcRenderer.invoke('screenlink:tray:get'),
+  set: enabled => ipcRenderer.invoke('screenlink:tray:set', enabled),
+  setRoomActive: active => ipcRenderer.invoke('screenlink:tray:room-active', active)
+}));
+
 contextBridge.exposeInMainWorld('screenLinkAlerts', Object.freeze({
   supported: () => ipcRenderer.invoke('screenlink:alerts:supported'),
   show: kind => ipcRenderer.invoke('screenlink:alerts:show', kind),

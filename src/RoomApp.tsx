@@ -1279,6 +1279,8 @@ export default function RoomApp() {
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [session, setSession] = useState<Session | null>(() => initialInvite ? { invite: initialInvite } : initialOwner);
   const sessionRef = useRef(session);
+  const desktopRoomActive = Boolean(session);
+  useEffect(() => { void window.screenLinkTray?.setRoomActive?.(desktopRoomActive)?.catch(() => {}); }, [desktopRoomActive]);
   const roomGenerationRef = useRef(0);
   const [roomGeneration, setRoomGeneration] = useState(0);
   const [mode, setMode] = useState<RoomMode>(session ? 'connecting' : 'landing');

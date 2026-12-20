@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, Notification, powerSaveBlocker, session, shell } from 'electron';
+import { app, autoUpdater as nativeUpdater, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerSaveBlocker, session, shell, Tray } from 'electron';
+import { readFileSync } from 'node:fs';
 import { createServer as createNetServer } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -6,6 +7,7 @@ import { registerDisplayMedia } from './display-picker.mjs';
 import { mediaPermissionKind } from './media-permissions.mjs';
 import { registerProfileIpc } from './profile-store.mjs';
 import { registerMessagesDbIpc } from './messages-db.mjs';
+import { registerTrayResidence, restoreScreenLink } from './tray-residence.mjs';
 import { registerIncomingAlerts } from './incoming-alerts.mjs';
 import { registerAutoUpdates } from './update-manager.mjs';
 
@@ -29,6 +31,7 @@ let disposeMessagesDbIpc = null;
 let disposeDisplayMedia = null;
 let updateManager = null;
 let disposeIncomingAlerts = null;
+let trayResidence = null;
 let powerSaveBlockerId = null;
 let microphonePermissionState = 'prompt';
 let microphonePermissionRequest = null;
@@ -285,6 +288,10 @@ async function createMainWindow() {
   mainWindow = window;
   configureWindowSecurity(window);
   window.once('ready-to-show', () => window.show());
+  window.on('close', event => trayResidence?.beforeClose(event, window));
+  window.on('session-end', () => trayResidence?.beginQuit());
+  window.on('show', () => trayResidence?.windowShown());
+  window.webContents.on('did-navigate', () => trayResidence?.windowNavigated());
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null;
   });
@@ -292,10 +299,17 @@ async function createMainWindow() {
   return window;
 }
 
-async function bootstrap() {
-  if (powerSaveBlockerId === null || !powerSaveBlocker.isStarted(powerSaveBlockerId)) {
-    powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+function setCallPowerBehavior(active) {
+  const started = powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId);
+  if (active && !started) powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+  else if (!active && started) {
+    powerSaveBlocker.stop(powerSaveBlockerId);
+    powerSaveBlockerId = null;
   }
+}
+
+async function bootstrap() {
+  setCallPowerBehavior(true);
   configureSession();
   disposeIncomingAlerts = registerIncomingAlerts({ ipcMain, Notification, getWindow: () => mainWindow, isTrustedSender });
   disposeProfileIpc = registerProfileIpc({
@@ -317,6 +331,26 @@ async function bootstrap() {
     isTrustedSender
   });
 
+  trayResidence = registerTrayResidence({
+    app, nativeUpdater, ipcMain, Tray, Menu, isTrustedSender,
+    icon: () => nativeImage.createFromBuffer(readFileSync(path.join(APP_ROOT, 'dist', 'icons', 'icon-192.png'))),
+    getWindow: () => mainWindow,
+    preferenceFile: path.join(app.getPath('userData'), 'screenlink-tray.json'),
+    // Listening to messages in the tray must not keep the whole PC awake while idle.
+    onResidentIdle: idle => setCallPowerBehavior(!idle),
+    confirmEnable: async win => {
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question',
+        title: 'Manter o ScreenLink na bandeja?',
+        message: 'O ScreenLink continuará aberto em segundo plano.',
+        detail: 'Fechar a janela não encerra conexões nem chamadas. Para sair de verdade, clique com o botão direito no ícone do ScreenLink na bandeja e escolha “Sair”.',
+        buttons: ['Cancelar', 'Manter na bandeja'],
+        defaultId: 0, cancelId: 0, noLink: true
+      });
+      return response === 1;
+    }
+  });
+
   const window = await createMainWindow();
   const appUrl = await resolveAppUrl();
   appUrlToLoad = appUrl;
@@ -332,10 +366,7 @@ if (!hasSingleInstanceLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (!mainWindow) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+    restoreScreenLink(mainWindow);
   });
 
   app.whenReady()
@@ -360,16 +391,15 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
-  if (powerSaveBlockerId !== null && powerSaveBlocker.isStarted(powerSaveBlockerId)) {
-    powerSaveBlocker.stop(powerSaveBlockerId);
-  }
-  powerSaveBlockerId = null;
+  setCallPowerBehavior(false);
   disposeDisplayMedia?.();
   disposeDisplayMedia = null;
   disposeProfileIpc?.();
   disposeProfileIpc = null;
   disposeMessagesDbIpc?.();
   disposeMessagesDbIpc = null;
+  trayResidence?.dispose();
+  trayResidence = null;
   disposeIncomingAlerts?.();
   updateManager?.dispose();
   updateManager = null;

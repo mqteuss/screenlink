@@ -1,18 +1,21 @@
 // Launch with Electron, not Node. Real packaged front end + isolated profile, no account or OS notification.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, ipcMain, session } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, nativeImage, session } from 'electron';
+import { EventEmitter } from 'node:events';
+import { registerTrayResidence } from '../electron/tray-residence.mjs';
 import { registerIncomingAlerts } from '../electron/incoming-alerts.mjs';
 const root = fileURLToPath(new URL('../',import.meta.url));
 const dist = path.join(root,'dist');
 const profile = await mkdtemp(path.join(tmpdir(),'screenlink-alert-qa-'));
 app.setPath('userData',profile);
 app.whenReady().then(async()=>{
-  let win, server, dispose, exit=0;
+  let win, server, dispose, trayControl, exit=0;
   try {
     server = createServer(async(req,res)=>{
       try {
@@ -36,6 +39,22 @@ app.whenReady().then(async()=>{
     win=new BrowserWindow({show:false,width:1440,height:900,webPreferences:{
       preload:path.join(root,'electron','preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
     dispose=registerIncomingAlerts({ipcMain,Notification:NoToast,getWindow:()=>win,isTrustedSender:e=>e.senderFrame.url.startsWith(origin+'/')});
+    // Exercise the real renderer, preload, main-process handlers, preferences and icon decode
+    // without showing a QA app in the owner's working tray or opening a native consent dialog.
+    const simulatedTray = class extends EventEmitter {
+      isDestroyed(){ return false; }
+      setToolTip(){}
+      setContextMenu(menu){ assert.equal(menu.items[0].label, 'Abrir ScreenLink'); assert.equal(menu.items[2].label,'Sair'); }
+      destroy(){}
+    };
+    const controllerWindow = { webContents: win.webContents, isDestroyed: () => win.isDestroyed(), isVisible: () => true };
+    trayControl = registerTrayResidence({
+      app, ipcMain, Tray: simulatedTray, Menu,
+      preferenceFile: path.join(profile,'screenlink-tray.json'),
+      icon: () => nativeImage.createFromBuffer(readFileSync(path.join(dist,'icons','icon-192.png'))),
+      getWindow: () => controllerWindow, isTrustedSender: e => e.senderFrame.url.startsWith(origin+'/'),
+      confirmEnable: async () => true
+    });
     ipcMain.handle('screenlink:profile:load',()=>null);
     ipcMain.handle('screenlink:messages:list-conversations',()=>[]);
     ipcMain.handle('screenlink:update:get-state',()=>({status:'development',currentVersion:'1.0.21',version:'',notice:false,canAutoUpdate:false}));
@@ -57,10 +76,19 @@ app.whenReady().then(async()=>{
     assert.equal(await js("("+toggle+").getAttribute('aria-checked')"),'false');
     await js("("+toggle+").click()");
     await wait("("+toggle+")?.getAttribute('aria-checked') === 'true' && localStorage.getItem('screenlink.incoming-alerts.v1')==='true'",'Opt-in did not persist');
+    const keepInTray="[...document.querySelectorAll('button[role=switch]')].find(e=>e.offsetWidth && e.textContent.includes('Manter na bandeja ao fechar'))";
+    await wait("("+keepInTray+")?.getAttribute('aria-checked') === 'false'",'Default-off tray preference missing');
+    await js("("+keepInTray+").click()");
+    await wait("("+keepInTray+")?.getAttribute('aria-checked') === 'true'",'Tray preference could not be enabled');
+    assert.equal(JSON.parse(await readFile(path.join(profile,'screenlink-tray.json'),'utf8')).keepInTray,true);
     await win.loadURL(origin); await openSettings();
+    await wait("("+keepInTray+")?.getAttribute('aria-checked') === 'true'",'Reload lost tray preference');
+    await js("("+keepInTray+").click()");
+    await wait("("+keepInTray+")?.getAttribute('aria-checked') === 'false'",'Tray preference could not be disabled');
+    assert.equal(JSON.parse(await readFile(path.join(profile,'screenlink-tray.json'),'utf8')).keepInTray,false);
     await wait("("+toggle+")?.getAttribute('aria-checked')==='true'",'Reload lost opt-in');
     await js("("+toggle+").click()");
     await wait("("+toggle+")?.getAttribute('aria-checked')==='false' && localStorage.getItem('screenlink.incoming-alerts.v1')==='false'",'Opt-out did not persist');
-    console.log('PASS Electron: real dist → Configurações → Áudio e voz, default off, opt-in, reload, opt-out; IPC on trusted top frame. No OS toast posted.');
-  }catch(e){exit=1;console.error(e);}finally{dispose?.();win?.destroy();server?.close();app.exit(exit);}
+    console.log('PASS Electron: real dist → Configurações → Áudio e voz, default off, opt-in, reload, opt-out; IPC on trusted top frame. Tray preference and real menu/icon verified with isolated storage and mocked tray/confirmation. No OS toast posted.');
+  }catch(e){exit=1;console.error(e);}finally{trayControl?.dispose();dispose?.();win?.destroy();server?.close();app.exit(exit);}
 }).catch(e=>{console.error(e);app.exit(1);});

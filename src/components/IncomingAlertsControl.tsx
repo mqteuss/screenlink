@@ -54,7 +54,7 @@ export function IncomingAlertsControl() {
     <button className="voice-setting" role="switch" type="button" aria-checked={on}
       disabled={busy || permission === 'unsupported'} onClick={() => void toggle()}>
       <span><strong>Notificações de mensagens e chamadas</strong>
-        <small>{permission === 'unsupported' ? 'Indisponíveis nesta versão.' : 'Com a janela aberta em segundo plano. Sem exibir o conteúdo da mensagem.'}</small></span>
+        <small>{permission === 'unsupported' ? 'Indisponíveis nesta versão.' : 'Com o app aberto, inclusive em segundo plano. Sem mostrar o conteúdo da mensagem.'}</small></span>
       <MotionSwitch on={on} compact />
     </button>
     {feedback && <p className="interface-sound-feedback" role="status">{feedback}</p>}
