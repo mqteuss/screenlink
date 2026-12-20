@@ -104,6 +104,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import app.screenlink.android.ui.components.GlassSheetHandle
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -1168,6 +1169,7 @@ private fun CallDiagnosticSheet(
     }
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceTertiary,
@@ -1564,6 +1566,7 @@ private fun RoomMoreSheet(
     val participantCount = state.connectedParticipants.size.coerceAtLeast(1)
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceElevated,
@@ -1777,6 +1780,7 @@ private fun AudioBottomSheet(
     val audio = state.audioSettings
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceElevated,
@@ -2138,6 +2142,7 @@ private fun ChatBottomSheet(
     }
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceSecondary,
@@ -2450,6 +2455,7 @@ private fun ControlsBottomSheet(
     }
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceElevated,
@@ -2798,6 +2804,7 @@ private fun LeaveRoomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceElevated,

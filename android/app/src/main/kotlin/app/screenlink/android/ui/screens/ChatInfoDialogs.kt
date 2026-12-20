@@ -102,6 +102,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import app.screenlink.android.ui.components.MediaMotionBounds
+import app.screenlink.android.ui.components.glassScreenBounds
+import app.screenlink.android.ui.components.SegmentedOptionRow
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -657,7 +663,7 @@ internal fun SharedMediaGalleryDialog(
     activeAudioMessageId: String?,
     isAudioPlaying: Boolean,
     onToggleAudioPlay: (messageId: String, file: File, durationMs: Long) -> Unit,
-    onOpenMedia: (media: MediaAttachment, file: File) -> Unit,
+    onOpenMedia: (media: MediaAttachment, file: File, bounds: MediaMotionBounds?) -> Unit,
     onRequestMissingMedia: (messageId: String, mediaId: String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -759,65 +765,26 @@ internal fun SharedMediaGalleryDialog(
                     }
                 }
 
-                // 3 borderless pill tabs
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(ScreenLinkColors.SurfaceTertiary)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    for (tab in GalleryTab.entries) {
-                        val active = tab == selectedTab
-                        val bg by animateColorAsState(
-                            targetValue = if (active) ScreenLinkColors.BubbleOutgoing else Color.Transparent,
-                            animationSpec = tween(160, easing = FastOutSlowInEasing),
-                            label = "galleryTabBg"
-                        )
-                        val fg by animateColorAsState(
-                            targetValue = if (active) ScreenLinkColors.TextPrimary else ScreenLinkColors.TextSecondary,
-                            animationSpec = tween(160, easing = FastOutSlowInEasing),
-                            label = "galleryTabFg"
-                        )
+                SegmentedOptionRow(
+                    options = GalleryTab.entries.map { tab ->
                         val count = when (tab) {
                             GalleryTab.MEDIA -> visualItems.size
                             GalleryTab.AUDIO -> audioItems.size
                             GalleryTab.LINKS -> linkItems.size
                         }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 38.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(bg)
-                                .clickable { selectedTab = tab }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (count > 0) "${tab.label} ($count)" else tab.label,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                color = fg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
+                        tab to if (count > 0) "${tab.label} ($count)" else tab.label
+                    },
+                    selected = selectedTab, onSelect = { selectedTab = it },
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    itemRole = Role.Tab
+                )
             }
 
-            // Tab body
-            AnimatedContent(
-                targetState = selectedTab,
-                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
-                label = "galleryTabContent",
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) { tab ->
+            // Only the active pane accepts input. Preserve independent scroll positions.
+            val paneState = rememberSaveableStateHolder()
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                paneState.SaveableStateProvider(selectedTab.name) {
+                val tab = selectedTab
                 when (tab) {
                     GalleryTab.MEDIA -> {
                         if (visualItems.isEmpty()) {
@@ -838,7 +805,7 @@ internal fun SharedMediaGalleryDialog(
                                     GalleryMediaTile(
                                         media = media,
                                         transferProgress = mediaTransferProgress[msg.id],
-                                        onOpen = { file -> onOpenMedia(media, file) },
+                                        onOpen = { file, bounds -> onOpenMedia(media, file, bounds) },
                                         onRequestMissing = { onRequestMissingMedia(msg.id, media.id) }
                                     )
                                 }
@@ -911,6 +878,7 @@ internal fun SharedMediaGalleryDialog(
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -959,9 +927,10 @@ private fun GalleryEmptyState(
 private fun GalleryMediaTile(
     media: MediaAttachment,
     transferProgress: Float?,
-    onOpen: (File) -> Unit,
+    onOpen: (File, MediaMotionBounds?) -> Unit,
     onRequestMissing: () -> Unit
 ) {
+    val tile = remember { arrayOfNulls<LayoutCoordinates>(1) }
     val localFile = remember(media.localPath) {
         media.localPath?.let { File(it) }?.takeIf { it.isFile }
     }
@@ -984,10 +953,11 @@ private fun GalleryMediaTile(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
+            .onGloballyPositioned { tile[0] = it }
             .background(ScreenLinkColors.SurfaceSecondary)
             .clickable {
                 if (localFile != null && !isMissing) {
-                    onOpen(localFile)
+                    onOpen(localFile, tile[0]?.glassScreenBounds())
                 } else if (!isTransferring) {
                     onRequestMissing()
                 }

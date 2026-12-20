@@ -8,6 +8,9 @@ import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import app.screenlink.android.ui.components.glassMaterializeIn
+import app.screenlink.android.ui.components.glassMaterializeOut
+import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -804,11 +807,12 @@ fun SettingsScreen(
             }
         }
 
+        val reduced = rememberReducedMotionEnabled()
         // Transient notice pill
         AnimatedVisibility(
             visible = state.statusNotice.isNotBlank(),
-            enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
-            exit = fadeOut(tween(160)) + slideOutVertically(tween(180)) { it / 2 },
+            enter = glassMaterializeIn(reduced),
+            exit = glassMaterializeOut(reduced),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()

@@ -168,6 +168,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
+import androidx.compose.animation.core.Animatable
+import androidx.compose.ui.layout.LayoutCoordinates
+import app.screenlink.android.ui.components.MediaMotionBounds
+import app.screenlink.android.ui.components.glassScreenBounds
+import app.screenlink.android.ui.components.mediaMotionPose
+import app.screenlink.android.ui.components.glassMaterializeIn
+import app.screenlink.android.ui.components.glassMaterializeOut
+import app.screenlink.android.ui.motion.isCoroutineMotionReduced
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -377,7 +385,8 @@ private sealed interface ChatListItem {
 
 private data class LightboxMedia(
     val media: MediaAttachment,
-    val localFile: File
+    val localFile: File,
+    val source: MediaMotionBounds?
 )
 
 private data class MessageOverlayTarget(
@@ -887,7 +896,8 @@ fun DirectChatScreen(
             pendingJumpMessageId = null
             highlightedMessageId = match.id
             scope.launch {
-                listState.animateScrollToItem(inLoadedIdx + headerOffset)
+                if (reducedChatMotion || isCoroutineMotionReduced()) listState.scrollToItem(inLoadedIdx + headerOffset)
+                else listState.animateScrollToItem(inLoadedIdx + headerOffset)
             }
         } else {
             pendingJumpMessageId = match.id
@@ -1032,7 +1042,8 @@ fun DirectChatScreen(
                 total <= 1 || lastVisible >= total - 3
             }
             if (sentBySelf || nearBottom) {
-                listState.animateScrollToItem(listItems.lastIndex + currentHeaderOffset)
+                if (reducedChatMotion || isCoroutineMotionReduced()) listState.scrollToItem(listItems.lastIndex + currentHeaderOffset)
+                else listState.animateScrollToItem(listItems.lastIndex + currentHeaderOffset)
             }
         }
 
@@ -1557,9 +1568,9 @@ fun DirectChatScreen(
                                                     anchorBoundsInRoot = bounds
                                                 )
                                             },
-                                            onOpenMedia = { file ->
+                                            onOpenMedia = { file, bounds ->
                                                 msg.media?.let { media ->
-                                                    lightboxItem = LightboxMedia(media = media, localFile = file)
+                                                    lightboxItem = LightboxMedia(media = media, localFile = file, source = bounds)
                                                 }
                                             },
                                             onRequestMissingMedia = { media ->
@@ -1598,89 +1609,34 @@ fun DirectChatScreen(
                 }
             }
 
-            // Floating pill to return to latest messages when viewing older history window
-            androidx.compose.animation.AnimatedVisibility(
-                visible = hasNewerMessages,
-                enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.9f),
-                exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.9f),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 14.dp, bottom = 12.dp)
+            val showReturn = hasNewerMessages || showScrollToBottom
+            AnimatedVisibility(
+                visible = showReturn,
+                enter = glassMaterializeIn(reducedChatMotion), exit = glassMaterializeOut(reducedChatMotion),
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 12.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .shadow(
-                            elevation = 10.dp,
-                            shape = RoundedCornerShape(999.dp),
-                            ambientColor = Color.Black.copy(alpha = 0.55f),
-                            spotColor = Color.Black.copy(alpha = 0.55f)
-                        )
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(ScreenLinkColors.SurfaceFloatingHigh)
-                        .clickable(
-                            role = Role.Button,
-                            onClick = {
-                                pendingJumpMessageId = null
-                                pendingScrollToBottom = true
-                                onJumpToLatestMessages()
-                            }
-                        )
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                // A single action changes geometry, never two competing hit/focus targets.
+                Row(modifier = Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
+                    .clip(CircleShape).background(ScreenLinkColors.ControlGraphite)
+                    .border(1.dp, ScreenLinkColors.ControlBorder, CircleShape)
+                    .clickable(enabled = showReturn, role = Role.Button) {
+                        if (hasNewerMessages) {
+                            pendingJumpMessageId = null
+                            pendingScrollToBottom = true
+                            onJumpToLatestMessages()
+                        } else if (listItems.isNotEmpty()) scope.launch {
+                            val end = listItems.lastIndex + headerOffset
+                            if (reducedChatMotion || isCoroutineMotionReduced()) listState.scrollToItem(end)
+                            else listState.animateScrollToItem(end)
+                        }
+                    }.padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = null,
-                        tint = ScreenLinkColors.TextPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = "Voltar às mais recentes",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = ScreenLinkColors.TextPrimary
-                    )
-                }
-            }
-
-            // Floating scroll-to-bottom button cleanly positioned above composer
-            androidx.compose.animation.AnimatedVisibility(
-                visible = !hasNewerMessages && showScrollToBottom,
-                enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.8f),
-                exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.8f),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 14.dp, bottom = 12.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .shadow(
-                            elevation = 2.dp,
-                            shape = CircleShape,
-                            ambientColor = Color.Black.copy(alpha = 0.35f),
-                            spotColor = Color.Black.copy(alpha = 0.35f)
-                        )
-                        .clip(CircleShape)
-                        .background(ScreenLinkColors.ControlGraphite)
-                        .border(1.dp, ScreenLinkColors.ControlBorder, CircleShape)
-                        .clickable(role = Role.Button) {
-                            scope.launch {
-                                if (listItems.isNotEmpty()) {
-                                    listState.animateScrollToItem(listItems.lastIndex + headerOffset)
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = "Ir para o final",
-                        tint = ScreenLinkColors.IconPrimary,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    Icon(Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (hasNewerMessages) null else "Ir para o final",
+                        tint = ScreenLinkColors.IconPrimary, modifier = Modifier.size(22.dp))
+                    if (hasNewerMessages) Text("Voltar às mais recentes", Modifier.padding(start = 6.dp),
+                        style = MaterialTheme.typography.labelMedium, color = ScreenLinkColors.TextPrimary)
                 }
             }
         }
@@ -2184,8 +2140,8 @@ fun DirectChatScreen(
             onToggleAudioPlay = { msgId, file, durationMs ->
                 audioPlayer.togglePlay(msgId, file, durationMs)
             },
-            onOpenMedia = { media, file ->
-                lightboxItem = LightboxMedia(media = media, localFile = file)
+            onOpenMedia = { media, file, bounds ->
+                lightboxItem = LightboxMedia(media = media, localFile = file, source = bounds)
             },
             onRequestMissingMedia = onRequestMissingMedia,
             onDismiss = { galleryOpen = false }
@@ -2268,7 +2224,7 @@ private fun MessageBubbleRow(
     transferProgress: Float?,
     audioPlayer: AudioPlaybackState,
     onLongClick: (Rect) -> Unit,
-    onOpenMedia: (File) -> Unit,
+    onOpenMedia: (File, MediaMotionBounds?) -> Unit,
     onRequestMissingMedia: (MediaAttachment) -> Unit,
     onToggleReaction: (String) -> Unit,
     onRetry: () -> Unit,
@@ -2968,10 +2924,11 @@ private fun BorderlessMediaContent(
     media: MediaAttachment,
     transferProgress: Float?,
     maxWidth: androidx.compose.ui.unit.Dp,
-    onOpen: (File) -> Unit,
+    onOpen: (File, MediaMotionBounds?) -> Unit,
     onRequestMissing: () -> Unit,
     onLongClick: () -> Unit
 ) {
+    val tile = remember { arrayOfNulls<LayoutCoordinates>(1) }
     val ratio = remember(media.width, media.height) {
         if (media.width > 0 && media.height > 0) {
             (media.width.toFloat() / media.height.toFloat()).coerceIn(0.68f, 1.78f)
@@ -3006,11 +2963,12 @@ private fun BorderlessMediaContent(
             .widthIn(min = 180.dp, max = maxWidth)
             .fillMaxWidth()
             .aspectRatio(ratio)
+            .onGloballyPositioned { tile[0] = it }
             .background(ScreenLinkColors.SurfaceSecondary)
             .combinedClickable(
                 onClick = {
                     if (localFile != null && !isMissing) {
-                        onOpen(localFile)
+                        onOpen(localFile, tile[0]?.glassScreenBounds())
                     } else if (!isTransferring) {
                         onRequestMissing()
                     }
@@ -3604,28 +3562,39 @@ private fun MediaLightboxDialog(
     item: LightboxMedia,
     onDismiss: () -> Unit
 ) {
+    val reduced = rememberReducedMotionEnabled()
+    val isPhoto = item.media.kind != MediaKind.VIDEO
+    var closing by remember(item) { mutableStateOf(false) }
+    var target by remember(item) { mutableStateOf<MediaMotionBounds?>(null) }
+    val fullBitmap by produceState<ImageBitmap?>(null, item.localFile.absolutePath, isPhoto) {
+        if (isPhoto) value = withContext(Dispatchers.IO) { decodeSampledImage(item.localFile, 2048) }
+    }
+    val opening = remember(item) { Animatable(if (reduced || !isPhoto || item.source == null) 1f else 0f) }
+    val finish by rememberUpdatedState(onDismiss)
+    LaunchedEffect(closing, target, fullBitmap, reduced) {
+        if (closing) {
+            if (!reduced && isPhoto && target != null && fullBitmap != null && item.source != null)
+                opening.animateTo(0f, tween(140, easing = FastOutSlowInEasing))
+            finish()
+        } else if (reduced || !isPhoto || item.source == null) opening.snapTo(1f)
+        else if (target != null && fullBitmap != null) opening.animateTo(1f, tween(230, easing = FastOutSlowInEasing))
+    }
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { closing = true },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             dismissOnBackPress = true,
             dismissOnClickOutside = true
         )
     ) {
-        var visible by remember { mutableStateOf(false) }
-        LaunchedEffect(Unit) { visible = true }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
+                .onGloballyPositioned { target = it.glassScreenBounds() }
         ) {
-            AnimatedVisibility(
-                visible = visible,
-                enter = fadeIn(tween(180)) + scaleIn(tween(200, easing = FastOutSlowInEasing), initialScale = 0.94f),
-                exit = fadeOut(tween(140)),
-                modifier = Modifier.fillMaxSize()
-            ) {
+            Box(Modifier.fillMaxSize()) {
                 if (item.media.kind == MediaKind.VIDEO) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         AndroidView(
@@ -3645,31 +3614,37 @@ private fun MediaLightboxDialog(
                         )
                     }
                 } else {
-                    val fullBitmap by produceState<ImageBitmap?>(initialValue = null, item.localFile.absolutePath) {
-                        value = withContext(Dispatchers.IO) {
-                            decodeSampledImage(item.localFile, 2048)
-                        }
-                    }
+                    val zoomScope = rememberCoroutineScope()
+                    var zoomJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
                     var scale by remember { mutableFloatStateOf(1f) }
                     var offset by remember { mutableStateOf(Offset.Zero) }
 
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(Unit) {
+                            .pointerInput(reduced) {
                                 detectTapGestures(
                                     onDoubleTap = {
-                                        if (scale > 1.2f) {
-                                            scale = 1f
-                                            offset = Offset.Zero
-                                        } else {
-                                            scale = 2.5f
+                                        zoomJob?.cancel()
+                                        val dest = if (scale > 1.2f) 1f else 2.5f
+                                        val startOffset = offset
+                                        if (reduced) {
+                                            scale = dest
+                                            if (dest == 1f) offset = Offset.Zero
+                                        } else zoomJob = zoomScope.launch {
+                                            val from = scale
+                                            Animatable(0f).animateTo(1f, tween(185, easing = FastOutSlowInEasing)) {
+                                                scale = from + (dest - from) * value
+                                                if (dest == 1f) offset = startOffset * (1f - value)
+                                            }
                                         }
                                     }
                                 )
                             }
                             .pointerInput(Unit) {
                                 detectTransformGestures { _, pan, zoom, _ ->
+                                    zoomJob?.cancel()
+                                    zoomJob = null
                                     val nextScale = (scale * zoom).coerceIn(1f, 4f)
                                     scale = nextScale
                                     offset = if (nextScale > 1.01f) offset + pan else Offset.Zero
@@ -3678,6 +3653,9 @@ private fun MediaLightboxDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         fullBitmap?.let { img ->
+                            val fitted = remember(img, target) {
+                                app.screenlink.android.ui.components.fittedMediaBounds(target, img.width, img.height)
+                            }
                             Image(
                                 bitmap = img,
                                 contentDescription = "Foto em tela cheia",
@@ -3685,10 +3663,13 @@ private fun MediaLightboxDialog(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
-                                        scaleX = scale
-                                        scaleY = scale
-                                        translationX = offset.x
-                                        translationY = offset.y
+                                        val p = if (reduced) 1f else opening.value
+                                        val pose = mediaMotionPose(item.source, fitted, p)
+                                        val zoom = 1f + (scale - 1f) * p
+                                        scaleX = zoom * pose.scale
+                                        scaleY = zoom * pose.scale
+                                        translationX = pose.dx + offset.x * p
+                                        translationY = pose.dy + offset.y * p
                                     }
                             )
                         } ?: CircularProgressIndicator(color = Color.White)
@@ -3697,12 +3678,12 @@ private fun MediaLightboxDialog(
             }
 
             IconButton(
-                onClick = onDismiss,
+                onClick = { closing = true },
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .padding(12.dp)
-                    .size(44.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .background(Color.Black.copy(alpha = 0.56f))
             ) {

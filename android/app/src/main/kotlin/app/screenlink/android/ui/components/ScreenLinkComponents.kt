@@ -2,6 +2,10 @@ package app.screenlink.android.ui.components
 
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.snap
+import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -333,9 +337,10 @@ fun ScreenLinkSlider(
     val dragged by interactions.collectIsDraggedAsState()
     val pressed by interactions.collectIsPressedAsState()
     val focused by interactions.collectIsFocusedAsState()
+    val reduced = rememberReducedMotionEnabled()
     val emphasis = animateFloatAsState(
         if (enabled && (dragged || pressed || hovered || focused)) 1f else 0f,
-        animationSpec = tween(120), label = "rangeEmphasis"
+        animationSpec = if (reduced) snap() else tween(120), label = "rangeEmphasis"
     )
     Slider(
         value = value.coerceIn(valueRange.start, valueRange.endInclusive),
@@ -396,11 +401,7 @@ fun AnimatedRoomCodePill(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.96f else 1f,
-        animationSpec = tween(120, easing = FastOutSlowInEasing),
-        label = "codePillScale"
-    )
+    val reduced = rememberReducedMotionEnabled()
     val bgColor by animateColorAsState(
         targetValue = when {
             copied || pressed -> ScreenLinkColors.ControlGraphiteActive
@@ -437,10 +438,6 @@ fun AnimatedRoomCodePill(
         modifier = modifier
             .heightIn(min = 48.dp)
             .widthIn(min = 48.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
             .clip(RoundedCornerShape(999.dp))
             .clickable(
                 enabled = joinCode.isNotBlank(),
@@ -456,7 +453,7 @@ fun AnimatedRoomCodePill(
         contentAlignment = Alignment.CenterStart
     ) {
         Row(
-            modifier = Modifier
+            modifier = Modifier.glassPress(interactionSource, reduced)
                 .heightIn(min = 38.dp)
                 .clip(RoundedCornerShape(999.dp))
                 .background(bgColor)
@@ -468,6 +465,7 @@ fun AnimatedRoomCodePill(
             AnimatedContent(
                 targetState = copied,
                 transitionSpec = {
+                    if (reduced) EnterTransition.None togetherWith ExitTransition.None else
                     (fadeIn(tween(160)) + scaleIn(tween(180, easing = FastOutSlowInEasing), initialScale = 0.72f)) togetherWith
                         (fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.72f))
                 },
@@ -484,6 +482,7 @@ fun AnimatedRoomCodePill(
             AnimatedContent(
                 targetState = copied,
                 transitionSpec = {
+                    if (reduced) EnterTransition.None togetherWith ExitTransition.None else
                     (fadeIn(tween(180, easing = FastOutSlowInEasing)) +
                         slideInVertically(tween(180, easing = FastOutSlowInEasing)) { it / 2 }) togetherWith
                         (fadeOut(tween(140)) +
@@ -542,11 +541,7 @@ fun AnimatedActionPillButton(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val focused by interactionSource.collectIsFocusedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.97f else 1f,
-        animationSpec = tween(120, easing = FastOutSlowInEasing),
-        label = "actionBtnScale"
-    )
+    val reduced = rememberReducedMotionEnabled()
     val bgColor by animateColorAsState(
         targetValue = when {
             filled -> ScreenLinkColors.PrimarySolid
@@ -581,12 +576,15 @@ fun AnimatedActionPillButton(
 
     Row(
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
             .heightIn(min = 48.dp)
             .widthIn(min = 48.dp)
+            .clickable(
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
+            .glassPress(interactionSource, reduced)
             .clip(RoundedCornerShape(999.dp))
             .background(bgColor)
             .then(
@@ -595,12 +593,6 @@ fun AnimatedActionPillButton(
                 } else {
                     Modifier
                 }
-            )
-            .clickable(
-                role = Role.Button,
-                interactionSource = interactionSource,
-                indication = LocalIndication.current,
-                onClick = onClick
             )
             .semantics(mergeDescendants = true) {
                 if (active) {
@@ -614,6 +606,7 @@ fun AnimatedActionPillButton(
         AnimatedContent(
             targetState = active,
             transitionSpec = {
+                    if (reduced) EnterTransition.None togetherWith ExitTransition.None else
                 (fadeIn(tween(150)) + scaleIn(tween(160), initialScale = 0.75f)) togetherWith
                     (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.75f))
             },
@@ -630,6 +623,7 @@ fun AnimatedActionPillButton(
         AnimatedContent(
             targetState = active,
             transitionSpec = {
+                    if (reduced) EnterTransition.None togetherWith ExitTransition.None else
                 (fadeIn(tween(160)) + slideInVertically(tween(160)) { it / 2 }) togetherWith
                     (fadeOut(tween(120)) + slideOutVertically(tween(120)) { -it / 2 })
             },
@@ -699,8 +693,10 @@ fun <T> SegmentedOptionRow(
     selected: T,
     enabled: Boolean = true,
     onSelect: (T) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    itemRole: Role = Role.RadioButton
 ) {
+    val reduced = rememberReducedMotionEnabled()
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -709,27 +705,14 @@ fun <T> SegmentedOptionRow(
             .clip(RoundedCornerShape(14.dp))
             .background(ScreenLinkColors.SurfaceAmoled)
             .border(1.dp, ScreenLinkColors.HairlineSubtle, RoundedCornerShape(14.dp))
-            .padding(3.dp),
+            .padding(3.dp)
+            .glassSelection(options.indexOfFirst { it.first == selected }, options.size, reduced),
         horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         for ((value, label) in options) {
             val isSelected = value == selected
             val interactionSource = remember(value) { MutableInteractionSource() }
             val focused by interactionSource.collectIsFocusedAsState()
-            val itemBg by animateColorAsState(
-                targetValue = if (isSelected) ScreenLinkColors.ControlGraphite else Color.Transparent,
-                animationSpec = tween(160, easing = FastOutSlowInEasing),
-                label = "segBg"
-            )
-            val itemBorder by animateColorAsState(
-                targetValue = when {
-                    focused -> ScreenLinkColors.FocusRing
-                    isSelected -> ScreenLinkColors.ControlBorder
-                    else -> Color.Transparent
-                },
-                animationSpec = tween(160, easing = FastOutSlowInEasing),
-                label = "segBorder"
-            )
             val textColor by animateColorAsState(
                 targetValue = when {
                     !enabled -> ScreenLinkColors.TextDisabled
@@ -744,16 +727,16 @@ fun <T> SegmentedOptionRow(
                     .weight(1f)
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(11.dp))
-                    .background(itemBg)
-                    .border(if (focused) 2.dp else 1.dp, itemBorder, RoundedCornerShape(11.dp))
                     .selectable(
                         selected = isSelected,
                         enabled = enabled,
-                        role = Role.RadioButton,
+                        role = itemRole,
                         interactionSource = interactionSource,
                         indication = LocalIndication.current,
                         onClick = { onSelect(value) }
                     )
+                    .then(if (focused) Modifier.border(2.dp, ScreenLinkColors.FocusRing, RoundedCornerShape(11.dp)) else Modifier)
+                    .glassPress(interactionSource, reduced)
                     .padding(horizontal = 4.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
