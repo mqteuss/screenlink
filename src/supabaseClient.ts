@@ -411,8 +411,9 @@ export async function sendDirectRoomInvite(params: {
   return { ok: true };
 }
 
-export async function respondToRoomInvite(inviteId: string, status: 'accepted' | 'declined'): Promise<void> {
-  await supabase.from('room_invites').update({ status }).eq('id', inviteId);
+export async function respondToRoomInvite(inviteId: string, status: 'accepted' | 'declined'): Promise<boolean> {
+  const { data, error } = await supabase.from('room_invites').update({ status }).eq('id', inviteId).select('id').maybeSingle();
+  return !error && Boolean(data);
 }
 
 export function subscribeFriendsRealtime(
