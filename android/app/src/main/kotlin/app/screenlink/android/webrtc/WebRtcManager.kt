@@ -73,7 +73,7 @@ import kotlin.math.roundToInt
 class WebRtcManager(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val onLocalOffer: (peerId: String, sdp: SessionDescriptionData) -> Unit,
+    private val onLocalOffer: (peerId: String, sdp: SessionDescriptionData) -> Boolean,
     private val onLocalAnswer: (peerId: String, sdp: SessionDescriptionData) -> Unit,
     private val onLocalIceCandidate: (peerId: String, candidate: IceCandidateData) -> Unit,
     private val onDataChannelOpen: (peerId: String) -> Unit,
@@ -104,7 +104,13 @@ class WebRtcManager(
         var prevTimestampUs: Double? = null,
         var prevPacketsSent: Long? = null,
         var prevPacketsLost: Long? = null,
-        var recoveryJob: Job? = null
+        val recovery: PeerRecoveryWindow = PeerRecoveryWindow(),
+        var recoveryJob: Job? = null,
+        var offerDeadlineJob: Job? = null,
+        var rollbackInProgress: Boolean = false,
+        var rollbackRevision: Long = 0L,
+        var rollbackDeadlineJob: Job? = null,
+        var deferredRemoteOffer: SessionDescriptionData? = null
     )
 
     private data class PeerStatsSnapshot(
@@ -139,6 +145,9 @@ class WebRtcManager(
     private val peers = ConcurrentHashMap<String, PeerSession>()
     private val peerCallbacks = CurrentPeerCallbacks<PeerSession>(::runRtc) { peers[it.peerId] }
     private val peerStatsSnapshots = ConcurrentHashMap<String, PeerStatsSnapshot>()
+    // Owned by the same executor as the peers; socket OPEN is not a room admission.
+    private var roomSignalingReady = false
+    private val signalablePeers = mutableSetOf<String>()
 
     @Volatile
     private var selfId: String = ""
@@ -597,17 +606,68 @@ class WebRtcManager(
         }
     }
 
-    fun restartDisconnectedPeers() {
+    fun onRoomSignalingUnavailable() {
+        runRtc { roomSignalingReady = false }
+    }
+
+    fun onRoomSignalingReady(remoteIds: Set<String>, resumed: Boolean) {
         runRtc {
-            for (session in peers.values) {
-                if (session.pc.connectionState() == PeerConnection.PeerConnectionState.DISCONNECTED) {
-                    restartPeerIce(session)
+            roomSignalingReady = true
+            signalablePeers.clear()
+            signalablePeers.addAll(remoteIds)
+            if (resumed) {
+                for (session in peers.values) {
+                    if (session.peerId !in remoteIds || !needsRecovery(session)) continue
+                    session.recovery.renewBudget()
+                    schedulePeerRecovery(session, preferredRecoveryDelay(session, failed = false))
                 }
             }
         }
     }
 
-    private fun createPeerInternal(peerId: String, initiator: Boolean): PeerSession? {
+    fun onRoomPeerAvailability(peerId: String, connected: Boolean, recoverMissing: Boolean = false) {
+        runRtc {
+            val changed = if (connected) signalablePeers.add(peerId) else signalablePeers.remove(peerId)
+            val session = peers[peerId]
+            if (session == null) {
+                if (connected && roomSignalingReady && recoverMissing) createPeerInternal(peerId, initiator = true)
+                return@runRtc
+            }
+            if (changed && connected) session.recovery.renewBudget()
+            if (connected && needsRecovery(session)) {
+                schedulePeerRecovery(session, preferredRecoveryDelay(session, failed = false))
+            }
+        }
+    }
+
+    private fun canSignal(session: PeerSession): Boolean =
+        roomSignalingReady && session.peerId in signalablePeers && peers[session.peerId] === session
+
+    private fun needsRecovery(session: PeerSession): Boolean =
+        when (session.pc.connectionState()) {
+            PeerConnection.PeerConnectionState.CONNECTED, PeerConnection.PeerConnectionState.CLOSED -> false
+            else -> true
+        }
+
+    private fun preferredRecoveryDelay(session: PeerSession, failed: Boolean): Long {
+        val localFirst = selfId < session.peerId
+        return if (failed) if (localFirst) 150L else 1_400L else if (localFirst) 900L else 2_200L
+    }
+
+    private fun schedulePeerRecovery(session: PeerSession, waitMs: Long) {
+        if (!canSignal(session) || !session.recovery.hasRetries() || session.recoveryJob != null) return
+        session.recoveryJob = scope.launch {
+            delay(waitMs)
+            peerCallbacks.post(session) {
+                session.recoveryJob = null
+                restartPeerIce(session)
+            }
+        }
+    }
+
+    private fun createPeerInternal(
+        peerId: String, initiator: Boolean, inheritedRecovery: PeerRecoveryWindow? = null
+    ): PeerSession? {
         val existing = peers[peerId]
         if (existing != null) {
             val state = existing.pc.connectionState()
@@ -698,21 +758,15 @@ class WebRtcManager(
                         PeerConnection.PeerConnectionState.CONNECTED -> {
                             session.recoveryJob?.cancel()
                             session.recoveryJob = null
+                            session.recovery.renewBudget()
                             syncPeerMedia(session, updateDirection = false, configureSenders = true)
                         }
                         PeerConnection.PeerConnectionState.DISCONNECTED,
                         PeerConnection.PeerConnectionState.FAILED -> {
                             session.recoveryJob?.cancel()
-                            val preferredInitiator = selfId < peerId
-                            val delayMs = if (newState == PeerConnection.PeerConnectionState.FAILED) {
-                                if (preferredInitiator) 0L else 1_400L
-                            } else {
-                                if (preferredInitiator) 2_200L else 4_200L
-                            }
-                            session.recoveryJob = scope.launch {
-                                delay(delayMs)
-                                runRtc { restartPeerIce(session) }
-                            }
+                            session.recoveryJob = null
+                            schedulePeerRecovery(session, preferredRecoveryDelay(session,
+                                failed = newState == PeerConnection.PeerConnectionState.FAILED))
                         }
                         PeerConnection.PeerConnectionState.CLOSED -> {
                             destroyPeerInternal(peerId)
@@ -732,7 +786,8 @@ class WebRtcManager(
         val session = PeerSession(
             peerId = peerId,
             pc = pc,
-            polite = selfId > peerId
+            polite = selfId > peerId,
+            recovery = inheritedRecovery ?: PeerRecoveryWindow()
         )
         sessionRef.set(session)
         peers[peerId] = session
@@ -774,11 +829,16 @@ class WebRtcManager(
                 session = createPeerInternal(fromId, initiator = false) ?: return@runRtc
             }
 
+            if (session.rollbackInProgress) {
+                session.deferredRemoteOffer = sdp
+                return@runRtc
+            }
             val currentSignaling = session.pc.signalingState()
             val collision = session.makingOffer || currentSignaling != PeerConnection.SignalingState.STABLE
             session.ignoreOffer = !session.polite && collision
             Log.i(TAG, "[$fromId] handleRemoteOffer collision=$collision polite=${session.polite} ignore=${session.ignoreOffer} state=$currentSignaling")
             if (session.ignoreOffer) return@runRtc
+            finishLocalOffer(session)
 
             val applyOffer = {
                 val remoteDesc = SessionDescription(SessionDescription.Type.OFFER, sdp.sdp)
@@ -799,8 +859,13 @@ class WebRtcManager(
                                             onSuccess = {
                                                 peerCallbacks.post(session) {
                                                     Log.i(TAG, "[$fromId] sending local answer (${rawAnswer.description.length} chars)")
-                                                    onLocalAnswer(fromId, SessionDescriptionData("answer", rawAnswer.description))
+                                                    if (canSignal(session)) {
+                                                        onLocalAnswer(fromId, SessionDescriptionData("answer", rawAnswer.description))
+                                                    }
                                                     reconfigureSender(session)
+                                                    if (needsRecovery(session)) {
+                                                        schedulePeerRecovery(session, PeerRecoveryWindow.MEDIA_DEADLINE_MS)
+                                                    }
                                                 }
                                             }
                                         ), rawAnswer)
@@ -812,7 +877,7 @@ class WebRtcManager(
                 ), remoteDesc)
             }
 
-            if (collision) {
+            if (collision && currentSignaling != PeerConnection.SignalingState.STABLE) {
                 val rollback = SessionDescription(SessionDescription.Type.ROLLBACK, "")
                 session.pc.setLocalDescription(simpleSdpObserver(
                     tag = "[$fromId] rollback",
@@ -827,6 +892,7 @@ class WebRtcManager(
     fun handleRemoteAnswer(fromId: String, sdp: SessionDescriptionData) {
         runRtc {
             val session = peers[fromId] ?: return@runRtc
+            val revision = session.recovery.pendingOffer() ?: return@runRtc
             val state = session.pc.signalingState()
             Log.i(TAG, "[$fromId] handleRemoteAnswer signalingState=$state")
             if (state != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) return@runRtc
@@ -836,8 +902,11 @@ class WebRtcManager(
                 tag = "[$fromId] setRemoteAnswer",
                 onSuccess = {
                     peerCallbacks.post(session) {
+                        if (!session.recovery.owns(revision)) return@post
+                        finishLocalOffer(session)
                         syncPeerMedia(session, updateDirection = false, configureSenders = true)
                         flushQueuedCandidates(session)
+                        if (needsRecovery(session)) schedulePeerRecovery(session, PeerRecoveryWindow.MEDIA_DEADLINE_MS)
                     }
                 }
             ), remoteDesc)
@@ -877,13 +946,17 @@ class WebRtcManager(
         runRtc { destroyPeerInternal(peerId) }
     }
 
-    private fun destroyPeerInternal(peerId: String) {
+    private fun destroyPeerInternal(peerId: String, preserveVolumePreferences: Boolean = false) {
         val session = peers.remove(peerId) ?: return
         peerStatsSnapshots.remove(peerId)
-        participantVolumes.remove(peerId)
-        screenVolumes.remove(peerId)
+        if (!preserveVolumePreferences) {
+            participantVolumes.remove(peerId)
+            screenVolumes.remove(peerId)
+        }
         Log.i(TAG, "destroyPeer $peerId")
         session.recoveryJob?.cancel()
+        session.rollbackDeadlineJob?.cancel()
+        finishLocalOffer(session)
         runCatching { session.chatChannel?.unregisterObserver() }
         runCatching { session.chatChannel?.close() }
         runCatching { session.pc.close() }
@@ -896,6 +969,8 @@ class WebRtcManager(
         statsJob?.cancel()
         statsJob = null
         runRtc {
+            roomSignalingReady = false
+            signalablePeers.clear()
             stopScreenShareSync()
             for (peerId in peers.keys.toList()) {
                 destroyPeerInternal(peerId)
@@ -957,40 +1032,114 @@ class WebRtcManager(
         }
     }
 
-    private fun createAndSendOffer(session: PeerSession, iceRestart: Boolean) {
-        if (session.makingOffer) return
-        session.makingOffer = true
-        val constraints = MediaConstraints().apply {
-            if (iceRestart) {
-                mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+    private fun finishLocalOffer(session: PeerSession) {
+        session.offerDeadlineJob?.cancel()
+        session.offerDeadlineJob = null
+        session.recovery.finishOffer()
+        session.makingOffer = false
+    }
+
+    private fun awaitOfferProgress(session: PeerSession, revision: Long, timeoutMs: Long) {
+        session.offerDeadlineJob?.cancel()
+        session.offerDeadlineJob = scope.launch {
+            delay(timeoutMs)
+            peerCallbacks.post(session) {
+                if (!session.recovery.owns(revision)) return@post
+                finishLocalOffer(session)
+                if (session.pc.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                    schedulePeerRecovery(session, preferredRecoveryDelay(session, failed = false))
+                    return@post
+                }
+                // Socket enqueue is not peer receipt. A dropped offer must not pin HAVE_LOCAL_OFFER.
+                session.rollbackInProgress = true
+                val rollbackRevision = ++session.rollbackRevision
+                Log.d(TAG, "RTC unanswered offer; recovery attempts=" + session.recovery.attempts)
+                session.rollbackDeadlineJob = scope.launch {
+                    delay(PeerRecoveryWindow.ROLLBACK_DEADLINE_MS)
+                    peerCallbacks.post(session) { completeRollback(session, rollbackRevision, success = false) }
+                }
+                session.pc.setLocalDescription(simpleSdpObserver(
+                    tag = "recoverLocalOffer",
+                    onSuccess = {
+                        peerCallbacks.post(session) { completeRollback(session, rollbackRevision, success = true) }
+                    },
+                    onFailure = {
+                        peerCallbacks.post(session) { completeRollback(session, rollbackRevision, success = false) }
+                    }
+                ), SessionDescription(SessionDescription.Type.ROLLBACK, ""))
             }
+        }
+    }
+
+    private fun completeRollback(session: PeerSession, revision: Long, success: Boolean) {
+        if (!session.rollbackInProgress || session.rollbackRevision != revision) return
+        session.rollbackInProgress = false
+        session.rollbackDeadlineJob?.cancel()
+        session.rollbackDeadlineJob = null
+        val deferred = session.deferredRemoteOffer
+        session.deferredRemoteOffer = null
+        if (success) {
+            session.ignoreOffer = false
+            if (deferred != null) handleRemoteOffer(session.peerId, deferred)
+            else schedulePeerRecovery(session, preferredRecoveryDelay(session, failed = false))
+        } else if (session.recovery.claimReplacement(canSignal(session), needsRecovery(session))) {
+            // At most one replacement per recovery cycle. Local mic and capture tracks are retained.
+            destroyPeerInternal(session.peerId, preserveVolumePreferences = true)
+            createPeerInternal(session.peerId, initiator = deferred == null, inheritedRecovery = session.recovery)
+            if (deferred != null) handleRemoteOffer(session.peerId, deferred)
+        }
+    }
+
+    private fun createAndSendOffer(session: PeerSession, iceRestart: Boolean) {
+        if (!canSignal(session) || session.makingOffer || session.rollbackInProgress) return
+        val revision = session.recovery.beginOffer()
+        session.makingOffer = true
+        // Also cover a renderer callback that never arrives.
+        awaitOfferProgress(session, revision, PeerRecoveryWindow.ANSWER_DEADLINE_MS)
+        val failOffer: (String) -> Unit = {
+            peerCallbacks.post(session) {
+                if (session.recovery.owns(revision)) awaitOfferProgress(session, revision, 0L)
+            }
+        }
+        val constraints = MediaConstraints().apply {
+            if (iceRestart) mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
         }
         session.pc.createOffer(simpleSdpObserver(
             tag = "[${session.peerId}] createOffer",
             onCreateSuccess = { rawOffer ->
-                peerCallbacks.post(session) {
+                peerCallbacks.post(session) inner@{
+                    if (!session.recovery.owns(revision)) return@inner
                     session.pc.setLocalDescription(simpleSdpObserver(
                         tag = "[${session.peerId}] setLocalOffer",
                         onSuccess = {
-                            peerCallbacks.post(session) {
+                            peerCallbacks.post(session) send@{
+                                if (!session.recovery.owns(revision)) return@send
                                 session.makingOffer = false
-                                Log.i(TAG, "[${session.peerId}] sending local offer (${rawOffer.description.length} chars)")
-                                onLocalOffer(session.peerId, SessionDescriptionData("offer", rawOffer.description))
+                                val queued = canSignal(session) &&
+                                    onLocalOffer(session.peerId, SessionDescriptionData("offer", rawOffer.description))
+                                awaitOfferProgress(session, revision,
+                                    if (queued) PeerRecoveryWindow.ANSWER_DEADLINE_MS else 0L)
                             }
                         },
-                        onFailure = { peerCallbacks.post(session) { session.makingOffer = false } }
+                        onFailure = failOffer
                     ), rawOffer)
                 }
             },
-            onFailure = { peerCallbacks.post(session) { session.makingOffer = false } }
+            onFailure = failOffer
         ), constraints)
     }
 
     private fun restartPeerIce(session: PeerSession) {
-        if (peers[session.peerId] !== session) return
-        if (session.makingOffer || session.pc.signalingState() != PeerConnection.SignalingState.STABLE) return
-        if (session.pc.connectionState() == PeerConnection.PeerConnectionState.CLOSED) return
-        Log.d(TAG, "[${session.peerId}] restarting ICE")
+        if (session.makingOffer || session.rollbackInProgress) return
+        if (!canSignal(session) || !needsRecovery(session)) return
+        val signalingState = session.pc.signalingState()
+        if (signalingState == PeerConnection.SignalingState.HAVE_LOCAL_OFFER && session.recovery.pendingOffer() == null) {
+            // An orphaned native callback may outlive its prior deadline; explicitly retire it.
+            awaitOfferProgress(session, session.recovery.beginOffer(), 0L)
+            return
+        }
+        if (!session.recovery.claimRetry(true, signalingState == PeerConnection.SignalingState.STABLE, true)) return
+        Log.d(TAG, "RTC restarting ICE; recovery attempt=" + session.recovery.attempts)
         createAndSendOffer(session, iceRestart = true)
     }
 

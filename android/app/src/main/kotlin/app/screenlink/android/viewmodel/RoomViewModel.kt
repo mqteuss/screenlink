@@ -9,6 +9,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -80,6 +82,7 @@ import app.screenlink.android.protocol.ServerEvent
 import app.screenlink.android.service.CallForegroundService
 import app.screenlink.android.webrtc.SignalingClient
 import app.screenlink.android.webrtc.CaptureStartResult
+import app.screenlink.android.webrtc.DefaultNetworkRecovery
 import app.screenlink.android.webrtc.WebRtcManager
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
@@ -280,7 +283,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         context = appContext,
         scope = viewModelScope,
         onLocalOffer = { peerId, sdp ->
-            signalingClient.send(ScreenLinkProtocol.buildPeerSdpSignal(peerId, "offer", sdp))
+            _uiState.value.signalingConnected && signalingClient.send(ScreenLinkProtocol.buildPeerSdpSignal(peerId, "offer", sdp))
         },
         onLocalAnswer = { peerId, sdp ->
             signalingClient.send(ScreenLinkProtocol.buildPeerSdpSignal(peerId, "answer", sdp))
@@ -319,7 +322,29 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     val remoteScreenTracks: StateFlow<Map<String, VideoTrack>> get() = webRtcManager.remoteScreenTracks
     val currentAccountUserId: String? get() = supabaseRepo.currentUserId
 
+    private val defaultNetworkManager = appContext.getSystemService(ConnectivityManager::class.java)
+    private val defaultNetworkRecovery = DefaultNetworkRecovery<Network>()
+    private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLost(network: Network) {
+            viewModelScope.launch(Dispatchers.Main.immediate) { defaultNetworkRecovery.lost(network) }
+        }
+
+        override fun onAvailable(network: Network) {
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                if (!defaultNetworkRecovery.available(network)) return@launch
+                val state = _uiState.value
+                if (!hasJoinedRoom || state.session == null || state.mode != RoomMode.CONNECTED) return@launch
+                if (failExpiredRoomConnection()) return@launch
+                // Do not wait for an old TCP socket to notice a changed/dead default route.
+                // Existing session credentials and the logical recovery budget remain unchanged.
+                handleRoomTransportDisconnected()
+                openRoomSignaling(replaceSocket = true)
+            }
+        }
+    }
+
     init {
+        runCatching { defaultNetworkManager?.registerDefaultNetworkCallback(defaultNetworkCallback) }
         webRtcManager.setOutputVolume(initialAudioSettings.outputVolume)
         webRtcManager.updateVoiceProcessing(
             echoCancellation = initialAudioSettings.echoCancellation,
@@ -3914,6 +3939,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         beginRoomConnectionDeadline(
             if (hasJoinedRoom) RoomConnectionDeadline.Phase.RECOVERING else RoomConnectionDeadline.Phase.JOINING
         )
+        webRtcManager.onRoomSignalingUnavailable()
         val recoveringIds = roomChatTracker.onSignalingDisconnected()
         for (msgId in recoveringIds) updateChatDelivery(msgId, ChatDelivery.RECOVERING)
         if (!hasJoinedRoom) cancelScreenSharePreparationInternal()
@@ -4573,22 +4599,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                val activeRemoteIds = event.participants
+                    .filter { it.id != event.selfId && it.connected }
+                    .map { it.id }
+                    .toSet()
+                webRtcManager.onRoomSignalingReady(activeRemoteIds, event.resumed)
                 if (event.resumed) {
-                    val activeRemoteIds = event.participants
-                        .filter { it.id != event.selfId && it.connected }
-                        .map { it.id }
-                        .toSet()
                     webRtcManager.prunePeers(activeRemoteIds)
                     retryRecoveringRoomMessages(activeRemoteIds)
                 }
-
-                for (participant in event.participants) {
-                    if (participant.id != event.selfId && participant.connected) {
-                        webRtcManager.createPeer(participant.id, initiator = true)
-                    }
-                }
-                if (event.resumed) {
-                    webRtcManager.restartDisconnectedPeers()
+                for (peerId in activeRemoteIds) {
+                    webRtcManager.createPeer(peerId, initiator = true)
                 }
                 val queuedInvites = pendingInviteQueue.consumeForRoomReady(
                     generation = activeSessionGeneration,
@@ -4617,6 +4638,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
             is ServerEvent.ParticipantJoined -> {
                 participantsMap[event.participant.id] = event.participant
+                webRtcManager.onRoomPeerAvailability(event.participant.id, event.participant.connected)
                 publishParticipants()
                 playCue(CallSoundCue.PARTICIPANT_JOINED)
                 appendSystemMessage("${event.participant.name} entrou na chamada.")
@@ -4624,6 +4646,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
             is ServerEvent.ParticipantLeft -> {
                 val removed = participantsMap.remove(event.peerId)
+                webRtcManager.onRoomPeerAvailability(event.peerId, connected = false)
                 webRtcManager.destroyPeer(event.peerId)
                 val disconnectResult = roomChatTracker.onPeerDisconnected(event.peerId)
                 for (id in disconnectResult.deliveredIds) {
@@ -4653,6 +4676,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             is ServerEvent.ParticipantState -> {
                 val previous = participantsMap[event.participant.id]
                 participantsMap[event.participant.id] = event.participant
+                if (event.participant.id != _uiState.value.selfId) {
+                    webRtcManager.onRoomPeerAvailability(event.participant.id, event.participant.connected, recoverMissing = true)
+                }
                 publishParticipants()
                 if (event.participant.id != _uiState.value.selfId && previous != null && previous.sharing != event.participant.sharing) {
                     playCue(if (event.participant.sharing) CallSoundCue.SCREEN_STARTED else CallSoundCue.SCREEN_STOPPED)
@@ -4899,6 +4925,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        runCatching { defaultNetworkManager?.unregisterNetworkCallback(defaultNetworkCallback) }
         clearRoomConnectionDeadline()
         friendsPollingJob?.cancel()
         screenShareStartJob?.cancel()
