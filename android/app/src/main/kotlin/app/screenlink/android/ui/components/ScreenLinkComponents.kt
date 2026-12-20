@@ -17,10 +17,12 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -358,97 +361,133 @@ fun AnimatedRoomCodePill(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
+    val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed) 0.96f else 1f,
         animationSpec = tween(120, easing = FastOutSlowInEasing),
         label = "codePillScale"
     )
     val bgColor by animateColorAsState(
-        targetValue = if (copied) Color(0x24FFFFFF) else ScreenLinkColors.SurfaceElevated,
-        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        targetValue = when {
+            copied || pressed -> ScreenLinkColors.ControlGraphiteActive
+            else -> ScreenLinkColors.ControlGraphite
+        },
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
         label = "codePillBg"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (copied) ScreenLinkColors.BorderStrong else ScreenLinkColors.Border,
-        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        targetValue = when {
+            focused -> ScreenLinkColors.FocusRing
+            copied -> ScreenLinkColors.ControlBorderStrong
+            else -> ScreenLinkColors.ControlBorder
+        },
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
         label = "codePillBorder"
     )
+    val borderWidth by animateDpAsState(
+        targetValue = when {
+            focused -> 2.dp
+            copied -> 1.5.dp
+            else -> 1.dp
+        },
+        animationSpec = tween(160, easing = FastOutSlowInEasing),
+        label = "codePillBorderWidth"
+    )
+    val pillStateDescription = when {
+        joinCode.isBlank() -> "Código indisponível"
+        copied -> "Código copiado"
+        else -> "Código $joinCode"
+    }
 
-    Row(
+    Box(
         modifier = modifier
+            .heightIn(min = 48.dp)
+            .widthIn(min = 48.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
             .clip(RoundedCornerShape(999.dp))
-            .background(bgColor)
-            .border(1.dp, borderColor, RoundedCornerShape(999.dp))
             .clickable(
                 enabled = joinCode.isNotBlank(),
+                role = Role.Button,
                 interactionSource = interactionSource,
-                indication = null,
+                indication = LocalIndication.current,
                 onClick = onClick
             )
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = if (copied) "Código da sala copiado" else "Copiar código da sala"
+                stateDescription = pillStateDescription
+            },
+        contentAlignment = Alignment.CenterStart
     ) {
-        AnimatedContent(
-            targetState = copied,
-            transitionSpec = {
-                (fadeIn(tween(160)) + scaleIn(tween(180, easing = FastOutSlowInEasing), initialScale = 0.72f)) togetherWith
-                    (fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.72f))
-            },
-            label = "copyIconSwap"
-        ) { isCopied ->
-            Icon(
-                imageVector = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                contentDescription = if (isCopied) "Código copiado" else "Copiar código",
-                tint = if (isCopied) ScreenLinkColors.PrimarySolid else ScreenLinkColors.TextSecondary,
-                modifier = Modifier.size(14.dp)
-            )
-        }
-
-        AnimatedContent(
-            targetState = copied,
-            transitionSpec = {
-                (fadeIn(tween(180, easing = FastOutSlowInEasing)) +
-                    slideInVertically(tween(180, easing = FastOutSlowInEasing)) { it / 2 }) togetherWith
-                    (fadeOut(tween(140)) +
-                        slideOutVertically(tween(140)) { -it / 2 })
-            },
-            label = "copyTextSwap"
-        ) { isCopied ->
-            if (isCopied) {
-                Text(
-                    text = "Copiado",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = ScreenLinkColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+        Row(
+            modifier = Modifier
+                .heightIn(min = 38.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(bgColor)
+                .border(borderWidth, borderColor, RoundedCornerShape(999.dp))
+                .padding(horizontal = 13.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            AnimatedContent(
+                targetState = copied,
+                transitionSpec = {
+                    (fadeIn(tween(160)) + scaleIn(tween(180, easing = FastOutSlowInEasing), initialScale = 0.72f)) togetherWith
+                        (fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.72f))
+                },
+                label = "copyIconSwap"
+            ) { isCopied ->
+                Icon(
+                    imageVector = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    contentDescription = null,
+                    tint = if (isCopied) ScreenLinkColors.IconPrimary else ScreenLinkColors.IconSecondary,
+                    modifier = Modifier.size(15.dp)
                 )
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
+            }
+
+            AnimatedContent(
+                targetState = copied,
+                transitionSpec = {
+                    (fadeIn(tween(180, easing = FastOutSlowInEasing)) +
+                        slideInVertically(tween(180, easing = FastOutSlowInEasing)) { it / 2 }) togetherWith
+                        (fadeOut(tween(140)) +
+                            slideOutVertically(tween(140)) { -it / 2 })
+                },
+                label = "copyTextSwap"
+            ) { isCopied ->
+                if (isCopied) {
                     Text(
-                        text = "Sala",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ScreenLinkColors.TextSecondary,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                    Text(
-                        text = joinCode.ifBlank { "••••••" },
-                        style = MaterialTheme.typography.labelLarge,
-                        fontFamily = FontFamily.Monospace,
+                        text = "Copiado",
+                        style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = ScreenLinkColors.TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Sala",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ScreenLinkColors.TextSecondary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Text(
+                            text = joinCode.ifBlank { "••••••" },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ScreenLinkColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -468,6 +507,7 @@ fun AnimatedActionPillButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
+    val focused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
         targetValue = if (pressed) 0.97f else 1f,
         animationSpec = tween(120, easing = FastOutSlowInEasing),
@@ -476,13 +516,34 @@ fun AnimatedActionPillButton(
     val bgColor by animateColorAsState(
         targetValue = when {
             filled -> ScreenLinkColors.PrimarySolid
-            active -> ScreenLinkColors.SurfaceElevatedSecondary
-            else -> ScreenLinkColors.SurfaceSecondary
+            active || pressed -> ScreenLinkColors.ControlGraphiteActive
+            else -> ScreenLinkColors.ControlGraphite
         },
         animationSpec = tween(180, easing = FastOutSlowInEasing),
         label = "actionBtnBg"
     )
-    val fgColor = if (filled) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.TextPrimary
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            focused && filled -> ScreenLinkColors.AccentBlue
+            focused -> ScreenLinkColors.FocusRing
+            filled -> Color.Transparent
+            active -> ScreenLinkColors.ControlBorderStrong
+            else -> ScreenLinkColors.ControlBorder
+        },
+        animationSpec = tween(160, easing = FastOutSlowInEasing),
+        label = "actionBtnBorder"
+    )
+    val borderWidth by animateDpAsState(
+        targetValue = when {
+            focused -> 2.dp
+            filled -> 0.dp
+            active -> 1.5.dp
+            else -> 1.dp
+        },
+        animationSpec = tween(160, easing = FastOutSlowInEasing),
+        label = "actionBtnBorderWidth"
+    )
+    val fgColor = if (filled) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.IconPrimary
 
     Row(
         modifier = modifier
@@ -490,20 +551,29 @@ fun AnimatedActionPillButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 44.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .heightIn(min = 48.dp)
+            .widthIn(min = 48.dp)
+            .clip(RoundedCornerShape(999.dp))
             .background(bgColor)
-            .border(
-                1.dp,
-                if (filled) Color.Transparent else if (active) ScreenLinkColors.BorderStrong else ScreenLinkColors.Border,
-                RoundedCornerShape(12.dp)
+            .then(
+                if (borderWidth > 0.dp) {
+                    Modifier.border(borderWidth, borderColor, RoundedCornerShape(999.dp))
+                } else {
+                    Modifier
+                }
             )
             .clickable(
+                role = Role.Button,
                 interactionSource = interactionSource,
-                indication = null,
+                indication = LocalIndication.current,
                 onClick = onClick
             )
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .semantics(mergeDescendants = true) {
+                if (active) {
+                    stateDescription = activeLabel
+                }
+            }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
@@ -519,7 +589,7 @@ fun AnimatedActionPillButton(
                 imageVector = if (isActive) activeIcon else icon,
                 contentDescription = null,
                 tint = fgColor,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(17.dp)
             )
         }
         Box(modifier = Modifier.width(6.dp))
@@ -602,17 +672,29 @@ fun <T> SegmentedOptionRow(
             .fillMaxWidth()
             .selectableGroup()
             .alpha(if (enabled) 1f else 0.45f)
-            .clip(RoundedCornerShape(12.dp))
-            .background(ScreenLinkColors.SurfaceTertiary)
+            .clip(RoundedCornerShape(14.dp))
+            .background(ScreenLinkColors.SurfaceAmoled)
+            .border(1.dp, ScreenLinkColors.HairlineSubtle, RoundedCornerShape(14.dp))
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         for ((value, label) in options) {
             val isSelected = value == selected
+            val interactionSource = remember(value) { MutableInteractionSource() }
+            val focused by interactionSource.collectIsFocusedAsState()
             val itemBg by animateColorAsState(
-                targetValue = if (isSelected) ScreenLinkColors.SurfaceElevated else Color.Transparent,
+                targetValue = if (isSelected) ScreenLinkColors.ControlGraphite else Color.Transparent,
                 animationSpec = tween(160, easing = FastOutSlowInEasing),
                 label = "segBg"
+            )
+            val itemBorder by animateColorAsState(
+                targetValue = when {
+                    focused -> ScreenLinkColors.FocusRing
+                    isSelected -> ScreenLinkColors.ControlBorder
+                    else -> Color.Transparent
+                },
+                animationSpec = tween(160, easing = FastOutSlowInEasing),
+                label = "segBorder"
             )
             val textColor by animateColorAsState(
                 targetValue = when {
@@ -627,12 +709,15 @@ fun <T> SegmentedOptionRow(
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(9.dp))
+                    .clip(RoundedCornerShape(11.dp))
                     .background(itemBg)
+                    .border(if (focused) 2.dp else 1.dp, itemBorder, RoundedCornerShape(11.dp))
                     .selectable(
                         selected = isSelected,
                         enabled = enabled,
                         role = Role.RadioButton,
+                        interactionSource = interactionSource,
+                        indication = LocalIndication.current,
                         onClick = { onSelect(value) }
                     )
                     .padding(horizontal = 4.dp, vertical = 6.dp),

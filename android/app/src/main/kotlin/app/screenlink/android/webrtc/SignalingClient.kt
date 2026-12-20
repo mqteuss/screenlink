@@ -3,6 +3,7 @@ package app.screenlink.android.webrtc
 import android.util.Log
 import app.screenlink.android.protocol.ScreenLinkProtocol
 import app.screenlink.android.protocol.ServerEvent
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -21,13 +22,34 @@ class SignalingClient(
     private val onConnected: () -> Unit,
     private val onEvent: (ServerEvent) -> Unit,
     private val onDisconnected: (code: Int, reason: String) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val webSocketFactory: WebSocket.Factory? = null,
+    private val callbackDispatcher: CoroutineDispatcher? = null
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient? = if (webSocketFactory == null) {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(25, TimeUnit.SECONDS)
+            .build()
+    } else {
+        null
+    }
+
+    private fun activeWebSocketFactory(): WebSocket.Factory =
+        webSocketFactory ?: checkNotNull(client)
+
+    private fun logInfo(message: String) {
+        runCatching { Log.i(TAG, message) }
+    }
+
+    private fun logWarn(message: String) {
+        runCatching { Log.w(TAG, message) }
+    }
+
+    private fun logError(message: String, throwable: Throwable) {
+        runCatching { Log.e(TAG, message, throwable) }
+    }
 
     @Volatile
     private var socket: WebSocket? = null
@@ -41,7 +63,7 @@ class SignalingClient(
 
     fun connect(serverOrigin: String) {
         val wsUrl = ScreenLinkProtocol.websocketUrl(serverOrigin)
-        Log.i(TAG, "connect -> $wsUrl")
+        logInfo("connect -> $wsUrl")
         intentionallyClosed = false
         activeUrl = wsUrl
         reconnectAttempt = 0
@@ -49,22 +71,35 @@ class SignalingClient(
         openSocket(wsUrl)
     }
 
-    fun reconnectNow() {
-        val url = activeUrl ?: return
-        if (intentionallyClosed) return
-        if (socket != null) return
+    fun reconnectNow(force: Boolean = false): Boolean {
+        val url = activeUrl ?: return false
+        if (intentionallyClosed && !force) return false
+        if (socket != null && !force) return false
+        intentionallyClosed = false
+        if (force) {
+            reconnectAttempt = 0
+        }
         reconnectJob?.cancel()
         openSocket(url)
+        return true
+    }
+
+    /** Retry with normal backoff after a connected transport could not enter the room. */
+    fun retryRoomHandshake(): Boolean {
+        val current = socket ?: return false
+        handleClosed(current, 4103, "Waiting for room")
+        runCatching { current.close(4103, "Waiting for room") }
+        return true
     }
 
     fun send(payload: String): Boolean {
         val current = socket ?: run {
-            Log.w(TAG, "send dropped (no socket): ${payload.take(96)}")
+            logWarn("send dropped (no socket): ${payload.take(96)}")
             return false
         }
         val ok = runCatching { current.send(payload) }.getOrDefault(false)
         if (!payload.contains("\"type\":\"ping\"") && !payload.contains("\"kind\":\"ice-candidate\"")) {
-            Log.i(TAG, "TX ok=$ok: ${payload.take(140)}")
+            logInfo("TX ok=$ok: ${payload.take(140)}")
         }
         return ok
     }
@@ -81,8 +116,8 @@ class SignalingClient(
 
     fun release() {
         disconnect()
-        client.dispatcher.executorService.shutdown()
-        client.connectionPool.evictAll()
+        client?.dispatcher?.executorService?.shutdown()
+        client?.connectionPool?.evictAll()
     }
 
     private fun openSocket(wsUrl: String) {
@@ -92,14 +127,13 @@ class SignalingClient(
         runCatching { previous?.close(1000, "Replacing socket") }
 
         val request = Request.Builder().url(wsUrl).build()
-        val createdSocket = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+        val createdSocket = activeWebSocketFactory().newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) = dispatchCallback {
                 if (intentionallyClosed || socket !== webSocket) {
                     webSocket.close(1000, "Stale socket")
-                    return
+                    return@dispatchCallback
                 }
-                Log.i(TAG, "WS open: $wsUrl")
-                reconnectAttempt = 0
+                logInfo("WS open: $wsUrl")
                 startPingLoop(webSocket)
                 onConnected()
             }
@@ -107,37 +141,47 @@ class SignalingClient(
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (intentionallyClosed || socket !== webSocket) return
                 if (!text.contains("\"type\":\"pong\"") && !text.contains("\"kind\":\"ice-candidate\"")) {
-                    Log.i(TAG, "RX: ${text.take(160)}")
+                    logInfo("RX: ${text.take(160)}")
                 }
                 val event = ScreenLinkProtocol.parseServerEvent(text)
                 if (event == null) {
-                    Log.w(TAG, "RX unparsed: ${text.take(160)}")
+                    logWarn("RX unparsed: ${text.take(160)}")
                     return
                 }
-                if (event is ServerEvent.RoomReady) {
-                    reconnectAttempt = 0
+                dispatchCallback {
+                    if (intentionallyClosed || socket !== webSocket) return@dispatchCallback
+                    if (event is ServerEvent.RoomReady) {
+                        reconnectAttempt = 0
+                    }
+                    onEvent(event)
                 }
-                onEvent(event)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                Log.i(TAG, "WS closing code=$code reason=$reason")
+                logInfo("WS closing code=$code reason=$reason")
                 webSocket.close(code, reason)
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.i(TAG, "WS closed code=$code reason=$reason")
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = dispatchCallback {
+                logInfo("WS closed code=$code reason=$reason")
                 handleClosed(webSocket, code, reason)
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.e(TAG, "WS failure: ${t.message}", t)
-                if (intentionallyClosed || socket !== webSocket) return
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = dispatchCallback {
+                logError("WS failure: ${t.message}", t)
+                if (intentionallyClosed || socket !== webSocket) return@dispatchCallback
                 onError(t.message ?: "Falha de conexão com o servidor de sinalização.")
                 handleClosed(webSocket, 1006, t.message ?: "Connection failed")
             }
         })
         socket = createdSocket
+    }
+
+    private fun dispatchCallback(block: () -> Unit) {
+        // In production, socket identity and the room UI state are both checked on Main;
+        // a callback queued by a replaced socket cannot join or mutate the newer room.
+        val dispatcher = callbackDispatcher
+        if (dispatcher == null) block() else scope.launch(dispatcher) { block() }
     }
 
     private fun startPingLoop(webSocket: WebSocket) {
@@ -153,12 +197,11 @@ class SignalingClient(
     }
 
     private fun handleClosed(webSocket: WebSocket, code: Int, reason: String) {
-        if (socket === webSocket) {
-            socket = null
-            pingJob?.cancel()
-        }
+        if (socket !== webSocket) return
+        socket = null
+        pingJob?.cancel()
         onDisconnected(code, reason)
-        if (intentionallyClosed || code == 1000) return
+        if (intentionallyClosed) return
         val url = activeUrl ?: return
         val delayMs = min(7_000L, 600L * (1L shl min(reconnectAttempt, 4)))
         reconnectAttempt += 1

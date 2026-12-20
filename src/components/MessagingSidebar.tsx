@@ -111,7 +111,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastSearchFocusRef = useRef(searchFocusTrigger);
 
-  const mergedItems = useMemo<MergedConversationItem[]>(() => {
+  const sortedItems = useMemo<MergedConversationItem[]>(() => {
     const byId = new Map<string, MergedConversationItem>();
 
     for (const conv of conversations) {
@@ -157,12 +157,16 @@ export const MessagingSidebar = memo(function MessagingSidebar({
       return a.title.localeCompare(b.title, 'pt-BR');
     });
 
+    return list;
+  }, [conversations, friends]);
+
+  const mergedItems = useMemo(() => {
     const term = searchQuery.trim().toLowerCase().replace(/^@+/, '');
-    if (!term) return list;
-    return list.filter(item =>
+    if (!term) return sortedItems;
+    return sortedItems.filter(item =>
       item.title.toLowerCase().includes(term) || item.handle.toLowerCase().includes(term)
     );
-  }, [conversations, friends, searchQuery]);
+  }, [sortedItems, searchQuery]);
 
   useEffect(() => {
     onOrderedItemsChange?.(mergedItems);
@@ -198,7 +202,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
     if (result.ok) setFriendHandle('');
   };
 
-  const showActiveCallBar = inRoom && activeView === 'dm';
+  const showActiveCallBar = inRoom && activeView !== 'room';
   const callBarLabel = roomLabel && roomLabel !== '------'
     ? `Em chamada · ${roomLabel}`
     : `Em chamada · ${participantCount || 1}`;
@@ -233,6 +237,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
             className={`sl-sidebar-icon-btn ${addFriendOpen ? 'is-active' : ''}`}
             onClick={handleToggleAddFriend}
             aria-label="Adicionar amigo"
+            aria-expanded={signedIn ? addFriendOpen : undefined}
             title="Adicionar amigo (@usuario)"
           >
             <Icon name="userPlus" />
@@ -305,8 +310,8 @@ export const MessagingSidebar = memo(function MessagingSidebar({
 
       <div className="sl-conv-scroll">
         {incomingRequests.length > 0 && (
-          <section className="sl-requests-section" aria-label="Pedidos de amizade">
-            <div className="sl-section-label">Pedidos · {incomingRequests.length}</div>
+          <details className="sl-requests-section" open={incomingRequests.length === 1}>
+            <summary className="sl-section-label sl-requests-summary">Pedidos ({incomingRequests.length})</summary>
             {incomingRequests.map(req => (
               <div className="sl-request-row" key={req.friendshipId}>
                 <Avatar avatar={req.profile.avatar} name={req.profile.display_name} size="small" />
@@ -336,7 +341,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
                 </div>
               </div>
             ))}
-          </section>
+          </details>
         )}
 
         {!signedIn && mergedItems.length === 0 ? (
@@ -439,6 +444,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
           className="sl-user-bar-profile"
           onClick={signedIn ? () => onOpenSettings('profile') : onOpenAuth}
           title={signedIn ? 'Editar perfil' : 'Entrar na conta'}
+          aria-label={signedIn ? 'Editar perfil de ' + profileName : 'Entrar na conta'}
         >
           <Avatar
             avatar={profileAvatar}

@@ -13,84 +13,93 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import app.screenlink.android.MainActivity
 import app.screenlink.android.R
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
 
 class CallForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var foregroundActive = false
     private var sharingActive = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        ensureChannel()
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START_PROJECTION -> {
-                sharingActive = true
+                val attemptId = intent.getLongExtra(EXTRA_PROJECTION_REQUEST, 0L)
+                if (!projectionStartup.accepts(attemptId)) {
+                    // A stopped or superseded request must not start a fresh projection.
+                    if (!foregroundActive) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
                 val roomCode = intent.getStringExtra(EXTRA_ROOM_CODE).orEmpty()
-                acquireWakeLock()
-                val notification = buildNotification(roomCode = roomCode, sharing = true)
                 val types = resolveServiceTypes(includeProjection = true)
-                val started = runCatching {
-                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, types)
-                }.isSuccess || runCatching {
-                    val projectionOnly = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    } else 0
-                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, projectionOnly)
-                }.isSuccess
-                _mediaProjectionReady.value = started
-                if (!started) stopForegroundAndRelease()
+                val projectionOnly = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else 0
+                val started = tryPromote(roomCode, sharing = true, types = types) ||
+                    (types != projectionOnly && tryPromote(roomCode, sharing = true, types = projectionOnly))
+                projectionStartup.complete(attemptId, started)
+                // Keep an already-active mic service when an upgrade is denied.
+                if (!started && !foregroundActive) stopForegroundAndRelease(startId)
             }
             ACTION_UPDATE_CALL -> {
-                sharingActive = false
-                _mediaProjectionReady.value = false
                 val roomCode = intent.getStringExtra(EXTRA_ROOM_CODE).orEmpty()
                 val types = resolveServiceTypes(includeProjection = false)
-                if (types != 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    acquireWakeLock()
-                    val notification = buildNotification(roomCode = roomCode, sharing = false)
-                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, types)
-                } else {
-                    stopForegroundAndRelease()
+                val canPromote = types != 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                val started = canPromote && tryPromote(roomCode, sharing = false, types = types)
+                // Never leave an old screen-sharing notification/foreground type in place.
+                if (!started && (sharingActive || !foregroundActive || !canPromote)) {
+                    stopForegroundAndRelease(startId)
                 }
             }
             ACTION_NOTIFICATION_STOP_SHARE -> {
                 _stopShareRequests.tryEmit(Unit)
             }
             ACTION_STOP_ALL -> {
-                stopForegroundAndRelease()
+                stopForegroundAndRelease(startId)
+            }
+            else -> {
+                if (!foregroundActive) stopSelf(startId)
             }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        _mediaProjectionReady.value = false
         releaseWakeLock()
         super.onDestroy()
     }
 
-    private fun stopForegroundAndRelease() {
+    private fun tryPromote(roomCode: String, sharing: Boolean, types: Int): Boolean {
+        return try {
+            ensureChannel()
+            val notification = buildNotification(roomCode, sharing)
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, types)
+            foregroundActive = true
+            sharingActive = sharing
+            runCatching { acquireWakeLock() }.onFailure { Log.w(TAG, "Call wake lock unavailable", it) }
+            true
+        } catch (err: RuntimeException) {
+            Log.w(TAG, "Foreground promotion denied (types=$types)", err)
+            false
+        }
+    }
+
+    private fun stopForegroundAndRelease(startId: Int) {
         sharingActive = false
-        _mediaProjectionReady.value = false
+        foregroundActive = false
         releaseWakeLock()
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
     }
 
     private fun resolveServiceTypes(includeProjection: Boolean): Int {
@@ -130,7 +139,7 @@ class CallForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (sharing) "Compartilhando tela no ScreenLink" else "Chamada ativa no ScreenLink"
+        val title = if (sharing) "Captura de tela do ScreenLink" else "Chamada ativa no ScreenLink"
         val subtitle = buildString {
             if (roomCode.isNotBlank()) append("Sala $roomCode · ")
             append(if (sharing) "Toque para voltar ao app" else "Áudio ativo em segundo plano")
@@ -178,31 +187,38 @@ class CallForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "CallForegroundService"
         private const val CHANNEL_ID = "screenlink_call_channel"
         private const val NOTIFICATION_ID = 4201
         private const val EXTRA_ROOM_CODE = "room_code"
+        private const val EXTRA_PROJECTION_REQUEST = "projection_request"
 
         private const val ACTION_START_PROJECTION = "app.screenlink.android.START_PROJECTION"
         private const val ACTION_UPDATE_CALL = "app.screenlink.android.UPDATE_CALL"
         private const val ACTION_NOTIFICATION_STOP_SHARE = "app.screenlink.android.NOTIFICATION_STOP_SHARE"
         private const val ACTION_STOP_ALL = "app.screenlink.android.STOP_ALL"
 
-        private val _mediaProjectionReady = MutableStateFlow(false)
-        val mediaProjectionReady: StateFlow<Boolean> = _mediaProjectionReady.asStateFlow()
+        private val projectionStartup = ProjectionStartupGate()
 
         private val _stopShareRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
         val stopShareRequests: SharedFlow<Unit> = _stopShareRequests.asSharedFlow()
 
-        fun startForMediaProjection(context: Context, roomCode: String) {
-            _mediaProjectionReady.value = false
+        internal fun startForMediaProjection(context: Context, roomCode: String): ProjectionStartupGate.Attempt {
+            val attempt = projectionStartup.begin()
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_START_PROJECTION
                 putExtra(EXTRA_ROOM_CODE, roomCode)
+                putExtra(EXTRA_PROJECTION_REQUEST, attempt.id)
             }
-            ContextCompat.startForegroundService(context, intent)
+            if (!requestForeground(context, intent)) projectionStartup.complete(attempt.id, false)
+            return attempt
         }
 
+        internal fun isCurrentProjectionAttempt(attempt: ProjectionStartupGate.Attempt): Boolean =
+            projectionStartup.isCurrent(attempt)
+
         fun updateForCallOnly(context: Context, roomCode: String) {
+            projectionStartup.invalidate()
             val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !hasMic) {
                 stop(context)
@@ -212,11 +228,20 @@ class CallForegroundService : Service() {
                 action = ACTION_UPDATE_CALL
                 putExtra(EXTRA_ROOM_CODE, roomCode)
             }
-            ContextCompat.startForegroundService(context, intent)
+            if (!requestForeground(context, intent)) stop(context)
+        }
+
+        private fun requestForeground(context: Context, intent: Intent): Boolean {
+            return try {
+                context.startForegroundService(intent) != null
+            } catch (err: RuntimeException) {
+                Log.w(TAG, "Foreground service start refused", err)
+                false
+            }
         }
 
         fun stop(context: Context) {
-            _mediaProjectionReady.value = false
+            projectionStartup.invalidate()
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 action = ACTION_STOP_ALL
             }

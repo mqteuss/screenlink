@@ -829,7 +829,12 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         val rowIdKey = AccountScopePolicy.scopedMessageRowId(owner, messageId)
         val db = writableDatabase
         val values = ContentValues().apply { put("delivery", delivery.name) }
-        db.update("messages", values, MESSAGE_OWNER_LOOKUP_WHERE, arrayOf(owner, rowIdKey, messageId))
+        val whereClause = if (delivery == ChatDelivery.DELIVERED) {
+            MESSAGE_OWNER_LOOKUP_WHERE
+        } else {
+            "($MESSAGE_OWNER_LOOKUP_WHERE) AND (delivery IS NULL OR delivery != '${ChatDelivery.DELIVERED.name}')"
+        }
+        db.update("messages", values, whereClause, arrayOf(owner, rowIdKey, messageId))
     }
 
     fun markConversationRead(ownerAccountId: String, conversationId: String) {
@@ -838,6 +843,29 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         val db = writableDatabase
         val values = ContentValues().apply { put("unread_count", 0) }
         db.update("conversations", values, "id = ? AND owner_account_id = ?", arrayOf(conversationId, owner))
+    }
+
+    /** Compare the displayed tail and unread counter atomically so a later arrival isn't cleared. */
+    fun markConversationReadIfLatest(
+        ownerAccountId: String,
+        conversationId: String,
+        visibleLatestId: String,
+        expectedUnread: Int
+    ): Boolean {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || conversationId.isBlank() || visibleLatestId.isBlank() || expectedUnread <= 0) return false
+        val values = ContentValues().apply { put("unread_count", 0) }
+        return writableDatabase.update(
+            "conversations",
+            values,
+            """
+            owner_account_id = ? AND id = ? AND unread_count = ? AND
+            (SELECT id FROM messages
+             WHERE owner_account_id = ? AND conversation_id = ? AND is_system = 0
+             ORDER BY sent_at DESC, id DESC LIMIT 1) = ?
+            """.trimIndent(),
+            arrayOf(owner, conversationId, expectedUnread.toString(), owner, conversationId, visibleLatestId)
+        ) > 0
     }
 
     fun clearConversation(ownerAccountId: String, conversationId: String) {

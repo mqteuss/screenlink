@@ -256,6 +256,8 @@ data class IncomingRoomInvite(
     val joinCode: String
 )
 
+enum class RoomInviteSendStatus { SENDING, SENT, RETRY }
+
 @Immutable
 data class FriendsUiState(
     val signedIn: Boolean = false,
@@ -264,7 +266,10 @@ data class FriendsUiState(
     val incomingRequests: List<FriendRequestEntry> = emptyList(),
     val outgoingRequests: List<FriendRequestEntry> = emptyList(),
     val incomingInvites: List<IncomingRoomInvite> = emptyList(),
-    val invitedFriendIds: Set<String> = emptySet(),
+    val roomInviteSendStatus: Map<String, RoomInviteSendStatus> = emptyMap(),
+    val incomingRoomInviteBusyIds: Set<String> = emptySet(),
+    val incomingRoomInviteJoinedIds: Set<String> = emptySet(),
+    val incomingRoomInviteErrors: Map<String, String> = emptyMap(),
     val authBusy: Boolean = false,
     val authError: String = "",
     val authNotice: String = "",

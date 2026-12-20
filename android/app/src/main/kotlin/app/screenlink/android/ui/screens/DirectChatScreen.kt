@@ -1,8 +1,10 @@
 package app.screenlink.android.ui.screens
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -16,11 +18,15 @@ import android.widget.MediaController
 import android.widget.VideoView
 import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
+import app.screenlink.android.ui.motion.LocalScreenBackEnabled
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -29,19 +35,20 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -49,6 +56,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -76,7 +84,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -129,6 +139,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -137,8 +149,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -156,6 +172,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -184,9 +201,14 @@ import app.screenlink.android.model.MediaStatus
 import app.screenlink.android.model.PeerActivity
 import app.screenlink.android.model.ReplyPreview
 import app.screenlink.android.ui.components.AvatarBadge
+import app.screenlink.android.ui.motion.VoiceWaveformBuffer
+import app.screenlink.android.ui.motion.VoiceWaveformPolicy
+import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
+import app.screenlink.android.viewmodel.DirectComposerDraft
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -388,9 +410,11 @@ fun DirectChatScreen(
     onDismissError: () -> Unit = {},
     onBack: () -> Unit,
     onCallPeer: () -> Unit,
-    onSendMessage: (String, ReplyPreview?) -> Boolean,
-    onSendMedia: (Uri, String, ReplyPreview?) -> Unit = { _, _, _ -> },
-    onSendAudio: (File, Long, ReplyPreview?) -> Unit = { _, _, _ -> },
+    onSendMessage: suspend (String, ReplyPreview?) -> Boolean,
+    onSendMedia: suspend (Uri, String, ReplyPreview?) -> Boolean = { _, _, _ -> true },
+    onSendMediaBatch: (suspend (List<Uri>, String, ReplyPreview?, (Int) -> Unit) -> Int)? = null,
+    onSendAudio: suspend (File, Long, ReplyPreview?) -> Boolean = { _, _, _ -> false },
+    onRetryFailedMessage: (messageId: String) -> Unit = {},
     onRequestMissingMedia: (messageId: String, mediaId: String) -> Unit = { _, _ -> },
     onToggleReaction: (messageId: String, emoji: String) -> Unit = { _, _ -> },
     onDeleteMessage: (messageId: String) -> Unit = {},
@@ -403,19 +427,59 @@ fun DirectChatScreen(
     onToggleMute: () -> Unit = {},
     onClearMedia: () -> Unit = {},
     onClearConversation: () -> Unit,
-    initialReplyPreview: ReplyPreview? = null
+    initialReplyPreview: ReplyPreview? = null,
+    initialDraft: DirectComposerDraft? = null,
+    draftUpdates: StateFlow<DirectComposerDraft>? = null,
+    onDraftChanged: ((DirectComposerDraft) -> Unit)? = null,
+    onLatestVisibleMessageChanged: (String?) -> Unit = {}
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    var draft by rememberSaveable { mutableStateOf("") }
-    var pendingMediaUri by remember { mutableStateOf<Uri?>(null) }
-    var pendingMediaIsVideo by remember { mutableStateOf(false) }
-    var replyTarget by remember { mutableStateOf<ReplyPreview?>(initialReplyPreview) }
+    val reducedChatMotion = rememberReducedMotionEnabled()
+    val inlineEnter = remember(reducedChatMotion) {
+        // The Column changes height once; this opacity transition never interpolates list height.
+        if (reducedChatMotion) EnterTransition.None else fadeIn(tween(140))
+    }
+    val draftState = if (initialDraft != null) remember { mutableStateOf(initialDraft.text) }
+        else rememberSaveable { mutableStateOf("") }
+    var draft by draftState
+    var draftEditedInThisVisit by remember { mutableStateOf(false) }
+    var sendingDraft by remember { mutableStateOf(false) }
+    val mediaDraftState = if (draftUpdates != null) remember(selfUserId, draftUpdates) {
+        mutableStateOf(sanitizeDirectMediaUris(draftUpdates.value.mediaUris))
+    } else rememberSaveable(selfUserId, stateSaver = directMediaUrisSaver) {
+        mutableStateOf(sanitizeDirectMediaUris(initialDraft?.mediaUris.orEmpty()))
+    }
+    var pendingMediaUris by mediaDraftState
+    var awaitingMediaPicker by rememberSaveable(selfUserId) { mutableStateOf(false) }
+    var inFlightMediaUris by remember { mutableStateOf<List<String>?>(null) }
+    var acceptedMediaCount by remember { mutableIntStateOf(0) }
+    var mediaNotice by rememberSaveable(selfUserId) { mutableStateOf<String?>(null) }
+    var replyTarget by remember { mutableStateOf(initialDraft?.reply ?: initialReplyPreview) }
+    val reportDraft by rememberUpdatedState(onDraftChanged)
+    fun publishComposerDraft(textEdited: Boolean = false, replyEdited: Boolean = false, mediaEdited: Boolean = false) {
+        val canonical = draftUpdates?.value
+        reportDraft?.invoke(
+            DirectComposerDraft(
+                text = if (textEdited || canonical == null) draft else canonical.text,
+                reply = if (replyEdited || canonical == null) replyTarget else canonical.reply,
+                mediaUris = if (mediaEdited || canonical == null) pendingMediaUris else canonical.mediaUris
+            )
+        )
+    }
+    LaunchedEffect(draftUpdates) {
+        draftUpdates?.collect { canonical ->
+            draft = canonical.text
+            replyTarget = canonical.reply
+            pendingMediaUris = sanitizeDirectMediaUris(canonical.mediaUris)
+        }
+    }
     var overlayTarget by remember { mutableStateOf<MessageOverlayTarget?>(null) }
     var rootOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var lightboxItem by remember { mutableStateOf<LightboxMedia?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
+    val moreMenuFocusRequester = remember { FocusRequester() }
     var profileDialogOpen by remember { mutableStateOf(false) }
     var galleryOpen by remember { mutableStateOf(false) }
     var searchOpen by remember { mutableStateOf(false) }
@@ -425,7 +489,11 @@ fun DirectChatScreen(
     var confirmClearMediaOpen by remember { mutableStateOf(false) }
     var confirmClearOpen by remember { mutableStateOf(false) }
 
-    val localStats = remember(messages) { computeConversationLocalStats(messages) }
+    val handlesScreenBack = LocalScreenBackEnabled.current
+    val needsLocalStats = handlesScreenBack && (menuExpanded || profileDialogOpen)
+    val localStats by produceState<ConversationLocalStats?>(null, needsLocalStats, messages) {
+        value = if (needsLocalStats) computeConversationLocalStats(messages) else null
+    }
 
     // Shared inline audio player (only one voice note plays at a time)
     var voiceNotice by remember { mutableStateOf<String?>(null) }
@@ -449,9 +517,36 @@ fun DirectChatScreen(
     var isRecording by remember { mutableStateOf(false) }
     var recordingStartElapsedMs by remember { mutableLongStateOf(0L) }
     var recordingElapsedMs by remember { mutableLongStateOf(0L) }
-    var recordingAmplitudes by remember { mutableStateOf(List(5) { 0.2f }) }
+    val waveformBuffer = remember { VoiceWaveformBuffer() }
     var activeRecorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var activeRecordingFile by remember { mutableStateOf<File?>(null) }
+    var pendingVoice by rememberSaveable(selfUserId, peerHandle, stateSaver = PendingDirectVoice.saver) {
+        mutableStateOf<PendingDirectVoice?>(null)
+    }
+    var sendingVoice by remember { mutableStateOf(false) }
+
+    fun submitPendingVoice() {
+        val voice = pendingVoice ?: return
+        if (sendingVoice || sendingDraft || awaitingMediaPicker) return
+        sendingVoice = true
+        scope.launch {
+            try {
+                if (onSendAudio(File(voice.path), voice.durationMs, voice.reply)) {
+                    if (pendingVoice == voice) pendingVoice = null
+                    if (replyTarget == voice.reply) {
+                        replyTarget = null
+                        publishComposerDraft(replyEdited = true)
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                voiceNotice = "Não foi possível salvar o áudio."
+            } finally {
+                sendingVoice = false
+            }
+        }
+    }
 
     fun releaseRecorderAndClear(deleteFile: Boolean): ReleasedVoiceRecording {
         val recorder = activeRecorder
@@ -466,7 +561,7 @@ fun DirectChatScreen(
         isRecording = false
         recordingStartElapsedMs = 0L
         recordingElapsedMs = 0L
-        recordingAmplitudes = List(5) { 0.2f }
+        waveformBuffer.reset()
         var stopSucceeded = false
         if (recorder != null) {
             stopSucceeded = runCatching {
@@ -508,8 +603,8 @@ fun DirectChatScreen(
         when (outcome) {
             is VoiceFinalizeOutcome.ReadyToSend -> {
                 voiceNotice = null
-                replyTarget = null
-                onSendAudio(outcome.file, outcome.durationMs, currentReply)
+                pendingVoice = PendingDirectVoice(outcome.file.absolutePath, outcome.durationMs, currentReply)
+                submitPendingVoice()
             }
             is VoiceFinalizeOutcome.Discarded -> {
                 released.file?.let { runCatching { it.delete() } }
@@ -521,10 +616,19 @@ fun DirectChatScreen(
     }
 
     fun beginVoiceRecording() {
-        if (isRecording) return
+        if (isRecording || pendingVoice != null || sendingVoice || sendingDraft ||
+            awaitingMediaPicker || pendingMediaUris.isNotEmpty()
+        ) return
         voiceNotice = null
         audioPlayer.pauseIfPlaying()
-        val outFile = File(context.cacheDir, "rec_${System.currentTimeMillis()}.m4a")
+        val outFile = runCatching {
+            val folder = File(context.filesDir, "voice-drafts")
+            check(folder.isDirectory || folder.mkdirs())
+            File.createTempFile("voice-", ".m4a", folder)
+        }.getOrElse {
+            voiceNotice = "Não foi possível iniciar a gravação neste aparelho."
+            return
+        }
         val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
         } else {
@@ -554,7 +658,7 @@ fun DirectChatScreen(
             activeRecordingFile = outFile
             recordingStartElapsedMs = SystemClock.elapsedRealtime()
             recordingElapsedMs = 0L
-            recordingAmplitudes = List(5) { 0.2f }
+            waveformBuffer.reset()
             isRecording = true
             onActivityChanged(PeerActivity.RECORDING)
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -596,8 +700,7 @@ fun DirectChatScreen(
                 onActivityChanged(PeerActivity.RECORDING)
             }
             val rawAmp = runCatching { activeRecorder?.maxAmplitude ?: 0 }.getOrDefault(0)
-            val norm = (rawAmp.toFloat() / 16_000f).coerceIn(0.15f, 1f)
-            recordingAmplitudes = recordingAmplitudes.drop(1) + norm
+            waveformBuffer.pushRawAmplitude(rawAmp)
             if (elapsed >= MAX_VOICE_RECORDING_MS) {
                 finishAndSendVoiceRecording()
                 break
@@ -614,10 +717,10 @@ fun DirectChatScreen(
         }
     }
 
-    BackHandler(enabled = overlayTarget != null) {
+    BackHandler(enabled = handlesScreenBack && overlayTarget != null) {
         overlayTarget = null
     }
-    BackHandler(enabled = overlayTarget == null && searchOpen && !menuExpanded) {
+    BackHandler(enabled = handlesScreenBack && overlayTarget == null && searchOpen && !menuExpanded) {
         searchOpen = false
         searchQuery = ""
         highlightedMessageId = null
@@ -627,18 +730,102 @@ fun DirectChatScreen(
     val listState = rememberLazyListState()
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
-    val mediaPicker = rememberLauncherForActivityResult(
+    fun addPickedMedia(uris: List<Uri>) {
+        awaitingMediaPicker = false
+        if (uris.isEmpty()) return
+        val current = draftUpdates?.value?.mediaUris ?: pendingMediaUris
+        val seen = current.toHashSet()
+        val available = (MAX_DIRECT_MEDIA_ITEMS - current.size).coerceAtLeast(0)
+        val accepted = ArrayList<String>(available)
+        var overLimit = false
+        var recognizedItem = false
+        for (uri in uris) {
+            val candidate = normalizeDirectMediaUri(uri) ?: continue
+            recognizedItem = true
+            if (!seen.add(candidate)) continue
+            if (accepted.size >= available) {
+                overLimit = true
+                break
+            }
+            accepted.add(candidate)
+        }
+        mediaNotice = when {
+            overLimit -> "Até 8 anexos por envio. Os demais não foram incluídos."
+            !recognizedItem -> "Não foi possível adicionar os arquivos selecionados."
+            accepted.isEmpty() -> "Esses arquivos já estão selecionados."
+            else -> null
+        }
+        if (accepted.isNotEmpty()) {
+            pendingMediaUris = current + accepted
+            publishComposerDraft(mediaEdited = true)
+            scope.launch(Dispatchers.IO) {
+                // The picker grants only the selected URIs. Some providers offer temporary access only.
+                for (uri in accepted) {
+                    runCatching {
+                        context.contentResolver.takePersistableUriPermission(
+                            Uri.parse(uri), Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
+                }
+            }
+        }
+    }
+    val multipleMediaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(MAX_DIRECT_MEDIA_ITEMS),
+        onResult = ::addPickedMedia
+    )
+    val singleMediaPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
-            pendingMediaIsVideo = mime.startsWith("video/")
-            pendingMediaUri = uri
+    ) { uri -> addPickedMedia(listOfNotNull(uri)) }
+
+    fun openMediaPicker() {
+        if (!handlesScreenBack || sendingDraft || sendingVoice || isRecording || awaitingMediaPicker) return
+        val remaining = MAX_DIRECT_MEDIA_ITEMS - pendingMediaUris.size
+        if (remaining <= 0) return
+        awaitingMediaPicker = true
+        try {
+            if (remaining == 1) {
+                singleMediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+            } else {
+                multipleMediaPicker.launch(
+                    PickVisualMediaRequest.Builder()
+                        .setMediaType(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                        .setMaxItems(remaining)
+                        .setOrderedSelection(true)
+                        .build()
+                )
+            }
+        } catch (_: ActivityNotFoundException) {
+            awaitingMediaPicker = false
+            mediaNotice = "Não foi possível abrir o seletor de fotos e vídeos."
+        } catch (_: IllegalArgumentException) {
+            awaitingMediaPicker = false
+            mediaNotice = "O seletor não aceitou esta quantidade de arquivos."
         }
     }
 
     val listItems = remember(messages) {
         buildChatListItems(messages)
+    }
+    val latestRow = listItems.lastOrNull() as? ChatListItem.MessageRow
+    val readViewportUncovered = handlesScreenBack && !hasNewerMessages && !searchOpen &&
+        !menuExpanded && overlayTarget == null && lightboxItem == null && !profileDialogOpen &&
+        !galleryOpen && !confirmClearMediaOpen && !confirmClearOpen
+    val reportLatestVisible by rememberUpdatedState(onLatestVisibleMessageChanged)
+    LaunchedEffect(listState, latestRow?.key, readViewportUncovered) {
+        snapshotFlow {
+            val row = latestRow ?: return@snapshotFlow null
+            val viewport = listState.layoutInfo
+            row.message.id.takeIf {
+                readViewportUncovered && viewport.visibleItemsInfo.any { item ->
+                    item.key == row.key && item.offset < viewport.viewportEndOffset &&
+                        item.offset + item.size > viewport.viewportStartOffset
+                }
+            }
+        }.collect { reportLatestVisible(it) }
+    }
+    DisposableEffect(Unit) {
+        onDispose { reportLatestVisible(null) }
     }
 
     val headerOffset = if (hasOlderMessages) 1 else 0
@@ -852,29 +1039,75 @@ fun DirectChatScreen(
         prevMessages = messages
     }
 
-    LaunchedEffect(draft, isRecording) {
-        if (!isRecording) {
+    LaunchedEffect(draft, isRecording, draftEditedInThisVisit) {
+        if (draftEditedInThisVisit && !isRecording) {
             onActivityChanged(if (draft.isNotBlank()) PeerActivity.TYPING else null)
         }
     }
 
-    val canSend = draft.isNotBlank() || pendingMediaUri != null
+    val displayedMediaUris = inFlightMediaUris ?: pendingMediaUris
+    val hasSendContent = draft.isNotBlank() || displayedMediaUris.isNotEmpty()
+    val canSend = hasSendContent && !sendingDraft && !sendingVoice && !awaitingMediaPicker
 
     fun triggerSend() {
-        val mediaUri = pendingMediaUri
-        val currentReply = replyTarget
-        if (mediaUri != null) {
-            onSendMedia(mediaUri, draft, currentReply)
-            pendingMediaUri = null
-            pendingMediaIsVideo = false
-            draft = ""
-            replyTarget = null
-            onActivityChanged(null)
-        } else if (draft.isNotBlank()) {
-            if (onSendMessage(draft, currentReply)) {
-                draft = ""
-                replyTarget = null
-                onActivityChanged(null)
+        if (!hasSendContent || !handlesScreenBack || sendingDraft || sendingVoice || awaitingMediaPicker || isRecording) return
+        val submittedDraft = draftUpdates?.value ?: DirectComposerDraft(draft, replyTarget, pendingMediaUris)
+        val batch = submittedDraft.mediaUris
+        val currentDraft = submittedDraft.text
+        val currentReply = submittedDraft.reply
+        if (batch.isEmpty() && currentDraft.isBlank()) return
+        sendingDraft = true
+        inFlightMediaUris = batch.takeIf { it.isNotEmpty() }
+        acceptedMediaCount = 0
+        mediaNotice = null
+        scope.launch {
+            fun clearConsumedCaption() {
+                if (draft == currentDraft) {
+                    draft = ""
+                    onActivityChanged(null)
+                }
+                if (replyTarget == currentReply) replyTarget = null
+            }
+            fun confirmPrefix(count: Int) {
+                val accepted = count.coerceIn(0, batch.size)
+                if (accepted <= acceptedMediaCount) return
+                if (acceptedMediaCount == 0) clearConsumedCaption()
+                acceptedMediaCount = accepted
+                pendingMediaUris = pendingMediaUris.filterNot { it in batch.take(accepted) }
+                // Production commits this prefix in the canonical ViewModel store, even on route exit.
+                if (draftUpdates == null) publishComposerDraft(textEdited = true, replyEdited = true, mediaEdited = true)
+            }
+            try {
+                if (batch.isNotEmpty()) {
+                    val batchSender = onSendMediaBatch
+                    if (batchSender != null) {
+                        confirmPrefix(batchSender(batch.map(Uri::parse), currentDraft, currentReply, ::confirmPrefix))
+                    } else {
+                        for ((index, uri) in batch.withIndex()) {
+                            if (!onSendMedia(
+                                    Uri.parse(uri),
+                                    if (index == 0) currentDraft else "",
+                                    if (index == 0) currentReply else null
+                                )
+                            ) break
+                            confirmPrefix(index + 1)
+                        }
+                    }
+                    if (acceptedMediaCount < batch.size) mediaNotice = batchRetryNotice(acceptedMediaCount, batch.size)
+                } else if (onSendMessage(currentDraft, currentReply)) {
+                    val consumeText = draft == currentDraft
+                    val consumeReply = replyTarget == currentReply
+                    clearConsumedCaption()
+                    publishComposerDraft(textEdited = consumeText, replyEdited = consumeReply)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                mediaNotice = if (batch.isNotEmpty()) batchRetryNotice(acceptedMediaCount, batch.size)
+                else "Não foi possível salvar a mensagem. Tente de novo."
+            } finally {
+                inFlightMediaUris = null
+                sendingDraft = false
             }
         }
     }
@@ -1001,35 +1234,38 @@ fun DirectChatScreen(
 
                 IconButton(
                     onClick = onCallPeer,
-                    modifier = Modifier.size(44.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Call,
                         contentDescription = "Ligar",
-                        tint = ScreenLinkColors.TextPrimary,
+                        tint = ScreenLinkColors.IconPrimary,
                         modifier = Modifier.size(21.dp)
                     )
                 }
 
                 IconButton(
                     onClick = { menuExpanded = true },
-                    modifier = Modifier.size(44.dp)
+                    modifier = Modifier
+                        .size(48.dp)
+                        .focusRequester(moreMenuFocusRequester)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.MoreVert,
                         contentDescription = "Mais opções",
-                        tint = ScreenLinkColors.TextSecondary,
+                        tint = ScreenLinkColors.IconSecondary,
                         modifier = Modifier.size(21.dp)
                     )
                 }
             }
+            HorizontalDivider(color = ScreenLinkColors.HairlineSubtle)
         }
 
         // Animated Borderless Floating In-Chat Search Pill
         AnimatedVisibility(
             visible = searchOpen,
-            enter = fadeIn(tween(150)) + expandVertically(tween(180, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(120)) + shrinkVertically(tween(140, easing = FastOutSlowInEasing))
+            enter = inlineEnter,
+            exit = ExitTransition.None
         ) {
             Row(
                 modifier = Modifier
@@ -1037,13 +1273,14 @@ fun DirectChatScreen(
                     .background(ScreenLinkColors.SurfaceTertiary)
                     .padding(horizontal = 12.dp, vertical = 8.dp)
                     .shadow(
-                        elevation = 8.dp,
+                        elevation = 2.dp,
                         shape = RoundedCornerShape(999.dp),
-                        ambientColor = Color.Black.copy(alpha = 0.55f),
-                        spotColor = Color.Black.copy(alpha = 0.55f)
+                        ambientColor = Color.Black.copy(alpha = 0.30f),
+                        spotColor = Color.Black.copy(alpha = 0.30f)
                     )
                     .clip(RoundedCornerShape(999.dp))
-                    .background(ScreenLinkColors.SurfaceFloating)
+                    .background(ScreenLinkColors.ControlGraphite)
+                    .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
                     .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1051,7 +1288,7 @@ fun DirectChatScreen(
                 Icon(
                     imageVector = Icons.Rounded.Search,
                     contentDescription = null,
-                    tint = ScreenLinkColors.TextTertiary,
+                    tint = ScreenLinkColors.IconSecondary,
                     modifier = Modifier.size(18.dp)
                 )
                 Box(
@@ -1144,8 +1381,8 @@ fun DirectChatScreen(
         // Inline Error Banner (e.g. >12 MB video)
         AnimatedVisibility(
             visible = errorMessage.isNotBlank(),
-            enter = fadeIn(tween(160)) + expandVertically(tween(160)),
-            exit = fadeOut(tween(120)) + shrinkVertically(tween(120))
+            enter = inlineEnter,
+            exit = ExitTransition.None
         ) {
             Row(
                 modifier = Modifier
@@ -1201,6 +1438,7 @@ fun DirectChatScreen(
             } else {
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val maxBubbleWidth = (maxWidth * 0.80f).coerceAtLeast(200.dp)
+                    val messageFadeHeight = (maxHeight * 0.22f).coerceAtMost(32.dp)
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
@@ -1208,7 +1446,8 @@ fun DirectChatScreen(
                             start = 12.dp,
                             end = 12.dp,
                             top = 12.dp,
-                            bottom = 12.dp
+                            // At the scroll end, keep the last bubble above the fade.
+                            bottom = maxOf(12.dp, messageFadeHeight + 6.dp)
                         ),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
@@ -1329,6 +1568,7 @@ fun DirectChatScreen(
                                             onToggleReaction = { emoji ->
                                                 onToggleReaction(msg.id, emoji)
                                             },
+                                            onRetry = { onRetryFailedMessage(msg.id) },
                                             modifier = Modifier
                                                 .padding(top = if (item.isFirstInGroup) 6.dp else 0.dp)
                                                 .animateItem()
@@ -1337,6 +1577,23 @@ fun DirectChatScreen(
                                 }
                             }
                         }
+                    }
+
+                    // Paint over scrolling bubbles, not the composer or floating action buttons.
+                    if (messageFadeHeight > 0.dp) {
+                        Spacer(
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(messageFadeHeight)
+                                .background(
+                                    Brush.verticalGradient(
+                                        0f to Color.Transparent,
+                                        0.62f to ScreenLinkColors.SurfaceAmoled.copy(alpha = 0.48f),
+                                        1f to ScreenLinkColors.SurfaceAmoled
+                                    )
+                                )
+                        )
                     }
                 }
             }
@@ -1401,14 +1658,15 @@ fun DirectChatScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .shadow(
-                            elevation = 10.dp,
+                            elevation = 2.dp,
                             shape = CircleShape,
-                            ambientColor = Color.Black.copy(alpha = 0.55f),
-                            spotColor = Color.Black.copy(alpha = 0.55f)
+                            ambientColor = Color.Black.copy(alpha = 0.35f),
+                            spotColor = Color.Black.copy(alpha = 0.35f)
                         )
                         .clip(CircleShape)
-                        .background(ScreenLinkColors.SurfaceFloatingHigh)
-                        .clickable {
+                        .background(ScreenLinkColors.ControlGraphite)
+                        .border(1.dp, ScreenLinkColors.ControlBorder, CircleShape)
+                        .clickable(role = Role.Button) {
                             scope.launch {
                                 if (listItems.isNotEmpty()) {
                                     listState.animateScrollToItem(listItems.lastIndex + headerOffset)
@@ -1420,34 +1678,36 @@ fun DirectChatScreen(
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
                         contentDescription = "Ir para o final",
-                        tint = ScreenLinkColors.TextPrimary,
+                        tint = ScreenLinkColors.IconPrimary,
                         modifier = Modifier.size(22.dp)
                     )
                 }
             }
         }
 
-        // Bottom Composer Region on #171717 keeping floating pill capsule aesthetic
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(ScreenLinkColors.SurfaceBar)
-                .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        // The composer stays opaque; the transition belongs to the scrolling viewport.
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ScreenLinkColors.SurfaceAmoled)
+                    .navigationBarsPadding()
+                    .padding(start = 12.dp, top = 6.dp, end = 12.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 // Honest inline voice recording notice above composer
                 AnimatedVisibility(
                     visible = !voiceNotice.isNullOrBlank(),
-                    enter = expandVertically(tween(160)) + fadeIn(tween(140)),
-                    exit = shrinkVertically(tween(140)) + fadeOut(tween(100))
+                    enter = inlineEnter,
+                    exit = ExitTransition.None
                 ) {
                     voiceNotice?.let { notice ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(ScreenLinkColors.SurfaceFloatingHigh)
+                                .background(ScreenLinkColors.ControlGraphite)
+                                .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(14.dp))
                                 .semantics { liveRegion = LiveRegionMode.Polite }
                                 .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1472,9 +1732,43 @@ fun DirectChatScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Fechar aviso de áudio",
-                                    tint = ScreenLinkColors.TextSecondary,
+                                    tint = ScreenLinkColors.IconSecondary,
                                     modifier = Modifier.size(18.dp)
                                 )
+                            }
+                        }
+                    }
+                }
+
+                pendingVoice?.let { voice ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(ScreenLinkColors.ControlGraphite)
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (sendingVoice) "Salvando áudio…" else "O áudio ainda não foi enviado.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ScreenLinkColors.TextPrimary,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                enabled = !sendingVoice,
+                                onClick = {
+                                    if (pendingVoice == voice) {
+                                        pendingVoice = null
+                                        runCatching { File(voice.path).delete() }
+                                    }
+                                }
+                            ) { Text("Descartar áudio") }
+                            TextButton(enabled = !sendingVoice, onClick = { submitPendingVoice() }) {
+                                Text("Tentar de novo")
                             }
                         }
                     }
@@ -1483,22 +1777,23 @@ fun DirectChatScreen(
                 // Floating Reply Card stacked above capsule
                 AnimatedVisibility(
                     visible = replyTarget != null,
-                    enter = expandVertically(tween(160)) + fadeIn(tween(140)),
-                    exit = shrinkVertically(tween(140)) + fadeOut(tween(100))
+                    enter = inlineEnter,
+                    exit = ExitTransition.None
                 ) {
                     replyTarget?.let { reply ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .shadow(
-                                    elevation = 10.dp,
+                                    elevation = 2.dp,
                                     shape = RoundedCornerShape(18.dp),
-                                    ambientColor = Color.Black.copy(alpha = 0.5f),
-                                    spotColor = Color.Black.copy(alpha = 0.5f)
+                                    ambientColor = Color.Black.copy(alpha = 0.30f),
+                                    spotColor = Color.Black.copy(alpha = 0.30f)
                                 )
                                 .clip(RoundedCornerShape(18.dp))
-                                .background(ScreenLinkColors.SurfaceFloating)
-                                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                .background(ScreenLinkColors.ControlGraphite)
+                                .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(18.dp))
+                                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
@@ -1527,13 +1822,16 @@ fun DirectChatScreen(
                                 )
                             }
                             IconButton(
-                                onClick = { replyTarget = null },
-                                modifier = Modifier.size(32.dp)
+                        onClick = {
+                            replyTarget = null
+                            publishComposerDraft(replyEdited = true)
+                        },
+                                modifier = Modifier.size(36.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Cancelar resposta",
-                                    tint = ScreenLinkColors.TextSecondary,
+                                    tint = ScreenLinkColors.IconSecondary,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -1541,36 +1839,44 @@ fun DirectChatScreen(
                     }
                 }
 
-                // Floating Pending Media Strip stacked above capsule
+                // The strip is horizontal and bounded; it never adds a row per attachment.
                 AnimatedVisibility(
-                    visible = pendingMediaUri != null,
-                    enter = expandVertically(tween(180)) + fadeIn(tween(160)),
-                    exit = shrinkVertically(tween(140)) + fadeOut(tween(100))
+                    visible = displayedMediaUris.isNotEmpty() || mediaNotice != null,
+                    enter = inlineEnter,
+                    exit = ExitTransition.None
                 ) {
-                    pendingMediaUri?.let { uri ->
-                        PendingMediaPreviewStrip(
-                            uri = uri,
-                            isVideo = pendingMediaIsVideo,
-                            onRemove = {
-                                pendingMediaUri = null
-                                pendingMediaIsVideo = false
+                    DirectChatMediaComposer(
+                        mediaUris = displayedMediaUris,
+                        processing = inFlightMediaUris != null,
+                        acceptedCount = acceptedMediaCount,
+                        notice = mediaNotice,
+                        onRemove = { uri ->
+                            if (!sendingDraft && !awaitingMediaPicker) {
+                                pendingMediaUris = (draftUpdates?.value?.mediaUris ?: pendingMediaUris) - uri
+                                mediaNotice = null
+                                publishComposerDraft(mediaEdited = true)
                             }
-                        )
-                    }
+                        },
+                        canRemove = !sendingDraft && !awaitingMediaPicker
+                    )
                 }
 
                 AnimatedContent(
                     targetState = isRecording,
                     transitionSpec = {
-                        (fadeIn(tween(150)) + scaleIn(tween(160), initialScale = 0.96f)) togetherWith
-                            (fadeOut(tween(110)) + scaleOut(tween(120), targetScale = 0.96f))
+                        ContentTransform(
+                            targetContentEnter = inlineEnter,
+                            // A departing editor/recorder must not be tappable under its replacement.
+                            initialContentExit = ExitTransition.None,
+                            sizeTransform = null
+                        )
                     },
                     label = "composerRecordingSwap"
                 ) { recording ->
                     if (recording) {
                         VoiceRecordingBar(
                             elapsedMs = recordingElapsedMs,
-                            amplitudes = recordingAmplitudes,
+                            waveformBuffer = waveformBuffer,
                             onCancel = { cancelVoiceRecording() },
                             onSend = { finishAndSendVoiceRecording() }
                         )
@@ -1579,29 +1885,30 @@ fun DirectChatScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .shadow(
-                                    elevation = 10.dp,
+                                    elevation = 2.dp,
                                     shape = RoundedCornerShape(28.dp),
-                                    ambientColor = Color.Black.copy(alpha = 0.6f),
-                                    spotColor = Color.Black.copy(alpha = 0.6f)
+                                    ambientColor = Color.Black.copy(alpha = 0.30f),
+                                    spotColor = Color.Black.copy(alpha = 0.30f)
                                 )
                                 .clip(RoundedCornerShape(28.dp))
-                                .background(ScreenLinkColors.SurfaceFloating)
-                                .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                .background(ScreenLinkColors.ControlGraphite)
+                                .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(28.dp))
+                                .padding(start = 4.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                             verticalAlignment = Alignment.Bottom,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
+                            val canAddMedia = !sendingDraft && !sendingVoice && !awaitingMediaPicker &&
+                                pendingMediaUris.size < MAX_DIRECT_MEDIA_ITEMS
                             IconButton(
-                                onClick = {
-                                    mediaPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                                    )
-                                },
-                                modifier = Modifier.size(44.dp)
+                                onClick = ::openMediaPicker,
+                                enabled = canAddMedia,
+                                modifier = Modifier.size(48.dp).testTag("dm-media-add")
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.AddPhotoAlternate,
-                                    contentDescription = "Enviar foto ou vídeo",
-                                    tint = ScreenLinkColors.TextSecondary,
+                                    contentDescription = if (displayedMediaUris.isEmpty()) "Adicionar fotos ou vídeos"
+                                    else "Adicionar mais fotos ou vídeos",
+                                    tint = if (canAddMedia) ScreenLinkColors.IconSecondary else ScreenLinkColors.TextTertiary,
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -1609,22 +1916,26 @@ fun DirectChatScreen(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 44.dp, max = 124.dp)
-                                    .padding(horizontal = 4.dp, vertical = 10.dp),
+                                    .heightIn(min = 48.dp, max = 124.dp)
+                                    .padding(horizontal = 4.dp, vertical = 12.dp),
                                 contentAlignment = Alignment.CenterStart
                             ) {
                                 if (draft.isEmpty()) {
                                     Text(
-                                        text = if (pendingMediaUri != null) "Legenda (opcional)" else "Mensagem",
+                                        text = if (displayedMediaUris.isNotEmpty()) "Legenda (opcional)" else "Mensagem",
                                         style = MaterialTheme.typography.bodyLarge,
-                                        color = ScreenLinkColors.TextTertiary,
+                                        color = ScreenLinkColors.TextSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 BasicTextField(
                                     value = draft,
-                                    onValueChange = { draft = it.take(1_000) },
+                                    onValueChange = {
+                                        draftEditedInThisVisit = true
+                                        draft = it.take(1_000)
+                                        publishComposerDraft(textEdited = true)
+                                    },
                                     textStyle = MaterialTheme.typography.bodyLarge.copy(
                                         color = ScreenLinkColors.TextPrimary
                                     ),
@@ -1639,43 +1950,74 @@ fun DirectChatScreen(
                             }
 
                             AnimatedContent(
-                                targetState = canSend,
+                                targetState = hasSendContent || sendingDraft,
                                 transitionSpec = {
-                                    (fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.78f)) togetherWith
-                                        (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.78f))
+                                    ContentTransform(
+                                        targetContentEnter = if (reducedChatMotion) EnterTransition.None else
+                                            fadeIn(tween(140)) + scaleIn(tween(140), initialScale = 0.78f),
+                                        initialContentExit = ExitTransition.None,
+                                        sizeTransform = null
+                                    )
                                 },
                                 label = "dmMicSendButton"
                             ) { showSend ->
                                 if (showSend) {
+                                    val sendInteraction = remember { MutableInteractionSource() }
+                                    val sendFocused by sendInteraction.collectIsFocusedAsState()
                                     Box(
                                         modifier = Modifier
                                             .size(48.dp)
                                             .clip(CircleShape)
-                                            .background(ScreenLinkColors.PrimarySolid)
+                                            .background(if (canSend) ScreenLinkColors.PrimarySolid else ScreenLinkColors.Surface)
+                                            .then(
+                                                if (sendFocused) {
+                                                    Modifier.border(2.dp, ScreenLinkColors.AccentBlue, CircleShape)
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
                                             .clickable(
                                                 role = Role.Button,
+                                                enabled = canSend,
+                                                interactionSource = sendInteraction,
+                                                indication = LocalIndication.current,
                                                 onClick = { triggerSend() }
                                             )
+                                            .then(if (displayedMediaUris.isNotEmpty()) Modifier.testTag("dm-media-send") else Modifier)
                                             .semantics {
-                                                contentDescription = "Enviar mensagem"
+                                                contentDescription = when (displayedMediaUris.size) {
+                                                    0 -> "Enviar mensagem"
+                                                    1 -> "Enviar 1 anexo"
+                                                    else -> "Enviar ${displayedMediaUris.size} anexos"
+                                                }
                                             },
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Rounded.Send,
                                             contentDescription = null,
-                                            tint = ScreenLinkColors.PrimarySolidText,
+                                            tint = if (canSend) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.TextSecondary,
                                             modifier = Modifier.size(19.dp)
                                         )
                                     }
                                 } else {
+                                    val micInteraction = remember { MutableInteractionSource() }
+                                    val micFocused by micInteraction.collectIsFocusedAsState()
                                     Box(
                                         modifier = Modifier
                                             .size(48.dp)
                                             .clip(CircleShape)
-                                            .background(ScreenLinkColors.BubbleOutgoing)
+                                            .background(ScreenLinkColors.ControlGraphiteActive)
+                                            .border(
+                                                if (micFocused) 2.dp else 1.dp,
+                                                if (micFocused) ScreenLinkColors.FocusRing else ScreenLinkColors.ControlBorder,
+                                                CircleShape
+                                            )
                                             .clickable(
                                                 role = Role.Button,
+                                                enabled = pendingVoice == null && !sendingVoice && !sendingDraft && !awaitingMediaPicker,
+                                                interactionSource = micInteraction,
+                                                indication = LocalIndication.current,
                                                 onClick = {
                                                     val granted = ContextCompat.checkSelfPermission(
                                                         context,
@@ -1697,7 +2039,7 @@ fun DirectChatScreen(
                                         Icon(
                                             imageVector = Icons.Rounded.Mic,
                                             contentDescription = null,
-                                            tint = ScreenLinkColors.TextPrimary,
+                                            tint = ScreenLinkColors.IconPrimary,
                                             modifier = Modifier.size(21.dp)
                                         )
                                     }
@@ -1708,8 +2050,9 @@ fun DirectChatScreen(
                 }
             }
         }
+    }
 
-    // Transient status notice pill (borderless elevated)
+    // Transient status notice pill (flat matte graphite)
     AnimatedVisibility(
         visible = statusNotice.isNotBlank() && overlayTarget == null && !menuExpanded,
         enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
@@ -1723,13 +2066,14 @@ fun DirectChatScreen(
         Box(
             modifier = Modifier
                 .shadow(
-                    elevation = 12.dp,
+                    elevation = 3.dp,
                     shape = RoundedCornerShape(999.dp),
-                    ambientColor = Color.Black.copy(alpha = 0.6f),
-                    spotColor = Color.Black.copy(alpha = 0.6f)
+                    ambientColor = Color.Black.copy(alpha = 0.35f),
+                    spotColor = Color.Black.copy(alpha = 0.35f)
                 )
                 .clip(RoundedCornerShape(999.dp))
-                .background(ScreenLinkColors.SurfaceFloatingHigh)
+                .background(ScreenLinkColors.ControlGraphite)
+                .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
                 .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
             Text(
@@ -1742,11 +2086,12 @@ fun DirectChatScreen(
         }
     }
 
-    // Sleek borderless Floating Overflow Menu
+    // Interruptible single-state Floating Overflow Menu with focus return
     FloatingChatOverflowMenu(
         visible = menuExpanded,
         isMuted = isMuted,
-        hasLocalMedia = localStats.hasLocalMedia,
+        hasLocalMedia = localStats?.hasLocalMedia == true,
+        anchorFocusRequester = moreMenuFocusRequester,
         onDismiss = { menuExpanded = false },
         onViewProfile = { profileDialogOpen = true },
         onSearch = { searchOpen = true },
@@ -1756,18 +2101,14 @@ fun DirectChatScreen(
         onClearConversation = { confirmClearOpen = true }
     )
 
-    // Sleek WhatsApp / Telegram-style floating message overlay
-    var lastOverlayTarget by remember { mutableStateOf<MessageOverlayTarget?>(null) }
-    if (overlayTarget != null) {
-        lastOverlayTarget = overlayTarget
-    }
+    // Mount the anchored overlay once and remove its hit targets as soon as it closes.
     AnimatedVisibility(
         visible = overlayTarget != null,
-        enter = fadeIn(tween(140)),
-        exit = fadeOut(tween(120)),
+        enter = inlineEnter,
+        exit = ExitTransition.None,
         modifier = Modifier.fillMaxSize()
     ) {
-        val target = overlayTarget ?: lastOverlayTarget
+        val target = overlayTarget
         if (target != null) {
             FloatingMessageOverlay(
                 target = target,
@@ -1797,6 +2138,7 @@ fun DirectChatScreen(
                         },
                         text = previewText
                     )
+                    publishComposerDraft(replyEdited = true)
                 },
                 onCopy = {
                     overlayTarget = null
@@ -1813,8 +2155,8 @@ fun DirectChatScreen(
     }
     }
 
-    // Friend Profile Dialog
-    if (profileDialogOpen) {
+    // Platform dialogs have their own window: never mount them on the inactive back layer.
+    if (handlesScreenBack && profileDialogOpen) {
         FriendProfileDialog(
             peerName = peerName,
             peerHandle = peerHandle,
@@ -1831,7 +2173,7 @@ fun DirectChatScreen(
     }
 
     // Shared Media, Audio & Links Gallery
-    if (galleryOpen) {
+    if (handlesScreenBack && galleryOpen) {
         SharedMediaGalleryDialog(
             peerName = peerName,
             selfUserId = selfUserId,
@@ -1851,14 +2193,14 @@ fun DirectChatScreen(
     }
 
     // Fullscreen Borderless Lightbox (Photo Zoom / Video Playback)
-    lightboxItem?.let { item ->
+    lightboxItem?.takeIf { handlesScreenBack }?.let { item ->
         MediaLightboxDialog(
             item = item,
             onDismiss = { lightboxItem = null }
         )
     }
 
-    if (confirmClearMediaOpen) {
+    if (handlesScreenBack && confirmClearMediaOpen) {
         AlertDialog(
             onDismissRequest = { confirmClearMediaOpen = false },
             containerColor = ScreenLinkColors.SurfaceElevated,
@@ -1885,7 +2227,7 @@ fun DirectChatScreen(
         )
     }
 
-    if (confirmClearOpen) {
+    if (handlesScreenBack && confirmClearOpen) {
         AlertDialog(
             onDismissRequest = { confirmClearOpen = false },
             containerColor = ScreenLinkColors.SurfaceElevated,
@@ -1929,6 +2271,7 @@ private fun MessageBubbleRow(
     onOpenMedia: (File) -> Unit,
     onRequestMissingMedia: (MediaAttachment) -> Unit,
     onToggleReaction: (String) -> Unit,
+    onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var bubbleBounds by remember { mutableStateOf(Rect.Zero) }
@@ -2162,6 +2505,13 @@ private fun MessageBubbleRow(
             }
         }
 
+        if (own && message.delivery == ChatDelivery.FAILED) {
+            TextButton(
+                onClick = onRetry,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) { Text("Reenviar mensagem", color = ScreenLinkColors.AccentRed) }
+        }
+
         // Reaction Pills below bubble
         if (message.reactions.isNotEmpty()) {
             FlowRow(
@@ -2215,32 +2565,40 @@ private fun MessageBubbleRow(
 @Composable
 private fun VoiceRecordingBar(
     elapsedMs: Long,
-    amplitudes: List<Float>,
+    waveformBuffer: VoiceWaveformBuffer,
     onCancel: () -> Unit,
     onSend: () -> Unit
 ) {
-    val pulseTransition = rememberInfiniteTransition(label = "recPulse")
-    val dotAlpha by pulseTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.25f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(650, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "recDotAlpha"
-    )
+    val reducedMotion = rememberReducedMotionEnabled()
+    val dotAlpha = if (reducedMotion) {
+        1f
+    } else {
+        val pulseTransition = rememberInfiniteTransition(label = "recPulse")
+        val animated by pulseTransition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.25f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(650, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "recDotAlpha"
+        )
+        VoiceWaveformPolicy.resolveIndicatorDotAlpha(animated, reducedMotion = false)
+    }
     val timerLabel = formatRecordingTimer(elapsedMs)
+    val barColor = ScreenLinkColors.AccentRed.copy(alpha = 0.85f)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .shadow(
-                elevation = 10.dp,
+                elevation = 2.dp,
                 shape = RoundedCornerShape(28.dp),
-                ambientColor = Color.Black.copy(alpha = 0.6f),
-                spotColor = Color.Black.copy(alpha = 0.6f)
+                ambientColor = Color.Black.copy(alpha = 0.30f),
+                spotColor = Color.Black.copy(alpha = 0.30f)
             )
             .clip(RoundedCornerShape(28.dp))
-            .background(ScreenLinkColors.SurfaceFloating)
+            .background(ScreenLinkColors.ControlGraphite)
+            .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(28.dp))
             .padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2301,23 +2659,37 @@ private fun VoiceRecordingBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            Row(
-                modifier = Modifier.height(22.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.5.dp, Alignment.End)
+            // Fixed-size draw-phase waveform Canvas: reads waveformBuffer.revision only during draw
+            // so audio samples never trigger layout passes or chat list recompositions.
+            Canvas(
+                modifier = Modifier
+                    .width(68.dp)
+                    .height(22.dp)
             ) {
-                amplitudes.forEach { level ->
-                    val animatedHeight by animateFloatAsState(
-                        targetValue = level.coerceIn(0.15f, 1f),
-                        animationSpec = tween(90),
-                        label = "recAmpBar"
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(3.5.dp)
-                            .height((6f + animatedHeight * 16f).dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(ScreenLinkColors.AccentRed.copy(alpha = 0.85f))
+                @Suppress("UNUSED_VARIABLE")
+                val tick = waveformBuffer.revision
+                val levels = waveformBuffer.copyResolvedLevels(reducedMotion = reducedMotion)
+                val barCount = levels.size.coerceAtLeast(1)
+                val barWidthPx = 3.dp.toPx()
+                val totalBarsWidth = barWidthPx * barCount
+                val gapPx = if (barCount > 1) {
+                    ((size.width - totalBarsWidth) / (barCount - 1)).coerceAtLeast(1.5.dp.toPx())
+                } else {
+                    0f
+                }
+                val radiusPx = barWidthPx / 2f
+                val minBarHeightPx = 5.dp.toPx()
+                val maxBarHeightPx = size.height
+                for (index in 0 until barCount) {
+                    val h = (minBarHeightPx + levels[index] * (maxBarHeightPx - minBarHeightPx))
+                        .coerceIn(minBarHeightPx, maxBarHeightPx)
+                    val x = index * (barWidthPx + gapPx)
+                    val y = (size.height - h) / 2f
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = Offset(x, y),
+                        size = Size(barWidthPx, h),
+                        cornerRadius = CornerRadius(radiusPx, radiusPx)
                     )
                 }
             }
@@ -2812,98 +3184,193 @@ private fun DeliveryTickIcon(delivery: ChatDelivery, overMedia: Boolean) {
     )
 }
 
-@Composable
-private fun PendingMediaPreviewStrip(
-    uri: Uri,
-    isVideo: Boolean,
-    onRemove: () -> Unit
+private data class PendingDirectVoice(
+    val path: String,
+    val durationMs: Long,
+    val reply: ReplyPreview?
 ) {
-    val context = LocalContext.current
-    val previewBitmap by produceState<ImageBitmap?>(initialValue = null, uri, isVideo) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                if (isVideo) {
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        retriever.setDataSource(context, uri)
-                        retriever.getFrameAtTime(0L)?.asImageBitmap()
-                    } finally {
-                        runCatching { retriever.release() }
-                    }
-                } else {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                    var sample = 1
-                    while (max(bounds.outWidth / sample, bounds.outHeight / sample) > 360) sample *= 2
-                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }?.asImageBitmap()
-                }
-            }.getOrNull()
-        }
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(
-                elevation = 10.dp,
-                shape = RoundedCornerShape(18.dp),
-                ambientColor = Color.Black.copy(alpha = 0.5f),
-                spotColor = Color.Black.copy(alpha = 0.5f)
-            )
-            .clip(RoundedCornerShape(18.dp))
-            .background(ScreenLinkColors.SurfaceFloating)
-            .padding(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(54.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(ScreenLinkColors.SurfaceTertiary),
-            contentAlignment = Alignment.Center
-        ) {
-            previewBitmap?.let { bmp ->
-                Image(
-                    bitmap = bmp,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
+    companion object {
+        val saver = listSaver<PendingDirectVoice?, String>(
+            save = { voice ->
+                if (voice == null) emptyList() else listOf(
+                    voice.path,
+                    voice.durationMs.toString(),
+                    voice.reply?.id.orEmpty(),
+                    voice.reply?.senderName.orEmpty(),
+                    voice.reply?.text.orEmpty()
+                )
+            },
+            restore = { values ->
+                if (values.size != 5) null else PendingDirectVoice(
+                    path = values[0],
+                    durationMs = values[1].toLongOrNull() ?: 0L,
+                    reply = values[2].takeIf { it.isNotBlank() }
+                        ?.let { ReplyPreview(it, values[3], values[4]) }
                 )
             }
-            if (isVideo) {
-                Box(
-                    modifier = Modifier
-                        .size(24.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.6f)),
-                    contentAlignment = Alignment.Center
+        )
+    }
+}
+
+private const val MAX_DIRECT_MEDIA_ITEMS = 8
+private const val DIRECT_THUMBNAIL_PX = 144
+private val directMediaThumbnailDispatcher = Dispatchers.IO.limitedParallelism(2)
+private val directMediaUrisSaver = listSaver<List<String>, String>(
+    save = { values: List<String> -> sanitizeDirectMediaUris(values) },
+    restore = { values: List<String> -> sanitizeDirectMediaUris(values) }
+)
+
+private fun normalizeDirectMediaUri(uri: Uri): String? =
+    uri.normalizeScheme().takeIf { it.scheme == "content" && !it.authority.isNullOrBlank() }?.toString()
+
+private fun sanitizeDirectMediaUris(values: List<String>): List<String> = values.asSequence()
+    .mapNotNull { normalizeDirectMediaUri(Uri.parse(it)) }
+    .distinct()
+    .take(MAX_DIRECT_MEDIA_ITEMS)
+    .toList()
+
+private fun batchRetryNotice(accepted: Int, total: Int): String =
+    if (accepted == 0) "Nenhum anexo entrou na fila. Tente de novo."
+    else "$accepted de $total na fila. Os demais ficaram para tentar de novo."
+
+@Composable
+private fun DirectChatMediaComposer(
+    mediaUris: List<String>,
+    processing: Boolean,
+    acceptedCount: Int,
+    notice: String?,
+    onRemove: (String) -> Unit,
+    canRemove: Boolean
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(ScreenLinkColors.SurfaceFloating)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        if (mediaUris.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "${mediaUris.size} de $MAX_DIRECT_MEDIA_ITEMS anexos",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ScreenLinkColors.TextSecondary,
+                    modifier = Modifier.widthIn(max = 86.dp).testTag("dm-media-count")
+                )
+                LazyRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Videocam,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(14.dp)
-                    )
+                    itemsIndexed(mediaUris, key = { _, uri -> uri }) { index, uri ->
+                        DirectMediaThumbnail(
+                            uri = Uri.parse(uri),
+                            index = index,
+                            canRemove = canRemove,
+                            onRemove = { onRemove(uri) }
+                        )
+                    }
                 }
             }
         }
-        Text(
-            text = if (isVideo) "Vídeo pronto para enviar" else "Foto pronta para enviar",
-            style = MaterialTheme.typography.labelMedium,
-            color = ScreenLinkColors.TextSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        IconButton(onClick = onRemove, modifier = Modifier.size(34.dp)) {
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = "Remover mídia",
-                tint = ScreenLinkColors.TextSecondary,
-                modifier = Modifier.size(18.dp)
+        val status = if (processing) "$acceptedCount de ${mediaUris.size} na fila de envio" else notice
+        if (!status.isNullOrBlank()) {
+            Text(
+                text = status,
+                style = MaterialTheme.typography.labelSmall,
+                color = ScreenLinkColors.TextSecondary,
+                modifier = Modifier
+                    .testTag("dm-media-status")
+                    .semantics { liveRegion = LiveRegionMode.Polite }
             )
+        }
+    }
+}
+
+private data class DirectMediaPreview(val bitmap: ImageBitmap?, val isVideo: Boolean)
+
+@Composable
+private fun DirectMediaThumbnail(uri: Uri, index: Int, canRemove: Boolean, onRemove: () -> Unit) {
+    val context = LocalContext.current
+    val preview by produceState<DirectMediaPreview?>(null, uri) {
+        value = withContext(directMediaThumbnailDispatcher) {
+            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            val isVideo = mime?.startsWith("video/", ignoreCase = true) == true
+            val systemThumbnail = if (Build.VERSION.SDK_INT >= 29) {
+                runCatching {
+                    context.contentResolver.loadThumbnail(uri, android.util.Size(DIRECT_THUMBNAIL_PX, DIRECT_THUMBNAIL_PX), null)
+                }.getOrNull()
+            } else null
+            val bitmap = systemThumbnail ?: runCatching {
+                when {
+                    isVideo && Build.VERSION.SDK_INT >= 27 -> {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(context, uri)
+                            retriever.getScaledFrameAtTime(
+                                0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, DIRECT_THUMBNAIL_PX, DIRECT_THUMBNAIL_PX
+                            )
+                        } finally {
+                            runCatching { retriever.release() }
+                        }
+                    }
+                    isVideo -> null // No full-resolution video frame decode on API 26.
+                    else -> {
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                        var sample = 1
+                        while (max(bounds.outWidth / sample, bounds.outHeight / sample) > DIRECT_THUMBNAIL_PX * 2) sample *= 2
+                        context.contentResolver.openInputStream(uri)?.use {
+                            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+                        }
+                    }
+                }
+            }.getOrNull()
+            DirectMediaPreview(bitmap?.asImageBitmap(), isVideo)
+        }
+    }
+    Box(
+        modifier = Modifier
+            .size(width = 62.dp, height = 54.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(ScreenLinkColors.SurfaceTertiary),
+        contentAlignment = Alignment.BottomStart
+    ) {
+        val bitmap = preview?.bitmap
+        if (bitmap != null) {
+            Image(bitmap, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        } else {
+            Icon(
+                Icons.Rounded.AddPhotoAlternate,
+                contentDescription = null,
+                tint = ScreenLinkColors.IconSecondary,
+                modifier = Modifier.align(Alignment.BottomStart).padding(6.dp).size(16.dp)
+            )
+        }
+        if (preview?.isVideo == true) {
+            Icon(
+                Icons.Rounded.Videocam,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.padding(3.dp).size(20.dp).background(Color.Black.copy(alpha = 0.7f), CircleShape).padding(3.dp)
+            )
+        }
+        IconButton(
+            onClick = onRemove,
+            enabled = canRemove,
+            modifier = Modifier.align(Alignment.TopEnd).size(48.dp).testTag("dm-media-remove-$index")
+        ) {
+            Box(
+                modifier = Modifier.size(24.dp).background(Color.Black.copy(alpha = 0.78f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.Close,
+                    contentDescription = "Remover anexo ${index + 1}",
+                    tint = if (canRemove) Color.White else ScreenLinkColors.IconSecondary,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
         }
     }
 }
@@ -2929,8 +3396,14 @@ private fun FloatingMessageOverlay(
         target.anchorBoundsInRoot.translate(-rootOriginInRoot.x, -rootOriginInRoot.y)
     }
 
-    var cardVisible by remember(target.message.id) { mutableStateOf(false) }
-    LaunchedEffect(target.message.id) { cardVisible = true }
+    val reducedMotion = rememberReducedMotionEnabled()
+    var cardVisible by remember(target.message.id) { mutableStateOf(reducedMotion) }
+    LaunchedEffect(target.message.id, reducedMotion) { cardVisible = true }
+    val cardScale by animateFloatAsState(
+        targetValue = if (cardVisible || reducedMotion) 1f else 0.96f,
+        animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.92f, stiffness = 590f),
+        label = "messageOverlayCardScale"
+    )
 
     Box(
         modifier = Modifier
@@ -2989,20 +3462,12 @@ private fun FloatingMessageOverlay(
                 },
             horizontalAlignment = if (target.own) Alignment.End else Alignment.Start
         ) {
-            AnimatedVisibility(
-                visible = cardVisible,
-                enter = fadeIn(tween(140)) + scaleIn(
-                    initialScale = 0.90f,
-                    transformOrigin = TransformOrigin(if (target.own) 1f else 0f, 0.5f),
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioLowBouncy,
-                        stiffness = Spring.StiffnessMediumLow
-                    )
-                ),
-                exit = fadeOut(tween(100)) + scaleOut(
-                    targetScale = 0.92f,
-                    animationSpec = tween(100)
-                )
+            Box(
+                modifier = Modifier.graphicsLayer {
+                    transformOrigin = TransformOrigin(if (target.own) 1f else 0f, 0.5f)
+                    scaleX = cardScale
+                    scaleY = cardScale
+                }
             ) {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),

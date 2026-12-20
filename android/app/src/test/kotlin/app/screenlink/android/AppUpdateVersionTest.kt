@@ -1,5 +1,6 @@
 package app.screenlink.android
 
+import app.screenlink.android.data.ApkSigningIdentity
 import app.screenlink.android.data.AppUpdateManager
 import app.screenlink.android.data.UpdateCheckResult
 import app.screenlink.android.data.UpdateInstallResult
@@ -118,6 +119,7 @@ class AppUpdateVersionTest {
         assertTrue(result is UpdateCheckResult.Available)
         val update = (result as UpdateCheckResult.Available).update
         assertEquals("1.0.19", update.version)
+        assertFalse(update.requiresVersionCodeCheck)
         assertEquals(12345678L, update.sizeBytes)
         assertTrue(update.downloadUrl.startsWith("https://"))
     }
@@ -178,4 +180,88 @@ class AppUpdateVersionTest {
             )
         )
     }
+
+    @Test
+    fun sameVersionNameOffersOnlyAVersionCodeCheckWhenTheReleaseHasAnApk() {
+        val release = """
+            {
+              "tag_name": "v1.0.20",
+              "html_url": "https://updates.example.invalid/release",
+              "assets": [
+                {"id": 44, "name": "ScreenLink-Android.apk", "browser_download_url": "https://updates.example.invalid/screenlink.apk", "size": 12000}
+              ]
+            }
+        """.trimIndent()
+
+        val result = AppUpdateManager.parseReleaseResponse(200, release, "1.0.20")
+        assertTrue(result is UpdateCheckResult.Available)
+        val update = (result as UpdateCheckResult.Available).update
+        assertTrue(update.requiresVersionCodeCheck)
+        assertEquals(44L, update.releaseAssetId)
+        assertEquals("1.0.20", update.version)
+
+        val older = release.replace("v1.0.20", "v1.0.19")
+        assertTrue(AppUpdateManager.parseReleaseResponse(200, older, "1.0.20") is UpdateCheckResult.UpToDate)
+    }
+
+    @Test
+    fun installedAndArchiveLongVersionCodesDecideWhetherThePackageIsNewer() {
+        val signer = ApkSigningIdentity(setOf("stable-release"))
+        val installedCode = 4_294_967_313L
+
+        assertNull(evaluateSignerPreflight(signer, signer, installedCode + 1, installedCode))
+        assertEquals(
+            UpdateInstallResult.VERSION_NOT_NEWER,
+            evaluateSignerPreflight(signer, signer, installedCode, installedCode)
+        )
+        assertEquals(
+            UpdateInstallResult.VERSION_NOT_NEWER,
+            evaluateSignerPreflight(signer, signer, installedCode - 1, installedCode)
+        )
+    }
+
+    @Test
+    fun unrelatedSigningIdentitiesAndDifferentMultipleSignerSetsAreRejected() {
+        val installed = ApkSigningIdentity(setOf("release"))
+        assertEquals(
+            UpdateInstallResult.INCOMPATIBLE_SIGNATURE,
+            evaluateSignerPreflight(ApkSigningIdentity(setOf("internal")), installed)
+        )
+        val pair = ApkSigningIdentity(setOf("release", "release-partner"))
+        assertEquals(UpdateInstallResult.INCOMPATIBLE_SIGNATURE, evaluateSignerPreflight(installed, pair))
+        assertEquals(
+            UpdateInstallResult.INCOMPATIBLE_SIGNATURE,
+            evaluateSignerPreflight(ApkSigningIdentity(setOf("release", "another-partner")), pair)
+        )
+        assertNull(evaluateSignerPreflight(ApkSigningIdentity(linkedSetOf("release-partner", "release")), pair))
+    }
+
+    @Test
+    fun reportedSigningHistoryAndUnknownSigningDataAreLeftToTheNativeInstaller() {
+        val original = ApkSigningIdentity(setOf("original"))
+        val rotated = ApkSigningIdentity(setOf("rotated"), setOf("original", "rotated"))
+
+        assertNull(evaluateSignerPreflight(rotated, original))
+        assertNull(evaluateSignerPreflight(original, rotated))
+        assertNull(evaluateSignerPreflight(null, original))
+        assertNull(evaluateSignerPreflight(original, ApkSigningIdentity(emptySet())))
+        assertEquals(
+            UpdateInstallResult.INCOMPATIBLE_SIGNATURE,
+            evaluateSignerPreflight(rotated, ApkSigningIdentity(setOf("unrelated")))
+        )
+    }
+
+    private fun evaluateSignerPreflight(
+        archive: ApkSigningIdentity?,
+        installed: ApkSigningIdentity?,
+        archiveCode: Long = 21L,
+        installedCode: Long = 20L
+    ): UpdateInstallResult? = AppUpdateManager.evaluateApkCompatibility(
+        archivePackageName = "app.screenlink.android",
+        currentPackageName = "app.screenlink.android",
+        archiveVersionCode = archiveCode,
+        currentVersionCode = installedCode,
+        archiveSigning = archive,
+        currentSigning = installed
+    )
 }

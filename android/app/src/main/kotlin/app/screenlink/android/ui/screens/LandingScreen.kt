@@ -1,31 +1,33 @@
 package app.screenlink.android.ui.screens
 
 import android.net.Uri
+import android.os.Trace
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -94,23 +96,41 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
@@ -118,24 +138,34 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.screenlink.android.data.AccountScopePolicy
 import app.screenlink.android.data.LocalMessageDatabase
 import app.screenlink.android.model.AVATAR_PRESETS
 import app.screenlink.android.model.AppUpdateUiState
+import app.screenlink.android.model.FriendEntry
+import app.screenlink.android.model.FriendRequestEntry
 import app.screenlink.android.model.FriendsUiState
 import app.screenlink.android.model.HomeTab
+import app.screenlink.android.model.LocalConversation
 import app.screenlink.android.model.PeerActivity
 import app.screenlink.android.model.RoomMode
+import app.screenlink.android.model.RoomInviteSendStatus
 import app.screenlink.android.model.RoomProfile
 import app.screenlink.android.model.RoomUiState
 import app.screenlink.android.protocol.ScreenLinkProtocol
 import app.screenlink.android.ui.components.AvatarBadge
 import app.screenlink.android.ui.components.ScreenLinkBrandMark
+import app.screenlink.android.ui.motion.LocalScreenBackEnabled
+import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
 import java.text.SimpleDateFormat
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -191,6 +221,16 @@ fun LandingScreen(
     var joinLocalError by rememberSaveable { mutableStateOf("") }
     val isJoining = state.mode == RoomMode.CONNECTING
     val effectiveJoinError = joinLocalError.ifBlank { state.errorMessage }
+    val tabState = rememberSaveableStateHolder()
+    // A predictive-back underlay can render Home without owning any separate modal windows.
+    val homeInteractive = LocalScreenBackEnabled.current
+    val inbox = rememberHomeInbox(
+        signedIn = state.friendsState.signedIn,
+        ownerId = state.friendsState.ownProfile?.id,
+        conversations = state.conversations,
+        friends = state.friendsState.friends
+    )
+    val filteredInbox = remember(inbox, searchQuery) { inbox?.let { filterHomeInbox(it, searchQuery) } }
 
     fun submitJoinCode() {
         if (isJoining) return
@@ -207,7 +247,7 @@ fun LandingScreen(
         onJoinRoom(trimmed)
     }
 
-    if (authSheetOpen && state.friendsState.signedIn) {
+    if (homeInteractive && authSheetOpen && state.friendsState.signedIn) {
         authSheetOpen = false
     }
     if (state.homeTab != HomeTab.CALLS && speedDialExpanded) {
@@ -280,16 +320,19 @@ fun LandingScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .clickable { profileSheetOpen = true },
+                        .clickable(role = Role.Button) { profileSheetOpen = true }
+                        .semantics { contentDescription = "Abrir perfil" },
                     contentAlignment = Alignment.Center
                 ) {
                     AvatarBadge(
                         avatarId = state.profile.avatar,
                         name = state.profile.name,
+                        modifier = Modifier.clearAndSetSemantics {},
                         size = 32.dp
                     )
                 }
             }
+            HorizontalDivider(color = ScreenLinkColors.HairlineSubtle)
         }
 
         // Compact update banner pill on Conversas tab
@@ -307,32 +350,22 @@ fun LandingScreen(
             )
         }
 
-        // Active Tab Body with smooth directional slide + fade
+        // Only the active pane is measured and drawn; scroll/controls survive tab switches.
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            AnimatedContent(
-                targetState = state.homeTab,
-                transitionSpec = {
-                    val forward = targetState.ordinal >= initialState.ordinal
-                    val enter = slideInHorizontally(
-                        animationSpec = tween(220, easing = FastOutSlowInEasing),
-                        initialOffsetX = { width -> if (forward) width / 6 else -width / 6 }
-                    ) + fadeIn(tween(180))
-                    val exit = slideOutHorizontally(
-                        animationSpec = tween(180, easing = FastOutSlowInEasing),
-                        targetOffsetX = { width -> if (forward) -width / 6 else width / 6 }
-                    ) + fadeOut(tween(140))
-                    enter togetherWith exit
-                },
-                label = "homeTabTransition",
-                modifier = Modifier.fillMaxSize()
-            ) { tab ->
-                when (tab) {
+            tabState.SaveableStateProvider(state.homeTab.name) {
+                when (state.homeTab) {
                     HomeTab.CHATS -> ChatsTabContent(
-                        state = state,
+                        signedIn = state.friendsState.signedIn,
+                        incomingRequests = state.friendsState.incomingRequests,
+                        peerActivities = state.peerActivities,
+                        mutedConversationIds = state.mutedConversationIds,
+                        inbox = inbox,
+                        filteredItems = filteredInbox,
+                        hasInboxSource = state.conversations.isNotEmpty() || state.friendsState.friends.isNotEmpty(),
                         searchQuery = searchQuery,
                         onSearchQueryChange = { searchQuery = it },
                         joinInput = joinInput,
@@ -356,7 +389,8 @@ fun LandingScreen(
                     )
 
                     HomeTab.CALLS -> CallsTabContent(
-                        state = state,
+                        friendsState = state.friendsState,
+                        hasSavedRoom = state.savedOwnerSession != null,
                         speedDialExpanded = speedDialExpanded,
                         onToggleSpeedDial = { speedDialExpanded = !speedDialExpanded },
                         onDismissSpeedDial = { speedDialExpanded = false },
@@ -400,13 +434,14 @@ fun LandingScreen(
         Box(
             modifier = Modifier
                 .shadow(
-                    elevation = 12.dp,
+                    elevation = 3.dp,
                     shape = RoundedCornerShape(999.dp),
-                    ambientColor = Color.Black.copy(alpha = 0.6f),
-                    spotColor = Color.Black.copy(alpha = 0.6f)
+                    ambientColor = Color.Black.copy(alpha = 0.35f),
+                    spotColor = Color.Black.copy(alpha = 0.35f)
                 )
                 .clip(RoundedCornerShape(999.dp))
-                .background(ScreenLinkColors.SurfaceFloatingHigh)
+                .background(ScreenLinkColors.ControlGraphite)
+                .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
                 .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
             Text(
@@ -420,7 +455,7 @@ fun LandingScreen(
     }
     }
 
-    if (quickSheetOpen) {
+    if (homeInteractive && quickSheetOpen) {
         QuickActionsSheet(
             signedIn = state.friendsState.signedIn,
             onNewCall = {
@@ -445,7 +480,7 @@ fun LandingScreen(
         )
     }
 
-    if (joinCodeSheetOpen) {
+    if (homeInteractive && joinCodeSheetOpen) {
         JoinCodeBottomSheet(
             value = joinInput,
             errorMessage = effectiveJoinError,
@@ -463,7 +498,7 @@ fun LandingScreen(
         )
     }
 
-    if (friendsSheetOpen) {
+    if (homeInteractive && friendsSheetOpen) {
         AddFriendAndAccountSheet(
             friendsState = state.friendsState,
             copiedUsername = state.copiedFeedback == "username",
@@ -478,7 +513,7 @@ fun LandingScreen(
         )
     }
 
-    if (authSheetOpen) {
+    if (homeInteractive && authSheetOpen) {
         AuthBottomSheet(
             friendsState = state.friendsState,
             onSignIn = onSignIn,
@@ -488,7 +523,7 @@ fun LandingScreen(
         )
     }
 
-    if (profileSheetOpen) {
+    if (homeInteractive && profileSheetOpen) {
         ProfileSheet(
             profile = state.profile,
             serverOrigin = state.serverOrigin,
@@ -636,9 +671,125 @@ private fun AppUpdateBanner(
     }
 }
 
+// Live snapshots update independently of the tab. Only keep a previous projection for the same owner.
+@Composable
+private fun rememberHomeInbox(
+    signedIn: Boolean,
+    ownerId: String?,
+    conversations: List<LocalConversation>,
+    friends: List<FriendEntry>
+): List<ChatInboxItem>? = key(
+    signedIn,
+    ownerId,
+    conversations.takeIf { ownerId == null },
+    friends.takeIf { ownerId == null }
+) {
+    val projection by produceState<List<ChatInboxItem>?>(
+        initialValue = if (conversations.isEmpty() && friends.isEmpty()) emptyList() else null,
+        key1 = conversations,
+        key2 = friends
+    ) {
+        value = if (!signedIn || (conversations.isEmpty() && friends.isEmpty())) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.Default) {
+                traceHome("ScreenLink.Home.InboxIndex") {
+                    buildHomeInbox(ownerId, conversations, friends)
+                }
+            }
+        }
+    }
+    projection
+}
+
+private fun buildHomeInbox(
+    ownerId: String?,
+    conversations: List<LocalConversation>,
+    friends: List<FriendEntry>
+): List<ChatInboxItem> {
+    val ownAccountId = ownerId?.trim()?.takeIf { it.isNotEmpty() }
+    val friendsById = friends.associateBy { it.profile.id }
+    val map = LinkedHashMap<String, ChatInboxItem>()
+
+    for (conv in conversations) {
+        if (conv.kind != "dm") continue
+        val peerId = conv.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(conv.id) ?: continue
+        val friend = friendsById[peerId]
+        map[peerId] = ChatInboxItem(
+            conversationId = conv.id,
+            peerUserId = peerId,
+            displayName = friend?.profile?.displayName ?: conv.title,
+            handle = friend?.profile?.username ?: conv.handle,
+            avatar = friend?.profile?.avatar ?: conv.avatar,
+            online = friend?.online ?: false,
+            lastMessageText = conv.lastMessageText,
+            lastMessageAt = conv.lastMessageAt,
+            unreadCount = conv.unreadCount
+        )
+    }
+
+    for (friend in friends) {
+        if (!map.containsKey(friend.profile.id)) {
+            val convId = if (ownAccountId != null) {
+                AccountScopePolicy.scopedConversationId(ownAccountId, friend.profile.id)
+            } else {
+                LocalMessageDatabase.dmConversationId(friend.profile.id)
+            }
+            map[friend.profile.id] = ChatInboxItem(
+                conversationId = convId,
+                peerUserId = friend.profile.id,
+                displayName = friend.profile.displayName,
+                handle = friend.profile.username,
+                avatar = friend.profile.avatar,
+                online = friend.online,
+                lastMessageText = "",
+                lastMessageAt = 0L,
+                unreadCount = 0
+            )
+        }
+    }
+
+    return map.values.sortedWith(
+        compareByDescending<ChatInboxItem> { it.lastMessageAt }
+            .thenByDescending { it.online }
+            .thenBy { it.displayName.lowercase() }
+    )
+}
+
+private fun filterHomeInbox(items: List<ChatInboxItem>, query: String): List<ChatInboxItem> {
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) return items
+    val handleQuery = q.removePrefix("@")
+    return traceHome("ScreenLink.Home.FilterInbox") {
+        items.filter {
+            it.displayName.lowercase().contains(q) ||
+                (handleQuery.isNotEmpty() && it.handle.removePrefix("@").lowercase().contains(handleQuery)) ||
+                it.lastMessageText.lowercase().contains(q)
+        }
+    }
+}
+
+private inline fun <T> traceHome(name: String, block: () -> T): T {
+    // Perfetto/FrameTimeline on the same 60 Hz device: compare 20 warm isolated taps and
+    // 10 bursts of rapid reversals. Inspect each 300 ms after a Select*. Compare p95/p99 and
+    // missed frame deadlines; verify last tap wins and no warm InboxIndex/FilterInbox unless data changes.
+    Trace.beginSection(name)
+    return try {
+        block()
+    } finally {
+        Trace.endSection()
+    }
+}
+
 @Composable
 private fun ChatsTabContent(
-    state: RoomUiState,
+    signedIn: Boolean,
+    incomingRequests: List<FriendRequestEntry>,
+    peerActivities: Map<String, PeerActivity>,
+    mutedConversationIds: Set<String>,
+    inbox: List<ChatInboxItem>?,
+    filteredItems: List<ChatInboxItem>?,
+    hasInboxSource: Boolean,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     joinInput: String,
@@ -653,7 +804,7 @@ private fun ChatsTabContent(
     onCreateRoom: () -> Unit,
     onSubmitJoin: () -> Unit
 ) {
-    if (!state.friendsState.signedIn) {
+    if (!signedIn) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -750,67 +901,6 @@ private fun ChatsTabContent(
         return
     }
 
-    val inboxItems = remember(state.conversations, state.friendsState.friends, state.friendsState.ownProfile?.id) {
-        val ownAccountId = state.friendsState.ownProfile?.id?.trim()?.takeIf { it.isNotEmpty() }
-        val friendsById = state.friendsState.friends.associateBy { it.profile.id }
-        val map = LinkedHashMap<String, ChatInboxItem>()
-
-        for (conv in state.conversations) {
-            if (conv.kind != "dm") continue
-            val peerId = conv.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(conv.id) ?: continue
-            val friend = friendsById[peerId]
-            map[peerId] = ChatInboxItem(
-                conversationId = conv.id,
-                peerUserId = peerId,
-                displayName = friend?.profile?.displayName ?: conv.title,
-                handle = friend?.profile?.username ?: conv.handle,
-                avatar = friend?.profile?.avatar ?: conv.avatar,
-                online = friend?.online ?: false,
-                lastMessageText = conv.lastMessageText,
-                lastMessageAt = conv.lastMessageAt,
-                unreadCount = conv.unreadCount
-            )
-        }
-
-        for (friend in state.friendsState.friends) {
-            if (!map.containsKey(friend.profile.id)) {
-                val convId = if (ownAccountId != null) {
-                    AccountScopePolicy.scopedConversationId(ownAccountId, friend.profile.id)
-                } else {
-                    LocalMessageDatabase.dmConversationId(friend.profile.id)
-                }
-                map[friend.profile.id] = ChatInboxItem(
-                    conversationId = convId,
-                    peerUserId = friend.profile.id,
-                    displayName = friend.profile.displayName,
-                    handle = friend.profile.username,
-                    avatar = friend.profile.avatar,
-                    online = friend.online,
-                    lastMessageText = "",
-                    lastMessageAt = 0L,
-                    unreadCount = 0
-                )
-            }
-        }
-
-        map.values.sortedWith(
-            compareByDescending<ChatInboxItem> { it.lastMessageAt }
-                .thenByDescending { it.online }
-                .thenBy { it.displayName.lowercase() }
-        )
-    }
-
-    val filteredItems = remember(inboxItems, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) inboxItems
-        else inboxItems.filter {
-            it.displayName.lowercase().contains(q) ||
-                it.handle.lowercase().contains(q) ||
-                it.lastMessageText.lowercase().contains(q)
-        }
-    }
-
-    val incomingRequests = state.friendsState.incomingRequests
     var requestsExpanded by rememberSaveable {
         mutableStateOf(incomingRequests.size == 1)
     }
@@ -829,13 +919,14 @@ private fun ChatsTabContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (inboxItems.isNotEmpty()) {
+            if (inbox?.isNotEmpty() ?: hasInboxSource) {
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 46.dp)
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(ScreenLinkColors.Surface)
+                        .background(ScreenLinkColors.ControlGraphite)
+                        .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
                         .padding(start = 14.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -843,7 +934,7 @@ private fun ChatsTabContent(
                     Icon(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = null,
-                        tint = ScreenLinkColors.TextTertiary,
+                        tint = ScreenLinkColors.IconSecondary,
                         modifier = Modifier.size(19.dp)
                     )
                     Box(
@@ -855,8 +946,9 @@ private fun ChatsTabContent(
                         if (searchQuery.isEmpty()) {
                             Text(
                                 text = "Buscar",
+                                modifier = Modifier.clearAndSetSemantics {},
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = ScreenLinkColors.TextTertiary,
+                                color = ScreenLinkColors.TextSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -870,18 +962,20 @@ private fun ChatsTabContent(
                             ),
                             cursorBrush = SolidColor(ScreenLinkColors.PrimarySolid),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { contentDescription = "Buscar conversas" }
                         )
                     }
                     if (searchQuery.isNotEmpty()) {
                         IconButton(
                             onClick = { onSearchQueryChange("") },
-                            modifier = Modifier.size(34.dp)
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Limpar busca",
-                                tint = ScreenLinkColors.TextSecondary,
+                                tint = ScreenLinkColors.IconSecondary,
                                 modifier = Modifier.size(17.dp)
                             )
                         }
@@ -893,22 +987,23 @@ private fun ChatsTabContent(
 
             Box(
                 modifier = Modifier
-                    .size(46.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
-                    .background(ScreenLinkColors.Surface)
-                    .clickable(onClick = onOpenFriendsSheet),
+                    .background(ScreenLinkColors.ControlGraphite)
+                    .border(1.dp, ScreenLinkColors.ControlBorder, CircleShape)
+                    .clickable(role = Role.Button, onClick = onOpenFriendsSheet),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.PersonAdd,
                     contentDescription = "Adicionar amigo",
-                    tint = ScreenLinkColors.TextPrimary,
+                    tint = ScreenLinkColors.IconPrimary,
                     modifier = Modifier.size(20.dp)
                 )
             }
         }
 
-        if (incomingRequests.isEmpty() && filteredItems.isEmpty()) {
+        if (incomingRequests.isEmpty() && filteredItems?.isEmpty() == true) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -966,6 +1061,7 @@ private fun ChatsTabContent(
                                 .heightIn(min = 48.dp)
                                 .clip(headerShape)
                                 .background(ScreenLinkColors.SurfaceSecondary)
+                                .border(1.dp, ScreenLinkColors.HairlineSubtle, headerShape)
                                 .clickable { requestsExpanded = !requestsExpanded }
                                 .semantics(mergeDescendants = true) {
                                     stateDescription = if (requestsExpanded) "Expandido" else "Recolhido"
@@ -1054,14 +1150,15 @@ private fun ChatsTabContent(
                                     modifier = Modifier
                                         .size(40.dp)
                                         .clip(CircleShape)
-                                        .background(ScreenLinkColors.SurfaceFloatingHigh)
-                                        .clickable { onRemoveFriendship(req.friendshipId) },
+                                        .background(ScreenLinkColors.ControlGraphite)
+                                        .border(1.dp, ScreenLinkColors.ControlBorder, CircleShape)
+                                        .clickable(role = Role.Button) { onRemoveFriendship(req.friendshipId) },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Recusar pedido de ${req.profile.displayName}",
-                                        tint = ScreenLinkColors.TextSecondary,
+                                        tint = ScreenLinkColors.IconSecondary,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
@@ -1073,7 +1170,7 @@ private fun ChatsTabContent(
                     }
                 }
 
-                if (filteredItems.isEmpty()) {
+                if (filteredItems?.isEmpty() == true) {
                     item(key = "empty_conversations_inline") {
                         Box(
                             modifier = Modifier
@@ -1090,11 +1187,11 @@ private fun ChatsTabContent(
                         }
                     }
                 } else {
-                    itemsIndexed(filteredItems, key = { _, item -> item.conversationId }) { _, item ->
+                    itemsIndexed(filteredItems.orEmpty(), key = { _, item -> item.conversationId }) { _, item ->
                         ChatInboxRow(
                             item = item,
-                            peerActivity = state.peerActivities[item.peerUserId],
-                            isMuted = item.conversationId in state.mutedConversationIds,
+                            peerActivity = peerActivities[item.peerUserId],
+                            isMuted = item.conversationId in mutedConversationIds,
                             onClick = {
                                 onOpenDirectChat(
                                     item.peerUserId,
@@ -1244,7 +1341,8 @@ private fun ChatInboxRow(
 
 @Composable
 private fun CallsTabContent(
-    state: RoomUiState,
+    friendsState: FriendsUiState,
+    hasSavedRoom: Boolean,
     speedDialExpanded: Boolean,
     onToggleSpeedDial: () -> Unit,
     onDismissSpeedDial: () -> Unit,
@@ -1263,6 +1361,18 @@ private fun CallsTabContent(
         label = "callsFabRotation"
     )
     val fabInteraction = remember { MutableInteractionSource() }
+    val fabFocusRequester = remember { FocusRequester() }
+    val firstActionFocusRequester = remember { FocusRequester() }
+    val keyboardInput = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    val dismissSpeedDial by rememberUpdatedState(onDismissSpeedDial)
+    fun dismissActions() {
+        dismissSpeedDial()
+        if (keyboardInput) fabFocusRequester.requestFocus()
+    }
+    BackHandler(enabled = speedDialExpanded && LocalScreenBackEnabled.current) {
+        dismissActions()
+    }
+
     val fabPressed by fabInteraction.collectIsPressedAsState()
     val fabScale by animateFloatAsState(
         targetValue = if (fabPressed) 0.92f else 1f,
@@ -1271,162 +1381,190 @@ private fun CallsTabContent(
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 92.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .then(
+                    if (speedDialExpanded) {
+                        Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                    } else {
+                        Modifier
+                    }
+                ),
+            userScrollEnabled = !speedDialExpanded,
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 92.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            if (state.savedOwnerSession != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 54.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(ScreenLinkColors.SurfaceSecondary)
-                        .clickable(onClick = onResumeRoom)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
+            if (hasSavedRoom) {
+                item(key = "savedRoom") {
+                    Row(
                         modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(ScreenLinkColors.SoftSurface),
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .heightIn(min = 54.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(ScreenLinkColors.SurfaceSecondary)
+                            .clickable(enabled = !speedDialExpanded, role = Role.Button, onClick = onResumeRoom)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(ScreenLinkColors.SoftSurface),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.History,
+                                contentDescription = null,
+                                tint = ScreenLinkColors.TextPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Text(
+                            text = "Retomar última sala",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ScreenLinkColors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
                         Icon(
-                            imageVector = Icons.Rounded.History,
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                             contentDescription = null,
-                            tint = ScreenLinkColors.TextPrimary,
+                            tint = ScreenLinkColors.TextSecondary,
                             modifier = Modifier.size(18.dp)
                         )
                     }
-                    Text(
-                        text = "Retomar última sala",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = ScreenLinkColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = null,
-                        tint = ScreenLinkColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
                 }
+                item(key = "savedRoomSpacing") { Spacer(Modifier.height(4.dp)) }
             }
 
-            Text(
-                text = "Amigos",
-                style = MaterialTheme.typography.labelMedium,
-                color = ScreenLinkColors.TextTertiary,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-            )
+            item(key = "friendsHeader") {
+                Text(
+                    text = "Amigos",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ScreenLinkColors.TextTertiary,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
+            item(key = "friendsHeaderSpacing") { Spacer(Modifier.height(4.dp)) }
 
-            if (!state.friendsState.signedIn) {
-                Button(
-                    onClick = onOpenAuth,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 46.dp),
-                    shape = RoundedCornerShape(999.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ScreenLinkColors.Surface,
-                        contentColor = ScreenLinkColors.TextPrimary
-                    )
-                ) {
-                    Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(8.dp))
+            if (!friendsState.signedIn) {
+                item(key = "friendSignIn") {
+                    Button(
+                        onClick = onOpenAuth,
+                        enabled = !speedDialExpanded,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 46.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ScreenLinkColors.Surface,
+                            contentColor = ScreenLinkColors.TextPrimary
+                        )
+                    ) {
+                        Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Entrar para chamar amigos",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            } else if (friendsState.friends.isEmpty()) {
+                item(key = "emptyFriends") {
                     Text(
-                        text = "Entrar para chamar amigos",
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        text = "Nenhum amigo adicionado ainda.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ScreenLinkColors.TextTertiary,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)
                     )
                 }
-            } else if (state.friendsState.friends.isEmpty()) {
-                Text(
-                    text = "Nenhum amigo adicionado ainda.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = ScreenLinkColors.TextTertiary,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)
-                )
             } else {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    state.friendsState.friends.forEach { friend ->
-                        val invited = friend.profile.id in state.friendsState.invitedFriendIds
-                        val primaryCta = friend.online && !invited
-                        val btnBg by animateColorAsState(
-                            targetValue = if (primaryCta) ScreenLinkColors.PrimarySolid else ScreenLinkColors.SurfaceFloatingHigh,
-                            animationSpec = tween(160),
-                            label = "callFriendBg"
-                        )
-                        val btnFg = if (primaryCta) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.TextSecondary
+                items(friendsState.friends, key = { "friend_${it.friendshipId}" }) { friend ->
+                    val inviteStatus = friendsState.roomInviteSendStatus[friend.profile.id]
+                    val inviteBusy = inviteStatus == RoomInviteSendStatus.SENDING || inviteStatus == RoomInviteSendStatus.SENT
+                    val primaryCta = friend.online && !inviteBusy
+                    val btnBg by animateColorAsState(
+                        targetValue = if (primaryCta) ScreenLinkColors.PrimarySolid else ScreenLinkColors.ControlGraphite,
+                        animationSpec = tween(160),
+                        label = "callFriendBg"
+                    )
+                    val btnFg = if (primaryCta) ScreenLinkColors.PrimarySolidText else ScreenLinkColors.TextSecondary
 
-                        Row(
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 60.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box {
+                            AvatarBadge(friend.profile.avatar, friend.profile.displayName, size = 40.dp)
+                            if (friend.online) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(11.dp)
+                                        .clip(CircleShape)
+                                        .background(ScreenLinkColors.AccentGreen)
+                                        .border(2.dp, ScreenLinkColors.SurfaceTertiary, CircleShape)
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = friend.profile.displayName,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ScreenLinkColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (friend.online) "Online" else "@${friend.profile.username}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (friend.online) ScreenLinkColors.AccentGreen else ScreenLinkColors.TextTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 60.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .padding(horizontal = 6.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Box {
-                                AvatarBadge(friend.profile.avatar, friend.profile.displayName, size = 40.dp)
-                                if (friend.online) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .size(11.dp)
-                                            .clip(CircleShape)
-                                            .background(ScreenLinkColors.AccentGreen)
-                                            .border(2.dp, ScreenLinkColors.SurfaceTertiary, CircleShape)
-                                    )
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(btnBg)
+                                .then(
+                                    if (!primaryCta) {
+                                        Modifier.border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .clickable(enabled = !inviteBusy && !speedDialExpanded, role = Role.Button) {
+                                    onInviteFriend(friend.profile.id)
                                 }
-                            }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = friend.profile.displayName,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = ScreenLinkColors.TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = if (friend.online) "Online" else "@${friend.profile.username}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (friend.online) ScreenLinkColors.AccentGreen else ScreenLinkColors.TextTertiary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .heightIn(min = 40.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(btnBg)
-                                    .clickable(enabled = !invited) { onInviteFriend(friend.profile.id) }
-                                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = if (invited) "Enviado" else "Chamar",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = btnFg,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = when (inviteStatus) {
+                                    RoomInviteSendStatus.SENDING -> "Enviando"
+                                    RoomInviteSendStatus.SENT -> "Enviado"
+                                    RoomInviteSendStatus.RETRY -> "Tentar de novo"
+                                    null -> "Chamar"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = btnFg,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }
@@ -1444,10 +1582,12 @@ private fun CallsTabContent(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.56f))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismissSpeedDial
+                    .then(
+                        if (speedDialExpanded) {
+                            Modifier.pointerInput(Unit) { detectTapGestures { dismissSpeedDial() } }
+                        } else {
+                            Modifier
+                        }
                     )
             )
         }
@@ -1474,11 +1614,17 @@ private fun CallsTabContent(
                     targetOffsetY = { it / 2 }
                 ) + fadeOut(tween(100))
             ) {
+                LaunchedEffect(speedDialExpanded, keyboardInput) {
+                    if (speedDialExpanded && keyboardInput) firstActionFocusRequester.requestFocus()
+                }
                 SpeedDialActionPill(
                     label = "Código ou link",
                     icon = Icons.Rounded.Link,
-                    containerColor = ScreenLinkColors.SurfaceElevated,
+                    containerColor = ScreenLinkColors.ControlGraphite,
                     contentColor = ScreenLinkColors.TextPrimary,
+                    modifier = Modifier.focusRequester(firstActionFocusRequester),
+                    enabled = speedDialExpanded,
+                    outlined = true,
                     onClick = onOpenJoinCodeSheet
                 )
             }
@@ -1502,29 +1648,40 @@ private fun CallsTabContent(
                     icon = Icons.Rounded.Call,
                     containerColor = ScreenLinkColors.PrimarySolid,
                     contentColor = ScreenLinkColors.PrimarySolidText,
+                    enabled = speedDialExpanded,
                     onClick = onCreateRoom
                 )
             }
 
+            val fabFocused by fabInteraction.collectIsFocusedAsState()
             Box(
                 modifier = Modifier
                     .size(56.dp)
+                    .focusRequester(fabFocusRequester)
                     .graphicsLayer {
                         scaleX = fabScale
                         scaleY = fabScale
                     }
                     .clip(CircleShape)
                     .background(ScreenLinkColors.PrimarySolid)
+                    .then(
+                        if (fabFocused) {
+                            Modifier.border(2.dp, ScreenLinkColors.AccentBlue, CircleShape)
+                        } else {
+                            Modifier
+                        }
+                    )
                     .clickable(
+                        role = Role.Button,
                         interactionSource = fabInteraction,
-                        indication = null,
-                        onClick = onToggleSpeedDial
+                        indication = LocalIndication.current,
+                        onClick = { if (speedDialExpanded) dismissActions() else onToggleSpeedDial() }
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Add,
-                    contentDescription = if (speedDialExpanded) "Fechar ações" else "Nova chamada ou código",
+                    contentDescription = if (speedDialExpanded) "Fechar ações da chamada" else "Ações da chamada",
                     tint = ScreenLinkColors.PrimarySolidText,
                     modifier = Modifier
                         .size(26.dp)
@@ -1541,20 +1698,38 @@ private fun SpeedDialActionPill(
     icon: ImageVector,
     containerColor: Color,
     contentColor: Color,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    outlined: Boolean = false,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
     Row(
-        modifier = Modifier
-            .heightIn(min = 46.dp)
+        modifier = modifier
+            .heightIn(min = 48.dp)
             .shadow(
-                elevation = 10.dp,
+                elevation = 3.dp,
                 shape = RoundedCornerShape(999.dp),
-                ambientColor = Color.Black.copy(alpha = 0.55f),
-                spotColor = Color.Black.copy(alpha = 0.55f)
+                ambientColor = Color.Black.copy(alpha = 0.35f),
+                spotColor = Color.Black.copy(alpha = 0.35f)
             )
             .clip(RoundedCornerShape(999.dp))
             .background(containerColor)
-            .clickable(onClick = onClick)
+            .then(
+                when {
+                    focused -> Modifier.border(2.dp, ScreenLinkColors.AccentBlue, CircleShape)
+                    outlined -> Modifier.border(1.dp, ScreenLinkColors.ControlBorder, CircleShape)
+                    else -> Modifier
+                }
+            )
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1569,9 +1744,7 @@ private fun SpeedDialActionPill(
             text = label,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
-            color = contentColor,
-            maxLines = 1,
-            softWrap = false
+            color = contentColor
         )
     }
 }
@@ -1598,6 +1771,7 @@ private fun JoinCodeBottomSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -1652,14 +1826,7 @@ private fun JoinCodeField(
             onValueChange = onValueChange,
             enabled = enabled,
             modifier = Modifier.fillMaxWidth(),
-            placeholder = {
-                Text(
-                    text = "Código ou link",
-                    color = ScreenLinkColors.TextTertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            },
+            label = { Text("Código ou link") },
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Rounded.Link,
@@ -1696,7 +1863,9 @@ private fun JoinCodeField(
                 text = errorMessage,
                 style = MaterialTheme.typography.bodySmall,
                 color = ScreenLinkColors.AccentRed,
-                modifier = Modifier.padding(horizontal = 4.dp)
+                modifier = Modifier
+                    .padding(horizontal = 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
             )
         }
     }
@@ -1708,37 +1877,82 @@ private fun BottomHomeNavBar(
     totalUnreadDms: Int,
     onSelectTab: (HomeTab) -> Unit
 ) {
-    Column(
+    val reducedMotion = rememberReducedMotionEnabled()
+    val activeFraction = animateFloatAsState(
+        targetValue = if (selectedTab == HomeTab.CHATS) 0f else 1f,
+        animationSpec = if (reducedMotion) snap() else tween(220, easing = FastOutSlowInEasing),
+        label = "homeNavActivePill"
+    )
+    val tabGap = 8.dp
+
+    Layout(
         modifier = Modifier
             .fillMaxWidth()
-            .background(ScreenLinkColors.SurfaceBar)
+            // Keep the transparent system-navigation inset on the same AMOLED plane.
+            .background(ScreenLinkColors.SurfaceAmoled)
             .navigationBarsPadding()
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .selectableGroup()
-                .heightIn(min = 58.dp)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            BottomNavItem(
-                label = "Conversas",
-                icon = if (selectedTab == HomeTab.CHATS) Icons.Rounded.ChatBubble else Icons.Rounded.ChatBubbleOutline,
-                selected = selectedTab == HomeTab.CHATS,
-                badgeCount = totalUnreadDms,
-                onClick = { onSelectTab(HomeTab.CHATS) },
-                modifier = Modifier.weight(1f)
-            )
-            BottomNavItem(
-                label = "Chamadas",
-                icon = Icons.Rounded.Call,
-                selected = selectedTab == HomeTab.CALLS,
-                badgeCount = 0,
-                onClick = { onSelectTab(HomeTab.CALLS) },
-                modifier = Modifier.weight(1f)
-            )
+            .heightIn(min = 58.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        content = {
+            Spacer(Modifier.drawWithCache {
+                val stroke = 1.dp.toPx()
+                val radius = minOf(size.width, size.height) / 2f
+                val outerCorner = CornerRadius(radius)
+                val innerCorner = CornerRadius((radius - stroke).coerceAtLeast(0f))
+                val innerSize = Size(
+                    (size.width - stroke * 2).coerceAtLeast(0f),
+                    (size.height - stroke * 2).coerceAtLeast(0f)
+                )
+                val strokeInset = Offset(stroke, stroke)
+                onDrawBehind {
+                    if (innerSize.width > 0f && innerSize.height > 0f) {
+                        drawRoundRect(color = ScreenLinkColors.ControlBorder, cornerRadius = outerCorner)
+                        drawRoundRect(
+                            color = ScreenLinkColors.ControlGraphite,
+                            topLeft = strokeInset,
+                            size = innerSize,
+                            cornerRadius = innerCorner
+                        )
+                    }
+                }
+            })
+            Row(
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(tabGap),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BottomNavItem(
+                    label = "Conversas",
+                    icon = if (selectedTab == HomeTab.CHATS) Icons.Rounded.ChatBubble else Icons.Rounded.ChatBubbleOutline,
+                    selected = selectedTab == HomeTab.CHATS,
+                    badgeCount = totalUnreadDms,
+                    onClick = { traceHome("ScreenLink.Home.SelectChats") { onSelectTab(HomeTab.CHATS) } },
+                    modifier = Modifier.weight(1f)
+                )
+                BottomNavItem(
+                    label = "Chamadas",
+                    icon = Icons.Rounded.Call,
+                    selected = selectedTab == HomeTab.CALLS,
+                    badgeCount = 0,
+                    onClick = { traceHome("ScreenLink.Home.SelectCalls") { onSelectTab(HomeTab.CALLS) } },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    ) { measurables, constraints ->
+        val tabs = measurables[1].measure(constraints)
+        val pillWidth = ((tabs.width - tabGap.roundToPx()) / 2).coerceAtLeast(0)
+        val pill = measurables[0].measure(Constraints.fixed(pillWidth, tabs.height))
+        val travelPx = (tabs.width - pillWidth).toFloat()
+        val leftToRight = layoutDirection == LayoutDirection.Ltr
+        layout(tabs.width, tabs.height) {
+            pill.placeWithLayer(0, 0) {
+                // The only per-frame read is a property of the pill's independent layer.
+                // Tabs, touch targets and the drawing commands above remain stationary.
+                val fraction = activeFraction.value
+                translationX = (if (leftToRight) fraction else 1f - fraction) * travelPx
+            }
+            tabs.place(0, 0)
         }
     }
 }
@@ -1752,12 +1966,9 @@ private fun BottomNavItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val pillColor by animateColorAsState(
-        targetValue = if (selected) ScreenLinkColors.SoftSurface else Color.Transparent,
-        animationSpec = tween(160),
-        label = "navPillBg"
-    )
-    val contentColor = if (selected) ScreenLinkColors.TextPrimary else ScreenLinkColors.TextTertiary
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val contentColor = if (selected) ScreenLinkColors.IconPrimary else ScreenLinkColors.IconSecondary
     val tabDescription = when {
         badgeCount == 1 -> "$label, 1 não lida"
         badgeCount > 1 -> "$label, $badgeCount não lidas"
@@ -1767,17 +1978,25 @@ private fun BottomNavItem(
     Column(
         modifier = modifier
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(pillColor)
+            .clip(RoundedCornerShape(999.dp))
+            .then(
+                if (focused) {
+                    Modifier.border(2.dp, ScreenLinkColors.FocusRing, CircleShape)
+                } else {
+                    Modifier
+                }
+            )
             .selectable(
                 selected = selected,
                 role = Role.Tab,
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
                 onClick = onClick
             )
             .semantics(mergeDescendants = true) {
                 contentDescription = tabDescription
             }
-            .padding(vertical = 6.dp, horizontal = 8.dp),
+            .padding(vertical = 6.dp, horizontal = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
@@ -1796,7 +2015,7 @@ private fun BottomNavItem(
                         .defaultMinSize(minWidth = 17.dp, minHeight = 17.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .background(ScreenLinkColors.PrimarySolid)
-                        .border(1.5.dp, ScreenLinkColors.SurfaceBar, RoundedCornerShape(999.dp))
+                        .border(1.5.dp, ScreenLinkColors.SurfaceAmoled, CircleShape)
                         .padding(horizontal = 4.dp)
                         .clearAndSetSemantics {},
                     contentAlignment = Alignment.Center
@@ -1817,6 +2036,7 @@ private fun BottomNavItem(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            modifier = Modifier.clearAndSetSemantics {},
             color = contentColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis

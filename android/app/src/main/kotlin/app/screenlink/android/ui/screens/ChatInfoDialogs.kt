@@ -9,6 +9,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -20,6 +21,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +78,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -86,16 +89,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -113,6 +121,10 @@ import app.screenlink.android.model.MediaKind
 import app.screenlink.android.model.MediaStatus
 import app.screenlink.android.model.formatStorageBytes
 import app.screenlink.android.ui.components.AvatarBadge
+import app.screenlink.android.ui.motion.ChatPanelMotionPolicy
+import app.screenlink.android.ui.motion.LocalScreenBackEnabled
+import app.screenlink.android.ui.motion.isCoroutineMotionReduced
+import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -134,7 +146,7 @@ internal data class ConversationLocalStats(
     val hasLocalMedia: Boolean
 )
 
-internal fun computeConversationLocalStats(messages: List<ChatMessage>): ConversationLocalStats {
+internal suspend fun computeConversationLocalStats(messages: List<ChatMessage>): ConversationLocalStats = withContext(Dispatchers.IO) {
     var msgCount = 0
     var mediaCount = 0
     var mediaBytes = 0L
@@ -150,7 +162,7 @@ internal fun computeConversationLocalStats(messages: List<ChatMessage>): Convers
             mediaBytes += file.length().coerceAtLeast(0L)
         }
     }
-    return ConversationLocalStats(
+    ConversationLocalStats(
         messageCount = msgCount,
         mediaCount = mediaCount,
         mediaBytes = mediaBytes,
@@ -163,6 +175,7 @@ internal fun FloatingChatOverflowMenu(
     visible: Boolean,
     isMuted: Boolean,
     hasLocalMedia: Boolean,
+    anchorFocusRequester: FocusRequester? = null,
     onDismiss: () -> Unit,
     onViewProfile: () -> Unit,
     onSearch: () -> Unit,
@@ -171,123 +184,150 @@ internal fun FloatingChatOverflowMenu(
     onClearMedia: () -> Unit,
     onClearConversation: () -> Unit
 ) {
-    BackHandler(enabled = visible, onBack = onDismiss)
+    BackHandler(enabled = visible && LocalScreenBackEnabled.current, onBack = onDismiss)
 
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(tween(120)),
-        exit = fadeOut(tween(100)),
-        modifier = Modifier.fillMaxSize()
-    ) {
+    val reducedMotion = rememberReducedMotionEnabled()
+    val panelProgress = remember { Animatable(if (visible) 1f else 0f) }
+    val firstItemFocusRequester = remember { FocusRequester() }
+    var wasVisible by remember { mutableStateOf(false) }
+    var restoreAnchorFocus by remember { mutableStateOf(true) }
+
+    fun closeForAction(action: () -> Unit, handoffFocus: Boolean = true) {
+        restoreAnchorFocus = !handoffFocus
+        onDismiss()
+        action()
+    }
+
+    LaunchedEffect(visible, reducedMotion) {
+        val motionReducedNow = reducedMotion || isCoroutineMotionReduced()
+        if (visible) {
+            wasVisible = true
+            restoreAnchorFocus = true
+            // Rows are already mounted; keyboard focus does not wait for the spring.
+            runCatching { firstItemFocusRequester.requestFocus() }
+            if (motionReducedNow) {
+                panelProgress.snapTo(1f)
+            } else {
+                panelProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(dampingRatio = 0.90f, stiffness = 520f)
+                )
+            }
+        } else {
+            if (wasVisible) {
+                wasVisible = false
+                if (restoreAnchorFocus) runCatching { anchorFocusRequester?.requestFocus() }
+            }
+            if (motionReducedNow) {
+                panelProgress.snapTo(0f)
+            } else if (panelProgress.value > 0f) {
+                panelProgress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(dampingRatio = 0.92f, stiffness = 600f)
+                )
+            }
+        }
+    }
+
+    // Composition only observes insertion/removal. Progress is sampled in draw/layer phases.
+    val hasExitFrame by remember(panelProgress) { derivedStateOf { panelProgress.value > 0.001f } }
+    val visualState by remember(panelProgress, reducedMotion) {
+        derivedStateOf {
+            ChatPanelMotionPolicy.computeVisualState(panelProgress.value, targetVisible = true, reducedMotion = reducedMotion)
+        }
+    }
+
+    if (visible || hasExitFrame) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.34f))
+                .drawBehind { drawRect(Color.Black, alpha = visualState.scrimAlpha) }
                 .clickable(
+                    enabled = visible,
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismiss
                 )
         ) {
-            var cardEntered by remember { mutableStateOf(false) }
-            LaunchedEffect(Unit) { cardEntered = true }
-
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .padding(top = 56.dp, end = 12.dp, bottom = 16.dp)
             ) {
-                AnimatedVisibility(
-                    visible = cardEntered,
-                    enter = fadeIn(tween(140)) + scaleIn(
-                        initialScale = 0.92f,
-                        transformOrigin = TransformOrigin(1f, 0f),
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioLowBouncy,
-                            stiffness = Spring.StiffnessMedium
-                        )
-                    ),
-                    exit = fadeOut(tween(100)) + scaleOut(
-                        targetScale = 0.94f,
-                        transformOrigin = TransformOrigin(1f, 0f)
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .widthIn(min = 216.dp, max = 264.dp)
-                            .shadow(
-                                elevation = 16.dp,
-                                shape = RoundedCornerShape(18.dp),
-                                ambientColor = Color.Black.copy(alpha = 0.65f),
-                                spotColor = Color.Black.copy(alpha = 0.65f)
-                            )
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(ScreenLinkColors.SurfaceFloating)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {}
-                            )
-                            .verticalScroll(rememberScrollState())
-                            .padding(vertical = 6.dp)
-                    ) {
-                        OverflowMenuRow(
-                            icon = Icons.Rounded.Person,
-                            label = "Ver perfil",
-                            onClick = {
-                                onDismiss()
-                                onViewProfile()
-                            }
-                        )
-                        OverflowMenuRow(
-                            icon = Icons.Rounded.Search,
-                            label = "Buscar na conversa",
-                            onClick = {
-                                onDismiss()
-                                onSearch()
-                            }
-                        )
-                        OverflowMenuRow(
-                            icon = Icons.Rounded.PhotoLibrary,
-                            label = "Mídias e links",
-                            onClick = {
-                                onDismiss()
-                                onOpenGallery()
-                            }
-                        )
-                        OverflowMenuRow(
-                            icon = if (isMuted) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsOff,
-                            label = if (isMuted) "Ativar som" else "Silenciar",
-                            onClick = {
-                                onDismiss()
-                                onToggleMute()
-                            }
-                        )
-                        if (hasLocalMedia) {
-                            OverflowMenuRow(
-                                icon = Icons.Rounded.CleaningServices,
-                                label = "Apagar mídias locais",
-                                onClick = {
-                                    onDismiss()
-                                    onClearMedia()
-                                }
-                            )
+                Column(
+                    modifier = Modifier
+                        .graphicsLayer {
+                            alpha = visualState.cardAlpha
+                            transformOrigin = TransformOrigin(1f, 0f)
+                            scaleX = visualState.scale
+                            scaleY = visualState.scale
+                            translationY = visualState.translationYDp.dp.toPx()
                         }
-                        HorizontalDivider(
-                            color = ScreenLinkColors.BorderSubtle,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                        .widthIn(min = 216.dp, max = 264.dp)
+                        .shadow(
+                            elevation = 4.dp,
+                            shape = RoundedCornerShape(18.dp),
+                            ambientColor = Color.Black.copy(alpha = 0.35f),
+                            spotColor = Color.Black.copy(alpha = 0.35f)
                         )
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(ScreenLinkColors.ControlGraphite)
+                        .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(18.dp))
+                        .then(if (visible) Modifier else Modifier.clearAndSetSemantics {})
+                        .clickable(
+                            enabled = visible,
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                        .verticalScroll(rememberScrollState(), enabled = visible)
+                        .padding(vertical = 6.dp)
+                ) {
+                    OverflowMenuRow(
+                        icon = Icons.Rounded.Person,
+                        label = "Ver perfil",
+                        modifier = Modifier.focusRequester(firstItemFocusRequester),
+                        enabled = visible,
+                        onClick = { closeForAction(onViewProfile) }
+                    )
+                    OverflowMenuRow(
+                        icon = Icons.Rounded.Search,
+                        label = "Buscar na conversa",
+                        enabled = visible,
+                        onClick = { closeForAction(onSearch) }
+                    )
+                    OverflowMenuRow(
+                        icon = Icons.Rounded.PhotoLibrary,
+                        label = "Mídias e links",
+                        enabled = visible,
+                        onClick = { closeForAction(onOpenGallery) }
+                    )
+                    OverflowMenuRow(
+                        icon = if (isMuted) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsOff,
+                        label = if (isMuted) "Ativar som" else "Silenciar",
+                        enabled = visible,
+                        onClick = { closeForAction(onToggleMute, handoffFocus = false) }
+                    )
+                    if (hasLocalMedia) {
                         OverflowMenuRow(
-                            icon = Icons.Rounded.DeleteOutline,
-                            label = "Limpar conversa",
-                            tint = ScreenLinkColors.AccentRed,
-                            onClick = {
-                                onDismiss()
-                                onClearConversation()
-                            }
+                            icon = Icons.Rounded.CleaningServices,
+                            label = "Apagar mídias locais",
+                            enabled = visible,
+                            onClick = { closeForAction(onClearMedia) }
                         )
                     }
+                    HorizontalDivider(
+                        color = ScreenLinkColors.HairlineSubtle,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                    )
+                    OverflowMenuRow(
+                        icon = Icons.Rounded.DeleteOutline,
+                        label = "Limpar conversa",
+                        tint = ScreenLinkColors.AccentRed,
+                        enabled = visible,
+                        onClick = { closeForAction(onClearConversation) }
+                    )
                 }
             }
         }
@@ -299,13 +339,15 @@ private fun OverflowMenuRow(
     icon: ImageVector,
     label: String,
     tint: Color = ScreenLinkColors.TextPrimary,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 46.dp)
-            .clickable(onClick = onClick)
+            .heightIn(min = 48.dp)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -335,7 +377,7 @@ internal fun FriendProfileDialog(
     peerAvatar: String,
     peerOnline: Boolean,
     isMuted: Boolean,
-    stats: ConversationLocalStats,
+    stats: ConversationLocalStats?,
     onCall: () -> Unit,
     onOpenGallery: () -> Unit,
     onToggleMute: () -> Unit,
@@ -480,7 +522,10 @@ internal fun FriendProfileDialog(
                 }
 
                 // Local storage summary chip
-                val mediaNoun = if (stats.mediaCount == 1) "1 mídia" else "${stats.mediaCount} mídias"
+                val storageSummary = stats?.let { local ->
+                    val mediaNoun = if (local.mediaCount == 1) "1 mídia" else "${local.mediaCount} mídias"
+                    "${local.messageCount} msgs · $mediaNoun · ${formatStorageBytes(local.mediaBytes)}"
+                } ?: "Carregando uso local…"
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -490,7 +535,7 @@ internal fun FriendProfileDialog(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "${stats.messageCount} msgs · $mediaNoun · ${formatStorageBytes(stats.mediaBytes)}",
+                        text = storageSummary,
                         style = MaterialTheme.typography.labelMedium,
                         color = ScreenLinkColors.TextSecondary,
                         textAlign = TextAlign.Center,
@@ -527,7 +572,7 @@ internal fun FriendProfileDialog(
                         label = if (isMuted) "Ativar som" else "Silenciar",
                         onClick = onToggleMute
                     )
-                    if (stats.hasLocalMedia) {
+                    if (stats?.hasLocalMedia == true) {
                         ProfileActionPill(
                             icon = Icons.Rounded.CleaningServices,
                             label = "Apagar mídias locais",

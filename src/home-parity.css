@@ -1,0 +1,270 @@
+/* Shared Home and DM surfaces only; call stage keeps its own layout and palette. */
+.unified-room-app.sl-shell:not(.view-room) {
+  --sl-canvas: #000;
+  --sl-sidebar-bg: #000;
+  --sl-home-nav-height: 60px;
+  position: relative;
+}
+
+.sl-shell:not(.view-room) > .sl-sidebar {
+  box-sizing: border-box;
+  padding-block-end: calc(var(--sl-home-nav-height) + env(safe-area-inset-bottom, 0px));
+}
+
+.sl-shell:not(.view-room) > .sl-sidebar .sl-user-bar,
+.sl-shell.view-dm .sl-dm-header {
+  background: var(--sl-canvas);
+  border-color: transparent;
+}
+
+.sl-home-nav {
+  position: absolute;
+  z-index: 21;
+  inset-inline-start: 0;
+  inset-block-end: 0;
+  box-sizing: border-box;
+  width: var(--sl-sidebar-width);
+  height: calc(var(--sl-home-nav-height) + env(safe-area-inset-bottom, 0px));
+  padding: 6px 12px calc(6px + env(safe-area-inset-bottom, 0px));
+  background: #000;
+}
+
+.sl-home-nav-track {
+  --sl-home-nav-gap: 8px;
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sl-home-nav-gap);
+  height: 100%;
+}
+
+.sl-home-nav-pill {
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block: 0;
+  box-sizing: border-box;
+  width: calc((100% - var(--sl-home-nav-gap)) / 2);
+  border: 1px solid #444;
+  border-radius: 999px;
+  background: #2e2e2e;
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+  transition: transform 220ms var(--cubic-enter, ease-out);
+  will-change: transform;
+}
+
+.sl-home-nav-track[data-section="calls"] .sl-home-nav-pill {
+  transform: translate3d(calc(100% + var(--sl-home-nav-gap)), 0, 0);
+}
+
+.sl-home-nav-track:dir(rtl)[data-section="calls"] .sl-home-nav-pill {
+  transform: translate3d(calc(-100% - var(--sl-home-nav-gap)), 0, 0);
+}
+
+.sl-home-nav-button {
+  position: relative;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 44px;
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 6px;
+  background: transparent;
+  color: #a6a6a6;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.15;
+  cursor: pointer;
+}
+
+.sl-home-nav-button:hover,
+.sl-home-nav-button[aria-current="page"] {
+  color: #fff;
+}
+
+.sl-home-nav-button:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -3px;
+}
+
+.sl-home-nav-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+}
+
+.sl-home-nav-icon .icon { width: 19px; height: 19px; }
+
+.sl-home-nav-count {
+  position: absolute;
+  inset-block-start: -3px;
+  inset-inline-start: 13px;
+  display: grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding-inline: 3px;
+  border: 1px solid #000;
+  border-radius: 999px;
+  background: #f3f3f3;
+  color: #0d0d0d;
+  font-size: 9px;
+  line-height: 1;
+}
+
+.sl-home-conversations {
+  flex: 1 1 0;
+  min-width: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  background: var(--sl-canvas);
+  padding: 24px;
+  text-align: center;
+}
+
+.sl-home-conversations .icon {
+  width: 30px;
+  height: 30px;
+  margin-bottom: 6px;
+  color: #a6a6a6;
+}
+
+.sl-home-conversations h1,
+.sl-home-conversations p { margin: 0; }
+.sl-home-conversations h1 { font-size: 22px; font-weight: 600; }
+.sl-home-conversations p { color: #a6a6a6; font-size: 14px; }
+
+.sl-sidebar .sl-requests-summary {
+  display: list-item;
+  cursor: pointer;
+  color: #c4c4c4;
+}
+
+.sl-sidebar .sl-requests-summary:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
+.sl-dm-pane .sl-dm-bottom-fade {
+  background: linear-gradient(to top, #000 38%, rgb(0 0 0 / 85%) 72%, transparent);
+}
+
+.sl-dm-composer-wrap .sl-dm-composer {
+  box-sizing: border-box;
+  gap: 4px;
+  padding: 5px 6px;
+  border: 1px solid #444;
+  border-radius: 28px;
+  background: #2e2e2e;
+  box-shadow: none;
+  transition: border-color 150ms ease;
+}
+
+.sl-dm-composer-wrap .sl-dm-composer:focus-within {
+  background: #2e2e2e;
+  border-color: #767676;
+  box-shadow: none;
+}
+
+.sl-dm-composer-wrap .sl-dm-composer textarea {
+  min-width: 0;
+  font-size: 16px;
+}
+
+.sl-dm-composer-wrap .sl-dm-composer textarea::placeholder { color: #a6a6a6; }
+
+.sl-dm-composer-wrap :is(.sl-dm-emoji-btn, .sl-dm-mic-btn, .sl-dm-send-btn, .sl-dm-bar-close) {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+}
+
+.sl-dm-composer-wrap button:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -3px;
+}
+.sl-dm-composer-wrap .sl-dm-send-btn:focus-visible { outline-color: #0d0d0d; }
+
+.sl-dm-composer-wrap .sl-dm-pending-media-list {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  margin-block-end: 6px;
+  padding: 1px 1px 4px;
+  scrollbar-width: thin;
+}
+
+.sl-dm-composer-wrap .sl-dm-pending-media-list > .sl-dm-pending-media {
+  flex: 0 0 min(182px, 85%);
+  min-width: 0;
+  margin: 0;
+  padding: 4px;
+  gap: 6px;
+  border: 1px solid #444;
+  border-radius: 16px;
+  background: #222;
+  box-shadow: none;
+  animation: none;
+}
+
+.sl-dm-composer-wrap .sl-dm-pending-media-list .sl-dm-pending-meta { min-width: 0; }
+
+.sl-dm-composer-wrap .sl-dm-pending-status {
+  margin: 0 0 6px;
+  padding-inline: 8px;
+  color: #c4c4c4;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.sl-dm-composer-wrap .sl-dm-reply-bar {
+  box-shadow: none;
+  background: #222;
+}
+
+@media (max-width: 768px) {
+  .unified-room-app.sl-shell.view-lobby { flex-direction: column; }
+
+  .sl-shell.view-lobby > .sl-sidebar {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
+    padding-block-end: 0;
+  }
+
+  .sl-shell.view-lobby > .sl-home-nav {
+    position: relative;
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  .sl-shell.view-dm > .sl-home-nav { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sl-home-nav-pill,
+  .sl-dm-composer-wrap .sl-dm-composer,
+  .sl-dm-composer-wrap .sl-dm-composer button {
+    transition: none !important;
+  }
+}
+
+.animations-disabled .sl-home-nav-pill,
+.animations-disabled .sl-dm-composer-wrap .sl-dm-composer,
+.animations-disabled .sl-dm-composer-wrap .sl-dm-composer button {
+  transition: none !important;
+}

@@ -13,25 +13,20 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
@@ -40,8 +35,12 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.screenlink.android.data.AccountScopePolicy
+import app.screenlink.android.model.ChatMessage
 import app.screenlink.android.model.PeerActivity
 import app.screenlink.android.model.RoomMode
+import app.screenlink.android.ui.motion.LocalScreenBackEnabled
+import app.screenlink.android.ui.motion.ScreenLinkBackTransition
+import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.screens.DirectChatScreen
 import app.screenlink.android.ui.screens.IncomingInviteOverlay
 import app.screenlink.android.ui.screens.LandingScreen
@@ -127,267 +126,360 @@ class MainActivity : ComponentActivity() {
                     color = ScreenLinkColors.SurfaceTertiary,
                     contentColor = ScreenLinkColors.TextPrimary
                 ) {
-                    BackHandler(
-                        enabled = state.mode == RoomMode.LANDING && state.settingsOpen
-                    ) {
-                        viewModel.closeSettings()
-                    }
-                    BackHandler(
-                        enabled = state.mode == RoomMode.LANDING && !state.settingsOpen && state.activeDmConversationId != null
-                    ) {
-                        viewModel.closeDirectChat()
-                    }
+                    val reducedMotion = rememberReducedMotionEnabled()
+                    val currentAccountKey = state.friendsState.ownProfile?.id ?: viewModel.currentAccountUserId.orEmpty()
+                    // Account-scoped exit snapshot prevents abrupt blank frame when activeDmConversationId clears
+                    // during the short DM exit transition, and is discarded immediately on account change.
+                    var lastDmExitSnapshot by remember(currentAccountKey) { mutableStateOf<DmExitSnapshot?>(null) }
 
-                    Box(modifier = Modifier.fillMaxSize()) {
-                    val activeDestination = when {
-                        state.mode != RoomMode.LANDING -> ScreenDestination.ROOM
+                    val inRoom = state.mode != RoomMode.LANDING
+                    val nonRoomDestination = when {
                         state.settingsOpen -> ScreenDestination.SETTINGS
                         state.activeDmConversationId != null -> ScreenDestination.DIRECT_CHAT
                         else -> ScreenDestination.LANDING
                     }
 
-                    AnimatedContent(
-                        targetState = activeDestination,
-                        transitionSpec = {
-                            val forward = targetState.order >= initialState.order
-                            val enter = slideInHorizontally(
-                                animationSpec = tween(220, easing = FastOutSlowInEasing),
-                                initialOffsetX = { width -> if (forward) width / 4 else -width / 4 }
-                            ) + fadeIn(tween(200))
-                            val exit = slideOutHorizontally(
-                                animationSpec = tween(200, easing = FastOutSlowInEasing),
-                                targetOffsetX = { width -> if (forward) -width / 5 else width / 4 }
-                            ) + fadeOut(tween(150))
-                            enter togetherWith exit
-                        },
-                        label = "rootScreenTransition",
-                        modifier = Modifier.fillMaxSize()
-                    ) { destination ->
-                        when (destination) {
-                            ScreenDestination.DIRECT_CHAT -> {
-                                val activeConvId = state.activeDmConversationId
-                                if (activeConvId != null) {
-                                    key(activeConvId) {
-                                    val conv = state.conversations.firstOrNull { it.id == activeConvId }
-                                    val peerId = conv?.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(activeConvId).orEmpty()
-                                    val friend = state.friendsState.friends.firstOrNull { it.profile.id == peerId }
-                                    DirectChatScreen(
-                                        peerName = friend?.profile?.displayName ?: conv?.title ?: "Conversa",
-                                        peerHandle = friend?.profile?.username ?: conv?.handle.orEmpty(),
-                                        peerAvatar = friend?.profile?.avatar ?: conv?.avatar ?: "orbit",
-                                        peerOnline = friend?.online ?: false,
-                                        peerActivity = state.peerActivities[peerId],
-                                        isMuted = activeConvId in state.mutedConversationIds,
-                                        selfUserId = state.friendsState.ownProfile?.id ?: viewModel.currentAccountUserId.orEmpty(),
-                                        messages = state.activeDmMessages,
-                                        hasOlderMessages = state.directHasOlderMessages,
-                                        loadingOlderMessages = state.directLoadingOlderMessages,
-                                        hasNewerMessages = state.directHasNewerMessages,
-                                        searchResults = state.directSearchResults,
-                                        searchTotalMatches = state.directSearchTotalMatches,
-                                        searchHasMore = state.directSearchHasMore,
-                                        searchLoading = state.directSearchLoading,
-                                        mediaTransferProgress = state.mediaTransferProgress,
-                                        errorMessage = state.errorMessage,
-                                        statusNotice = state.statusNotice,
-                                        onDismissError = { viewModel.clearError() },
-                                        onBack = { viewModel.closeDirectChat() },
-                                        onCallPeer = { viewModel.inviteFriendToRoom(peerId) },
-                                        onSendMessage = { text, replyTo -> viewModel.sendDirectMessage(text, replyTo) },
-                                        onSendMedia = { uri, caption, replyTo -> viewModel.sendDirectMedia(uri, caption, replyTo) },
-                                        onSendAudio = { file, durationMs, replyTo -> viewModel.sendDirectAudio(file, durationMs, replyTo) },
-                                        onRequestMissingMedia = { messageId, mediaId ->
-                                            viewModel.requestMissingMedia(messageId, mediaId, peerId)
-                                        },
-                                        onToggleReaction = { messageId, emoji ->
-                                            viewModel.toggleDirectReaction(messageId, emoji)
-                                        },
-                                        onDeleteMessage = { messageId ->
-                                            viewModel.deleteDirectMessage(messageId)
-                                        },
-                                        onLoadOlderMessages = { viewModel.loadOlderDirectMessages() },
-                                        onJumpToLatestMessages = { viewModel.jumpToLatestDirectMessages() },
-                                        onSearchMessages = { query -> viewModel.searchDirectMessages(query) },
-                                        onLoadMoreSearchResults = { viewModel.loadMoreDirectSearchResults() },
-                                        onJumpToMessage = { messageId -> viewModel.jumpToDirectMessage(messageId) },
-                                        onActivityChanged = { activity ->
-                                            if (activity != null) {
-                                                viewModel.notifyDirectTyping(typing = true, activity = activity)
-                                            } else {
-                                                viewModel.notifyDirectTyping(typing = false)
-                                            }
-                                        },
-                                        onToggleMute = { viewModel.toggleMuteConversation(activeConvId) },
-                                        onClearMedia = { viewModel.clearConversationMedia(activeConvId) },
-                                        onClearConversation = { viewModel.clearDirectConversation(activeConvId) }
-                                    )
+                    val activeConvIdForSnapshot = state.activeDmConversationId
+                    if (!inRoom && !state.settingsOpen && activeConvIdForSnapshot != null) {
+                        val conv = state.conversations.firstOrNull { it.id == activeConvIdForSnapshot }
+                        val peerId = conv?.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(activeConvIdForSnapshot).orEmpty()
+                        val friend = state.friendsState.friends.firstOrNull { it.profile.id == peerId }
+                        val snapshot = DmExitSnapshot(
+                            conversationId = activeConvIdForSnapshot,
+                            peerId = peerId,
+                            peerName = friend?.profile?.displayName ?: conv?.title ?: "Conversa",
+                            peerHandle = friend?.profile?.username ?: conv?.handle.orEmpty(),
+                            peerAvatar = friend?.profile?.avatar ?: conv?.avatar ?: "orbit",
+                            peerOnline = friend?.online ?: false,
+                            isMuted = activeConvIdForSnapshot in state.mutedConversationIds,
+                            selfUserId = currentAccountKey,
+                            messages = state.activeDmMessages
+                        )
+                        SideEffect { lastDmExitSnapshot = snapshot }
+                    }
+
+                    LaunchedEffect(inRoom) {
+                        if (inRoom) lastDmExitSnapshot = null
+                    }
+
+                    val backDestination = when (nonRoomDestination) {
+                        ScreenDestination.SETTINGS -> if (state.activeDmConversationId == null) {
+                            ScreenDestination.LANDING
+                        } else {
+                            ScreenDestination.DIRECT_CHAT
+                        }
+                        ScreenDestination.DIRECT_CHAT -> ScreenDestination.LANDING
+                        ScreenDestination.LANDING -> null
+                    }
+
+                    Box(modifier = Modifier.fillMaxSize()) {
+                    if (inRoom) {
+                        // Room is isolated from full-screen AnimatedContent so WebRtcVideoView / SurfaceViewRenderer
+                        // is never duplicated or animated, and Mic / Leave controls respond immediately.
+                        RoomScreen(
+                            state = state,
+                            localScreenTrack = localScreenTrack,
+                            remoteScreenTracks = remoteScreenTracks,
+                            eglBaseContext = viewModel.eglBaseContext,
+                            onToggleMicrophone = { handleToggleMicrophone() },
+                            onToggleScreenShare = { handleToggleScreenShare(state.sharingScreen) },
+                            onToggleSpeakerphone = { viewModel.toggleSpeakerphone() },
+                            onTogglePlaybackMute = { viewModel.togglePlaybackMute() },
+                            onSetOutputVolume = { viewModel.setOutputVolume(it) },
+                            onSetParticipantVolume = { peerId, percent -> viewModel.setParticipantVolume(peerId, percent) },
+                            onSetScreenVolume = { peerId, percent -> viewModel.setScreenVolume(peerId, percent) },
+                            onUpdateVoiceProcessing = { echo, noise, agc ->
+                                viewModel.updateVoiceProcessing(echo, noise, agc)
+                            },
+                            onSetInterfaceSounds = { viewModel.setInterfaceSoundsEnabled(it) },
+                            onTestInterfaceSound = { viewModel.testInterfaceSound() },
+                            onSetKeepScreenAwake = { viewModel.setKeepScreenAwake(it) },
+                            onUpdateProfile = { name, avatar, status -> viewModel.updateProfile(name, avatar, status) },
+                            onSignIn = { email, pwd -> viewModel.signInAccount(email, pwd) },
+                            onSignUp = { email, pwd, handle -> viewModel.signUpAccount(email, pwd, handle) },
+                            onSignOut = { viewModel.signOutAccount() },
+                            onClearAuthMessages = { viewModel.clearAuthMessages() },
+                            onCopyUsername = { handle ->
+                                copyToClipboard("Usuário", "@$handle")
+                                viewModel.triggerCopiedFeedback("username")
+                            },
+                            onSendFriendRequest = { handle -> viewModel.sendFriendRequest(handle) },
+                            onAcceptFriendRequest = { id -> viewModel.acceptFriendRequest(id) },
+                            onRemoveFriendship = { id -> viewModel.removeFriendship(id) },
+                            onInviteFriend = { id -> viewModel.inviteFriendToRoom(id) },
+                            onCopyCode = { code ->
+                                copyToClipboard("Código da sala", code)
+                                viewModel.triggerCopiedFeedback("code")
+                            },
+                            onCopyLink = {
+                                viewModel.currentInviteLink()?.let { link ->
+                                    copyToClipboard("Link da sala", link)
+                                    viewModel.triggerCopiedFeedback("link")
+                                }
+                            },
+                            onShareInvite = { shareCurrentInvite() },
+                            onFocusScreen = { peerId -> viewModel.setFocusedScreen(peerId) },
+                            onToggleFullscreen = { viewModel.setFullscreen(!state.isFullscreen) },
+                            onSendChat = { text -> viewModel.sendChatMessage(text) },
+                            onRetryChat = { messageId -> viewModel.retryRoomChatMessage(messageId) },
+                            onChatSheetVisibilityChanged = { open -> viewModel.setChatSheetOpen(open) },
+                            onUpdateQuality = { auto, res, fps, adaptive, manualMbps ->
+                                viewModel.updateScreenSettings(
+                                    automaticQuality = auto,
+                                    resolution = res,
+                                    fps = fps,
+                                    adaptiveBitrate = adaptive,
+                                    manualBitrateMbps = manualMbps
+                                )
+                            },
+                            onLeaveRoom = { closeForAll -> viewModel.leaveRoom(closeForAll) },
+                            onRetry = { viewModel.retryConnection() },
+                            onClearError = { viewModel.clearError() }
+                        )
+                    } else {
+                        key(currentAccountKey) {
+                        ScreenLinkBackTransition(
+                            destination = nonRoomDestination,
+                            backDestination = backDestination,
+                            routeIdentity = state.activeDmConversationId,
+                            keepBackDestinationWarm = backDestination == ScreenDestination.LANDING,
+                            reducedMotion = reducedMotion,
+                            isBack = { from, to -> from.order > to.order },
+                            onBack = { source, target ->
+                                val now = viewModel.uiState.value
+                                val account = now.friendsState.ownProfile?.id
+                                    ?: viewModel.currentAccountUserId.orEmpty()
+                                val sameContext = now.mode == RoomMode.LANDING &&
+                                    account == currentAccountKey &&
+                                    now.activeDmConversationId == state.activeDmConversationId
+                                when {
+                                    !sameContext -> false
+                                    source == ScreenDestination.SETTINGS && now.settingsOpen &&
+                                        (target == ScreenDestination.DIRECT_CHAT) ==
+                                        (now.activeDmConversationId != null) -> {
+                                        viewModel.closeSettings()
+                                        true
+                                    }
+                                    source == ScreenDestination.DIRECT_CHAT && !now.settingsOpen &&
+                                        now.activeDmConversationId != null -> {
+                                        viewModel.closeDirectChat()
+                                        true
+                                    }
+                                    else -> false
+                                }
+                            },
+                            onSettled = { destination ->
+                                if (destination == ScreenDestination.LANDING) lastDmExitSnapshot = null
+                            }
+                        ) { destination ->
+                            when (destination) {
+                                ScreenDestination.DIRECT_CHAT -> {
+                                    val chatVisible = LocalScreenBackEnabled.current
+                                    val activeConvId = state.activeDmConversationId
+                                    val snapshot = lastDmExitSnapshot
+                                    if (activeConvId != null) {
+                                        key(activeConvId) {
+                                        val initialDraft = remember(currentAccountKey, activeConvId) {
+                                            viewModel.getDirectComposerDraft(currentAccountKey, activeConvId)
+                                        }
+                                        val draftUpdates = remember(currentAccountKey, activeConvId) {
+                                            viewModel.observeDirectComposerDraft(currentAccountKey, activeConvId)
+                                        }
+                                        val conv = state.conversations.firstOrNull { it.id == activeConvId }
+                                        val peerId = conv?.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(activeConvId).orEmpty()
+                                        val friend = state.friendsState.friends.firstOrNull { it.profile.id == peerId }
+                                        DirectChatScreen(
+                                            peerName = friend?.profile?.displayName ?: conv?.title ?: "Conversa",
+                                            peerHandle = friend?.profile?.username ?: conv?.handle.orEmpty(),
+                                            peerAvatar = friend?.profile?.avatar ?: conv?.avatar ?: "orbit",
+                                            peerOnline = friend?.online ?: false,
+                                            peerActivity = state.peerActivities[peerId],
+                                            isMuted = activeConvId in state.mutedConversationIds,
+                                            selfUserId = currentAccountKey,
+                                            messages = state.activeDmMessages,
+                                            hasOlderMessages = state.directHasOlderMessages,
+                                            loadingOlderMessages = state.directLoadingOlderMessages,
+                                            hasNewerMessages = state.directHasNewerMessages,
+                                            searchResults = state.directSearchResults,
+                                            searchTotalMatches = state.directSearchTotalMatches,
+                                            searchHasMore = state.directSearchHasMore,
+                                            searchLoading = state.directSearchLoading,
+                                            mediaTransferProgress = state.mediaTransferProgress,
+                                            errorMessage = state.errorMessage,
+                                            statusNotice = state.statusNotice,
+                                            onDismissError = { viewModel.clearError() },
+                                            onBack = { viewModel.closeDirectChat() },
+                                            onCallPeer = { viewModel.inviteFriendToRoom(peerId) },
+                                            onSendMessage = { text, replyTo -> viewModel.sendDirectMessage(text, replyTo) },
+                                             onSendMediaBatch = { uris, caption, replyTo, onAccepted ->
+                                                 viewModel.sendDirectMediaBatch(uris, caption, replyTo, activeConvId, onAccepted)
+                                             },
+                                            onSendAudio = { file, durationMs, replyTo ->
+                                                viewModel.sendDirectAudio(file, durationMs, replyTo, activeConvId)
+                                            },
+                                            onRetryFailedMessage = viewModel::retryFailedDirectMessage,
+                                            onRequestMissingMedia = { messageId, mediaId ->
+                                                viewModel.requestMissingMedia(messageId, mediaId, peerId)
+                                            },
+                                            onToggleReaction = { messageId, emoji ->
+                                                viewModel.toggleDirectReaction(messageId, emoji)
+                                            },
+                                            onDeleteMessage = { messageId ->
+                                                viewModel.deleteDirectMessage(messageId)
+                                            },
+                                            onLoadOlderMessages = { viewModel.loadOlderDirectMessages() },
+                                            onJumpToLatestMessages = { viewModel.jumpToLatestDirectMessages() },
+                                            onSearchMessages = { query -> viewModel.searchDirectMessages(query) },
+                                            onLoadMoreSearchResults = { viewModel.loadMoreDirectSearchResults() },
+                                            onJumpToMessage = { messageId -> viewModel.jumpToDirectMessage(messageId) },
+                                            onActivityChanged = { activity ->
+                                                if (activity != null && chatVisible) {
+                                                    viewModel.notifyDirectTyping(typing = true, activity = activity)
+                                                } else if (activity == null) {
+                                                    viewModel.notifyDirectTyping(typing = false)
+                                                }
+                                            },
+                                            initialDraft = initialDraft,
+                                             draftUpdates = draftUpdates,
+                                            onDraftChanged = { draft ->
+                                                viewModel.updateDirectComposerDraft(currentAccountKey, activeConvId, draft)
+                                            },
+                                            onLatestVisibleMessageChanged = { id ->
+                                                viewModel.reportDirectReadViewport(currentAccountKey, activeConvId, id)
+                                            },
+                                            onToggleMute = { viewModel.toggleMuteConversation(activeConvId) },
+                                            onClearMedia = { viewModel.clearConversationMedia(activeConvId) },
+                                            onClearConversation = { viewModel.clearDirectConversation(activeConvId) }
+                                        )
+                                        }
+                                    } else if (snapshot != null && snapshot.selfUserId == currentAccountKey) {
+                                        key(snapshot.conversationId) {
+                                            DirectChatScreen(
+                                                peerName = snapshot.peerName,
+                                                peerHandle = snapshot.peerHandle,
+                                                peerAvatar = snapshot.peerAvatar,
+                                                peerOnline = snapshot.peerOnline,
+                                                isMuted = snapshot.isMuted,
+                                                selfUserId = snapshot.selfUserId,
+                                                messages = snapshot.messages,
+                                                onBack = {},
+                                                onCallPeer = {},
+                                                onSendMessage = { _, _ -> false },
+                                                onClearConversation = {}
+                                            )
+                                        }
                                     }
                                 }
-                            }
 
-                            ScreenDestination.SETTINGS -> {
-                                SettingsScreen(
-                                    state = state,
-                                    onBack = { viewModel.closeSettings() },
-                                    onUpdateProfile = { name, avatar, status ->
-                                        viewModel.updateProfile(name, avatar, status)
-                                    },
-                                    onPickProfilePhoto = { uri ->
-                                        viewModel.updateProfilePhoto(uri)
-                                    },
-                                    onRemoveProfilePhoto = {
-                                        viewModel.removeProfilePhoto()
-                                    },
-                                    onSignIn = { email, pwd -> viewModel.signInAccount(email, pwd) },
-                                    onSignUp = { email, pwd, handle -> viewModel.signUpAccount(email, pwd, handle) },
-                                    onSignOut = { viewModel.signOutAccount() },
-                                    onClearAuthMessages = { viewModel.clearAuthMessages() },
-                                    onRefreshStorage = { viewModel.refreshStorageStats() },
-                                    onExportMediaToGallery = { viewModel.exportMediaToPublicFolderAsync() },
-                                    onShowNotice = { msg -> viewModel.showStatusNotice(msg) },
-                                    onClearConversationMedia = { convId -> viewModel.clearConversationMedia(convId) },
-                                    onClearConversation = { convId -> viewModel.clearDirectConversation(convId) },
-                                    onClearAllMedia = { viewModel.clearAllLocalMedia() },
-                                    onVacuumDatabase = { viewModel.vacuumLocalDatabase() },
-                                    onClearAllLocalData = { viewModel.clearAllLocalData() },
-                                    onUpdateAudioSettings = { vol, echo, noise, agc, sounds, awake ->
-                                        viewModel.updateAudioSettings(
-                                            outputVolume = vol,
-                                            echoCancellation = echo,
-                                            noiseSuppression = noise,
-                                            autoGainControl = agc,
-                                            interfaceSoundsEnabled = sounds,
-                                            keepScreenAwake = awake
-                                        )
-                                    },
-                                    onTestInterfaceSound = { viewModel.testInterfaceSound() },
-                                    onUpdateScreenSettings = { auto, res, fps, adaptive, manualMbps, sysAudio ->
-                                        viewModel.updateScreenSettings(
-                                            automaticQuality = auto,
-                                            resolution = res,
-                                            fps = fps,
-                                            adaptiveBitrate = adaptive,
-                                            manualBitrateMbps = manualMbps,
-                                            includeSystemAudio = sysAudio
-                                        )
-                                    },
-                                    onUpdateServerOrigin = { origin -> viewModel.updateServerOrigin(origin) },
-                                    onCheckForUpdate = { viewModel.checkForAppUpdate(manual = true) },
-                                    onDownloadUpdate = { viewModel.downloadAndInstallUpdate(this@MainActivity) }
-                                )
-                            }
+                                ScreenDestination.SETTINGS -> {
+                                    SettingsScreen(
+                                        state = state,
+                                        onBack = { viewModel.closeSettings() },
+                                        onUpdateProfile = { name, avatar, status ->
+                                            viewModel.updateProfile(name, avatar, status)
+                                        },
+                                        onPickProfilePhoto = { uri ->
+                                            viewModel.updateProfilePhoto(uri)
+                                        },
+                                        onRemoveProfilePhoto = {
+                                            viewModel.removeProfilePhoto()
+                                        },
+                                        onSignIn = { email, pwd -> viewModel.signInAccount(email, pwd) },
+                                        onSignUp = { email, pwd, handle -> viewModel.signUpAccount(email, pwd, handle) },
+                                        onSignOut = { viewModel.signOutAccount() },
+                                        onClearAuthMessages = { viewModel.clearAuthMessages() },
+                                        onRefreshStorage = { viewModel.refreshStorageStats() },
+                                        onExportMediaToGallery = { viewModel.exportMediaToPublicFolderAsync() },
+                                        onShowNotice = { msg -> viewModel.showStatusNotice(msg) },
+                                        onClearConversationMedia = { convId -> viewModel.clearConversationMedia(convId) },
+                                        onClearConversation = { convId -> viewModel.clearDirectConversation(convId) },
+                                        onClearAllMedia = { viewModel.clearAllLocalMedia() },
+                                        onVacuumDatabase = { viewModel.vacuumLocalDatabase() },
+                                        onClearAllLocalData = { viewModel.clearAllLocalData() },
+                                        onUpdateAudioSettings = { vol, echo, noise, agc, sounds, awake ->
+                                            viewModel.updateAudioSettings(
+                                                outputVolume = vol,
+                                                echoCancellation = echo,
+                                                noiseSuppression = noise,
+                                                autoGainControl = agc,
+                                                interfaceSoundsEnabled = sounds,
+                                                keepScreenAwake = awake
+                                            )
+                                        },
+                                        onTestInterfaceSound = { viewModel.testInterfaceSound() },
+                                        onUpdateScreenSettings = { auto, res, fps, adaptive, manualMbps, sysAudio ->
+                                            viewModel.updateScreenSettings(
+                                                automaticQuality = auto,
+                                                resolution = res,
+                                                fps = fps,
+                                                adaptiveBitrate = adaptive,
+                                                manualBitrateMbps = manualMbps,
+                                                includeSystemAudio = sysAudio
+                                            )
+                                        },
+                                        onUpdateServerOrigin = { origin -> viewModel.updateServerOrigin(origin) },
+                                        onCheckForUpdate = { viewModel.checkForAppUpdate(manual = true) },
+                                        onDownloadUpdate = { viewModel.downloadAndInstallUpdate(this@MainActivity) }
+                                    )
+                                }
 
-                            ScreenDestination.LANDING -> {
-                                LandingScreen(
-                                    state = state,
-                                    onSelectHomeTab = { tab -> viewModel.setHomeTab(tab) },
-                                    onOpenDirectChat = { peerId, displayName, handle, avatar ->
-                                        viewModel.openDirectChat(peerId, displayName, handle, avatar)
-                                    },
-                                    onCreateRoom = { viewModel.createRoom() },
-                                    onJoinRoom = { input -> viewModel.joinRoom(input) },
-                                    onResumeRoom = { viewModel.resumeSavedRoom() },
-                                    onUpdateProfile = { name, avatar, status ->
-                                        viewModel.updateProfile(name, avatar, status)
-                                    },
-                                    onPickProfilePhoto = { uri ->
-                                        viewModel.updateProfilePhoto(uri)
-                                    },
-                                    onRemoveProfilePhoto = {
-                                        viewModel.removeProfilePhoto()
-                                    },
-                                    onUpdateServerOrigin = { origin ->
-                                        viewModel.updateServerOrigin(origin)
-                                    },
-                                    onSignIn = { email, pwd -> viewModel.signInAccount(email, pwd) },
-                                    onSignUp = { email, pwd, handle -> viewModel.signUpAccount(email, pwd, handle) },
-                                    onSignOut = { viewModel.signOutAccount() },
-                                    onClearAuthMessages = { viewModel.clearAuthMessages() },
-                                    onCopyUsername = { handle ->
-                                        copyToClipboard("Usuário", "@$handle")
-                                        viewModel.triggerCopiedFeedback("username")
-                                    },
-                                    onSendFriendRequest = { handle -> viewModel.sendFriendRequest(handle) },
-                                    onAcceptFriendRequest = { id -> viewModel.acceptFriendRequest(id) },
-                                    onRemoveFriendship = { id -> viewModel.removeFriendship(id) },
-                                    onInviteFriend = { id -> viewModel.inviteFriendToRoom(id) },
-                                    onDismissError = { viewModel.clearError() },
-                                    onOpenSettings = { viewModel.openSettings() },
-                                    onDownloadUpdate = { viewModel.downloadAndInstallUpdate(this@MainActivity) },
-                                    onDismissUpdateBanner = { viewModel.dismissUpdateBanner() }
-                                )
+                                ScreenDestination.LANDING -> {
+                                    LandingScreen(
+                                        state = state,
+                                        onSelectHomeTab = { tab -> viewModel.setHomeTab(tab) },
+                                        onOpenDirectChat = { peerId, displayName, handle, avatar ->
+                                            viewModel.openDirectChat(peerId, displayName, handle, avatar)
+                                        },
+                                        onCreateRoom = { viewModel.createRoom() },
+                                        onJoinRoom = { input -> viewModel.joinRoom(input) },
+                                        onResumeRoom = { viewModel.resumeSavedRoom() },
+                                        onUpdateProfile = { name, avatar, status ->
+                                            viewModel.updateProfile(name, avatar, status)
+                                        },
+                                        onPickProfilePhoto = { uri ->
+                                            viewModel.updateProfilePhoto(uri)
+                                        },
+                                        onRemoveProfilePhoto = {
+                                            viewModel.removeProfilePhoto()
+                                        },
+                                        onUpdateServerOrigin = { origin ->
+                                            viewModel.updateServerOrigin(origin)
+                                        },
+                                        onSignIn = { email, pwd -> viewModel.signInAccount(email, pwd) },
+                                        onSignUp = { email, pwd, handle -> viewModel.signUpAccount(email, pwd, handle) },
+                                        onSignOut = { viewModel.signOutAccount() },
+                                        onClearAuthMessages = { viewModel.clearAuthMessages() },
+                                        onCopyUsername = { handle ->
+                                            copyToClipboard("Usuário", "@$handle")
+                                            viewModel.triggerCopiedFeedback("username")
+                                        },
+                                        onSendFriendRequest = { handle -> viewModel.sendFriendRequest(handle) },
+                                        onAcceptFriendRequest = { id -> viewModel.acceptFriendRequest(id) },
+                                        onRemoveFriendship = { id -> viewModel.removeFriendship(id) },
+                                        onInviteFriend = { id -> viewModel.inviteFriendToRoom(id) },
+                                        onDismissError = { viewModel.clearError() },
+                                        onOpenSettings = { viewModel.openSettings() },
+                                        onDownloadUpdate = { viewModel.downloadAndInstallUpdate(this@MainActivity) },
+                                        onDismissUpdateBanner = { viewModel.dismissUpdateBanner() }
+                                    )
+                                }
                             }
-
-                            ScreenDestination.ROOM -> {
-                                RoomScreen(
-                                    state = state,
-                                    localScreenTrack = localScreenTrack,
-                                    remoteScreenTracks = remoteScreenTracks,
-                                    eglBaseContext = viewModel.eglBaseContext,
-                                    onToggleMicrophone = { handleToggleMicrophone() },
-                                    onToggleScreenShare = { handleToggleScreenShare(state.sharingScreen) },
-                                    onToggleSpeakerphone = { viewModel.toggleSpeakerphone() },
-                                    onTogglePlaybackMute = { viewModel.togglePlaybackMute() },
-                                    onSetOutputVolume = { viewModel.setOutputVolume(it) },
-                                    onSetParticipantVolume = { peerId, percent -> viewModel.setParticipantVolume(peerId, percent) },
-                                    onSetScreenVolume = { peerId, percent -> viewModel.setScreenVolume(peerId, percent) },
-                                    onUpdateVoiceProcessing = { echo, noise, agc ->
-                                        viewModel.updateVoiceProcessing(echo, noise, agc)
-                                    },
-                                    onSetInterfaceSounds = { viewModel.setInterfaceSoundsEnabled(it) },
-                                    onTestInterfaceSound = { viewModel.testInterfaceSound() },
-                                    onSetKeepScreenAwake = { viewModel.setKeepScreenAwake(it) },
-                                    onUpdateProfile = { name, avatar, status -> viewModel.updateProfile(name, avatar, status) },
-                                    onSignIn = { email, pwd -> viewModel.signInAccount(email, pwd) },
-                                    onSignUp = { email, pwd, handle -> viewModel.signUpAccount(email, pwd, handle) },
-                                    onSignOut = { viewModel.signOutAccount() },
-                                    onClearAuthMessages = { viewModel.clearAuthMessages() },
-                                    onCopyUsername = { handle ->
-                                        copyToClipboard("Usuário", "@$handle")
-                                        viewModel.triggerCopiedFeedback("username")
-                                    },
-                                    onSendFriendRequest = { handle -> viewModel.sendFriendRequest(handle) },
-                                    onAcceptFriendRequest = { id -> viewModel.acceptFriendRequest(id) },
-                                    onRemoveFriendship = { id -> viewModel.removeFriendship(id) },
-                                    onInviteFriend = { id -> viewModel.inviteFriendToRoom(id) },
-                                    onCopyCode = { code ->
-                                        copyToClipboard("Código da sala", code)
-                                        viewModel.triggerCopiedFeedback("code")
-                                    },
-                                    onCopyLink = {
-                                        viewModel.currentInviteLink()?.let { link ->
-                                            copyToClipboard("Link da sala", link)
-                                            viewModel.triggerCopiedFeedback("link")
-                                        }
-                                    },
-                                    onShareInvite = { shareCurrentInvite() },
-                                    onFocusScreen = { peerId -> viewModel.setFocusedScreen(peerId) },
-                                    onToggleFullscreen = { viewModel.setFullscreen(!state.isFullscreen) },
-                                    onSendChat = { text -> viewModel.sendChatMessage(text) },
-                                    onRetryChat = { messageId -> viewModel.retryRoomChatMessage(messageId) },
-                                    onChatSheetVisibilityChanged = { open -> viewModel.setChatSheetOpen(open) },
-                                    onUpdateQuality = { auto, res, fps, adaptive, manualMbps ->
-                                        viewModel.updateScreenSettings(
-                                            automaticQuality = auto,
-                                            resolution = res,
-                                            fps = fps,
-                                            adaptiveBitrate = adaptive,
-                                            manualBitrateMbps = manualMbps
-                                        )
-                                    },
-                                    onLeaveRoom = { closeForAll -> viewModel.leaveRoom(closeForAll) },
-                                    onRetry = { viewModel.retryConnection() },
-                                    onClearError = { viewModel.clearError() }
-                                )
-                            }
+                        }
                         }
                     }
 
+                    // Retain queued invites in state without covering or interrupting the active call.
+                    val visibleInvite = state.friendsState.incomingInvites
+                        .firstOrNull()?.takeIf { state.mode == RoomMode.LANDING && state.session == null }
+                    val visibleInviteId = visibleInvite?.id
                     IncomingInviteOverlay(
-                        invite = state.friendsState.incomingInvites.firstOrNull(),
+                        invite = visibleInvite,
                         onAccept = { viewModel.acceptIncomingInvite(it) },
                         onDecline = { viewModel.declineIncomingInvite(it) },
-                        modifier = Modifier.align(Alignment.TopCenter)
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        busy = visibleInviteId != null && visibleInviteId in state.friendsState.incomingRoomInviteBusyIds,
+                        joined = visibleInviteId != null && visibleInviteId in state.friendsState.incomingRoomInviteJoinedIds,
+                        error = visibleInviteId?.let(state.friendsState.incomingRoomInviteErrors::get)
                     )
                     }
                 }
@@ -402,7 +494,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        viewModel.setDirectReadingForeground(true)
         viewModel.onAppForeground()
+    }
+
+    override fun onPause() {
+        viewModel.setDirectReadingForeground(false)
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -490,9 +588,20 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private data class DmExitSnapshot(
+    val conversationId: String,
+    val peerId: String,
+    val peerName: String,
+    val peerHandle: String,
+    val peerAvatar: String,
+    val peerOnline: Boolean,
+    val isMuted: Boolean,
+    val selfUserId: String,
+    val messages: List<ChatMessage>
+)
+
 private enum class ScreenDestination(val order: Int) {
     LANDING(0),
-    SETTINGS(1),
-    DIRECT_CHAT(2),
-    ROOM(3)
+    DIRECT_CHAT(1),
+    SETTINGS(2)
 }
