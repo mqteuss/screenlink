@@ -1,3 +1,4 @@
+import { SelectionInk } from './SelectionInk';
 import { PasswordField } from './PasswordField';
 import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ChangeEvent, type FormEvent } from 'react';
 import { TrayResidenceControl } from './TrayResidenceControl';
@@ -303,7 +304,8 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
               <Icon name="close" />
             </button>
           </div>
-          <div className="settings-nav-list" role="tablist" aria-orientation="vertical">
+          <div className="settings-nav-list sl-glass-selection" role="tablist" aria-orientation="vertical">
+            <SelectionInk selection={activeTab} />
             {NAV_ITEMS.map(item => {
               const selected = item.id === activeTab;
               const showDot =

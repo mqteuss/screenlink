@@ -1,0 +1,114 @@
+/* ScreenLink motion language. Original geometry, timings and graphics. Keep content matte:
+   material is reserved for selected navigation, transient surfaces and direct feedback. */
+.sl-shell {
+  --sl-glass-settle: cubic-bezier(.20,.80,.18,1);
+  --sl-glass-return: cubic-bezier(.22,.74,.25,1);
+  --sl-glass-follow: 270ms;
+  --sl-glass-press: 95ms;
+}
+.sl-glass-selection { isolation: isolate; position: relative; }
+.sl-selection-ink {
+  position: absolute; top: 0; left: 0; pointer-events: none; z-index: -1;
+  border-radius: inherit; background: #2c2c2c;
+  box-shadow: inset 0 1px rgb(255 255 255 / 9%), inset 0 0 0 1px rgb(255 255 255 / 4%);
+}
+.settings-nav-list .sl-selection-ink { border-radius: var(--radius-md); }
+.sl-shared-tabs .sl-selection-ink { border-radius: 10px; }
+.sl-glass-selection > [role="tab"][aria-selected="true"] { background: transparent; }
+.sl-shell.is-phone-room .settings-modal-nav,
+.sl-shell.is-phone-room .settings-nav-list { min-width: 0; }
+@media(max-width:768px) {
+  .unified-room-app.is-phone-room .settings-modal { grid-template-columns: minmax(0,1fr); }
+}
+
+.sl-home-nav-pill {
+  background: none; border: 0; will-change: auto;
+  transition: transform var(--sl-glass-follow) var(--sl-glass-settle);
+}
+.sl-home-nav-pill::before {
+  content: ''; position: absolute; inset: 0; border-radius: inherit;
+  background: #2e2e2e;
+  box-shadow: inset 0 0 0 1px #444, inset 0 2px 0 rgb(255 255 255 / 6%);
+}
+/* No screen-sized backdrop sampling during projection or modal animation. */
+.sl-fab-scrim, .sl-join-modal-backdrop, .sl-info-modal-backdrop,
+dialog.sl-lightbox { backdrop-filter: none; }
+dialog.sl-lightbox {
+  margin: 0; padding: 0; border: 0; width: 100%; height: 100%;
+  max-width: none; max-height: none; color: #fff; background: rgba(0,0,0,.94);
+  animation: none;
+}
+dialog.sl-lightbox:not([open]) { display: none; }
+dialog.sl-lightbox::backdrop { background: transparent; }
+.sl-lightbox-geometry { display: grid; place-items: center; min-width: 0; }
+.sl-lightbox-zoom { display: block; border: 0; border-radius: 10px; padding: 0; margin: 0; background: none; }
+.sl-lightbox-zoom:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
+.sl-lightbox-zoom > .sl-lightbox-image, .sl-lightbox-geometry > .sl-lightbox-video {
+  display: block; animation: none;
+}
+.sl-lightbox-image { transition: transform 220ms var(--sl-glass-settle); }
+
+/* Direct interaction deforms the small control, never its hit area or the page behind it. */
+@media (prefers-reduced-motion: no-preference) {
+  .sl-shell:not(.animations-disabled) .sl-selection-ink[data-ready="true"] {
+    transition: transform var(--sl-glass-follow) var(--sl-glass-settle),
+      width 200ms var(--sl-glass-settle), height 200ms var(--sl-glass-settle);
+  }
+  .sl-shell:not(.animations-disabled) .sl-home-nav-pill::before,
+  .sl-shell:not(.animations-disabled) :is(.sl-home-nav-icon,.sl-dm-icon-btn > .icon,
+      .sl-lightbox-btn > .icon,.settings-close-btn > .icon,.sl-info-modal-close > .icon,
+      .sl-profile-pill-btn > .icon,.host-call-dock button > .icon) {
+    transition: scale 210ms var(--sl-glass-return);
+  }
+  .sl-shell:not(.animations-disabled) .sl-home-nav-track:has(.sl-home-nav-button:active) .sl-home-nav-pill::before {
+    scale: 1.036 .94; transition-duration: var(--sl-glass-press);
+  }
+  .sl-shell:not(.animations-disabled) :is(.sl-home-nav-button:active > .sl-home-nav-icon,
+      .sl-dm-icon-btn:active > .icon,.sl-lightbox-btn:active > .icon,
+      .settings-close-btn:active > .icon,.sl-info-modal-close:active > .icon,
+      .sl-profile-pill-btn:active > .icon,.host-call-dock button:not(:disabled):active > .icon) {
+    scale: .9; transition-duration: var(--sl-glass-press);
+  }
+  /* The actual actions emerge from the + center; labels reveal as the controls separate. */
+  .sl-shell:not(.animations-disabled) .sl-fab-action {
+    --sl-union-y: 0px;
+    transform: translate(-6px,var(--sl-union-y)) scale(.48);
+    transform-origin: calc(100% - 22px) center;
+    transition: transform 210ms var(--sl-glass-return), opacity 115ms ease;
+  }
+  .sl-shell:not(.animations-disabled) .sl-fab-action.is-first { --sl-union-y: 62px; }
+  .sl-shell:not(.animations-disabled) .sl-fab-action.is-second { --sl-union-y: 116px; }
+  .sl-shell:not(.animations-disabled) .sl-fab-wrap.is-open .sl-fab-action {
+    transform: none;
+    transition: transform 280ms var(--sl-glass-settle), opacity 145ms ease-out;
+  }
+  .sl-shell:not(.animations-disabled) .sl-fab-wrap.is-open .sl-fab-action.is-second { transition-delay: 22ms; }
+  .sl-shell:not(.animations-disabled) .sl-fab-action-label {
+    opacity: 0; translate: 6px 0;
+    transition: opacity 100ms ease, translate 145ms var(--sl-glass-settle);
+  }
+  .sl-shell:not(.animations-disabled) .sl-fab-wrap.is-open .sl-fab-action-label {
+    opacity: 1; translate: 0 0; transition-delay: 38ms;
+  }
+  .sl-shell:not(.animations-disabled) :is(.sl-info-modal,.sl-join-modal,.sl-dm-menu-popover) {
+    animation: sl-glass-appear 205ms var(--sl-glass-settle) backwards;
+  }
+  .sl-shell:not(.animations-disabled) .sl-dm-menu-popover { transform-origin: right top; }
+  .sl-shell:not(.animations-disabled) .settings-modal.t-modal { transform-origin: 50% 60%; }
+  .sl-shell:not(.animations-disabled) .t-toggle-thumb {
+    transition: translate var(--toggle-dur) var(--sl-glass-settle),scale 170ms var(--sl-glass-return),background-color 160ms ease;
+  }
+  .sl-shell:not(.animations-disabled) [role="switch"]:active .t-toggle-thumb { scale: 1.13 .89; }
+}
+@keyframes sl-glass-appear {
+  from { opacity: .2; transform: translateY(6px) scale(.963); }
+  to { opacity: 1; transform: none; }
+}
+@media (forced-colors: active) {
+  .sl-home-nav-button[aria-current="page"], .sl-glass-selection > [aria-selected="true"] {
+    outline: 1px solid Highlight; outline-offset: -2px;
+  }
+}
+
+/* WAAPI owns the transform only while a geometric source exists. */
+.sl-shell:not(.animations-disabled) .sl-join-modal[data-source-entry] { animation: none; }

@@ -1,3 +1,4 @@
+import { SelectionInk } from './SelectionInk';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Avatar } from './Avatar';
 import { Icon } from './Icons';
@@ -676,7 +677,8 @@ export const SharedMediaModal = memo(function SharedMediaModal({
           </button>
         </header>
 
-        <div className="sl-shared-tabs" role="tablist" aria-label="Tipo de conteúdo">
+        <div className="sl-shared-tabs sl-glass-selection" role="tablist" aria-label="Tipo de conteúdo">
+          <SelectionInk selection={tab} />
           <button
             type="button"
             role="tab"

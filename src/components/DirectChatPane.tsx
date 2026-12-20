@@ -1,3 +1,4 @@
+import { preferredScroll } from '../liquidMotion';
 import {
   lazy,
   memo,
@@ -189,6 +190,7 @@ const AudioBubbleContent = memo(function AudioBubbleContent({
 }) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [failedLocal, setFailedLocal] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [durationSec, setDurationSec] = useState(() =>
@@ -489,6 +491,7 @@ const MediaBubbleContent = memo(function MediaBubbleContent({
 }) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [failedLocal, setFailedLocal] = useState(false);
+  const cardRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -527,6 +530,7 @@ const MediaBubbleContent = memo(function MediaBubbleContent({
     if (!canOpenReady || !objectUrl || media.kind === 'audio') return;
     onOpenLightbox({
       url: objectUrl,
+      source: cardRef.current,
       kind: media.kind,
       name: media.name || (media.kind === 'video' ? 'video.mp4' : 'foto.jpg'),
       senderName: message.senderName,
@@ -548,6 +552,7 @@ const MediaBubbleContent = memo(function MediaBubbleContent({
 
   return (
     <div
+      ref={cardRef}
       className={`sl-dm-media-card ${media.kind === 'video' ? 'is-video' : 'is-image'} ${isCardInteractive ? 'is-clickable' : ''} ${effectiveStatus === 'missing' ? 'is-missing' : effectiveStatus === 'transferring' ? 'is-transferring' : 'is-ready'}`}
       style={aspectStyle}
       onClick={isCardInteractive ? handleCardClick : undefined}
@@ -1461,7 +1466,7 @@ export const DirectChatPane = memo(function DirectChatPane({
     if (!el) return;
     stickToBottomRef.current = true;
     setShowScrollBottom(false);
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    el.scrollTo({ top: el.scrollHeight, behavior: preferredScroll(el) });
   };
 
   const handleSubmit = async (event: FormEvent) => {
@@ -1586,7 +1591,7 @@ export const DirectChatPane = memo(function DirectChatPane({
     const target = container.querySelector<HTMLElement>(`[data-msg-id="${safeId}"]`);
     if (!target) return false;
     stickToBottomRef.current = false;
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    target.scrollIntoView({ behavior: preferredScroll(target), block: 'center' });
     if (withHighlight) {
       setJumpHighlightId(messageId);
       if (jumpHighlightTimerRef.current !== null) {

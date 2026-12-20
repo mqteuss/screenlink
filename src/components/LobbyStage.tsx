@@ -1,4 +1,5 @@
-import { memo, useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { motionReduced, sourceTransform } from '../liquidMotion';
 import { AndroidMark, BrandMark, Icon, WindowsMark } from './Icons';
 
 export interface LobbyStageProps {
@@ -58,6 +59,30 @@ export const LobbyStage = memo(function LobbyStage({
   const fabMenuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const wasJoinModalOpenRef = useRef(false);
+
+  useLayoutEffect(() => {
+    const surface = joinModalRef.current;
+    if (!joinModalOpen || !surface || !surface.animate || motionReduced(surface)) return;
+    // The action has folded back into the + by this point; that surviving
+    // button is the stable origin even if the menu was opened by keyboard.
+    surface.dataset.sourceEntry = 'true';
+    const transform = sourceTransform(fabMainRef.current, surface);
+    if (!transform) { delete surface.dataset.sourceEntry; return; }
+    const animation = surface.animate([
+      { transform, opacity: .3 }, { transform: 'none', opacity: 1 }
+    ], { duration: 245, easing: 'cubic-bezier(.20,.80,.18,1)' });
+    const preference = matchMedia('(prefers-reduced-motion: reduce)');
+    const stopIfReduced = () => { if (motionReduced(surface)) animation.cancel(); };
+    preference.addEventListener('change', stopIfReduced);
+    const observer = new MutationObserver(stopIfReduced);
+    const shell = surface.closest('.sl-shell');
+    if (shell) observer.observe(shell, { attributes: true, attributeFilter: ['class'] });
+    const stopWatching = () => {
+      preference.removeEventListener('change', stopIfReduced); observer.disconnect();
+    };
+    animation.finished.then(stopWatching, stopWatching);
+    return () => { stopWatching(); animation.cancel(); delete surface.dataset.sourceEntry; };
+  }, [joinModalOpen]);
 
   const restoreFocusToTrigger = () => {
     const saved = lastFocusedRef.current;
@@ -244,7 +269,7 @@ export const LobbyStage = memo(function LobbyStage({
 
       {/* Bottom-Right Speed-Dial + FAB */}
       <div ref={fabWrapRef} className={`sl-fab-wrap ${speedDialOpen ? 'is-open' : ''}`}>
-        <div className="sl-fab-actions" role="menu" aria-label="Ações de chamada">
+        <div className="sl-fab-actions" inert={!speedDialOpen} role="menu" aria-label="Ações de chamada">
           <button
             ref={el => { fabMenuItemRefs.current[0] = el; }}
             type="button"

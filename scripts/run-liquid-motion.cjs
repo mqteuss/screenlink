@@ -1,0 +1,50 @@
+const {app,BrowserWindow,session}=require('electron');
+const assert=require('node:assert/strict');
+const origin=process.env.SL_GLASS_QA_ORIGIN, profile=process.env.SL_GLASS_QA_PROFILE;
+const {appendFileSync}=require('node:fs'); const {join}=require('node:path');
+const log = msg => appendFileSync(join(profile,'glass-qa.log'),msg+'\n');
+log('start'); app.setPath('userData',profile);
+app.commandLine.appendSwitch('disable-background-networking');
+app.whenReady().then(async()=>{
+  log('ready'); const ses=session.fromPartition('fixture-liquid-motion');
+  ses.setPermissionRequestHandler((_,__,done)=>done(false));
+  ses.webRequest.onBeforeRequest((req,done)=>done({cancel:!(req.url.startsWith(origin+'/')||req.url.startsWith('data:'))}));
+  const w=new BrowserWindow({show:false,width:1100,height:700,webPreferences:{session:ses,offscreen:true,
+    sandbox:true,nodeIntegration:false,contextIsolation:true,backgroundThrottling:false}});
+  const wc=w.webContents; wc.setFrameRate(60); wc.on('paint',()=>{}); await w.loadURL(origin+'/'); log('fixture primed'); wc.debugger.attach('1.3');const ev=code=>wc.executeJavaScript(code);
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const wait=async(code)=>{for(let i=0;i<100;i++){if(await ev(code))return;await sleep(20);}throw Error('Timeout: '+code);};
+  for(const width of [1100,360])for(const mode of ['full','system','app']){
+    log(width+' '+mode);w.setContentSize(width,640);
+    await wc.debugger.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:mode==='system'?'reduce':'no-preference'}]});
+    await w.loadURL(origin+(mode==='app'?'/?appReduce':'/'));
+    log('loaded');await wait('!!document.querySelector("#source")');
+    await wait('document.querySelector(".sl-selection-ink").dataset.ready==="true"');
+    await ev('document.querySelectorAll("[role=tab]")[2].click()');
+    await wait('document.querySelectorAll("[role=tab]")[2].getAttribute("aria-selected")==="true"');
+    await sleep(350);
+    assert(await ev('Math.abs(document.querySelector(".sl-selection-ink").getBoundingClientRect().left-document.querySelectorAll("[role=tab]")[2].getBoundingClientRect().left)<1'));
+    await ev('document.querySelector("#scroll-choice").click()');
+    assert.equal(await ev('document.querySelector("#scroll-choice").textContent'),mode==='full'?'smooth':'instant');
+    await ev("window.motionCalls=[]; const original=Element.prototype.animate; Element.prototype.animate=function(k,o){if(this.matches('.sl-lightbox-geometry')) window.motionCalls.push(k[0].transform);return original.call(this,k,o);};document.querySelector('#source').focus();document.querySelector('#source').click()");
+    await wait('document.querySelector("dialog")?.matches(":modal") && document.querySelector(".sl-lightbox-image").complete');
+    assert(await ev("document.activeElement.matches('button[aria-label^=Fechar]')"));
+    await sleep(310);
+    assert.equal(await ev('window.motionCalls.length'),mode==='full'?1:0);
+    if(mode==='full')assert.match(await ev('window.motionCalls[0]'),/^translate3d/);
+    const before=await ev("document.querySelector('.sl-lightbox-image').getBoundingClientRect().width");
+    await ev("document.querySelector('.sl-lightbox-zoom').focus();document.querySelector('.sl-lightbox-zoom').click()");
+    await sleep(310);
+    const image=await ev("(()=>{const i=document.querySelector('.sl-lightbox-image');const c=getComputedStyle(i);return {width:i.getBoundingClientRect().width,matrix:c.transform,animation:c.animationName,className:i.className}})()");
+    assert(image.width/before>1.75,JSON.stringify({before,image}));
+    await ev("document.querySelector('.sl-lightbox-zoom').click()");
+    await sleep(280);
+    await ev("document.querySelector('button[aria-label^=Fechar]').click()");
+    await wait('!document.querySelector("dialog")');
+    assert(await ev('document.activeElement.id==="source"'));
+    assert.equal(await ev('window.motionCalls.length'),mode==='full'?2:0);
+    log('PASS '+width+' '+mode);
+    console.log('PASS',width,mode,'selection, scroll preference, native modal, thumbnail source, zoom, return focus');
+  }
+  w.destroy();app.exit(0);
+}).catch(e=>{log(String(e.stack||e));console.error(e);app.exit(1);});
