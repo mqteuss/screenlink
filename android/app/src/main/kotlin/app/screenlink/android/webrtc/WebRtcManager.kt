@@ -418,13 +418,14 @@ class WebRtcManager(
         runCatching { session.remoteScreenAudioTrack?.setVolume(if (playbackMuted) 0.0 else master * screen) }
     }
 
-    suspend fun startScreenShare(mediaProjectionResultData: Intent, requestId: Long): Boolean =
+    internal suspend fun startScreenShare(mediaProjectionResultData: Intent, requestId: Long): CaptureStartResult =
         withContext(captureDispatcher) {
             ensureActive()
             stopScreenShareSync()
             val acquisition = ScreenCaptureAcquisitionScope<VideoCapturer, SurfaceTextureHelper, VideoSource, VideoTrack>()
             val projectionStopped = AtomicBoolean(false)
             var committed = false
+            val stage = AtomicReference(CaptureStartupStage.TEXTURE)
             try {
                 val callback = object : MediaProjection.Callback() {
                     override fun onCapturedContentResize(width: Int, height: Int) {
@@ -450,7 +451,7 @@ class WebRtcManager(
                 }
                 val capturer = acquisition.trackCapturer(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        ProjectionScreenCapturer(mediaProjectionResultData, callback)
+                        ProjectionScreenCapturer(mediaProjectionResultData, callback, stage::set)
                     } else {
                         ScreenCapturerAndroid(mediaProjectionResultData, callback)
                     }
@@ -459,7 +460,9 @@ class WebRtcManager(
                     SurfaceTextureHelper.create("ScreenLinkCaptureThread", eglBase.eglBaseContext)
                 )
                 // Keep existing non-screencast cadence instead of slideshow-like throttling.
+                stage.set(CaptureStartupStage.SOURCE)
                 val videoSource = acquisition.trackVideoSource(peerConnectionFactory.createVideoSource(false))
+                stage.set(CaptureStartupStage.BRIDGE)
                 capturer.initialize(surfaceHelper, context.applicationContext, videoSource.capturerObserver)
 
                 val res = screenSettings.effectiveResolution
@@ -468,15 +471,23 @@ class WebRtcManager(
                 videoSource.adaptOutputFormat(captureWidth, captureHeight, fps.value)
                 // startCapture may throw after partial acquisition; still attempt stop on rollback.
                 acquisition.markCaptureStarted()
+                stage.set(CaptureStartupStage.PROJECTION)
                 capturer.startCapture(captureWidth, captureHeight, fps.value)
 
                 ensureActive()
-                check(!projectionStopped.get()) { "Projection ended during startup." }
+                if (projectionStopped.get()) {
+                    stage.set(CaptureStartupStage.ENDED)
+                    error("Projection ended during startup.")
+                }
+                stage.set(CaptureStartupStage.TRACK)
                 val videoTrack = acquisition.trackVideoTrack(
                     peerConnectionFactory.createVideoTrack("screenlink-screen-video", videoSource)
                 )
-                check(videoTrack.setEnabled(true)) { "Failed to enable capture video track." }
+                check(ensureScreenTrackEnabled(videoTrack::enabled) { videoTrack.setEnabled(true) }) {
+                    "Capture video track is disabled."
+                }
 
+                stage.set(CaptureStartupStage.SENDERS)
                 // This self-contained transaction runs on the same executor as stop/release.
                 // Never return success merely because an executor accepted the task.
                 val bundle = acquisition.transferOwnership()
@@ -494,16 +505,20 @@ class WebRtcManager(
                 }
                 reconfigureAllScreenSenders()
                 ensureActive()
-                check(!projectionStopped.get()) { "Projection ended before capture committed." }
+                if (projectionStopped.get()) {
+                    stage.set(CaptureStartupStage.ENDED)
+                    error("Projection ended before capture committed.")
+                }
                 _localScreenTrack.value = bundle.videoTrack
                 committed = true
                 Log.i(TAG, "Screen capture active ${captureWidth}x${captureHeight}@${fps.value}")
-                true
+                CaptureStartResult.Started
             } catch (err: CancellationException) {
                 throw err
             } catch (err: RuntimeException) {
-                Log.e(TAG, "Screen capture startup failed", err)
-                false
+                val failure = CaptureStartResult.Failure.from(stage.get(), err)
+                Log.w(TAG, "Screen capture startup failed: ${failure.diagnosticCode}")
+                failure
             } finally {
                 if (!committed) {
                     if (acquisition.isOwnershipTransferred()) {

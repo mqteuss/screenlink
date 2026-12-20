@@ -79,6 +79,7 @@ import app.screenlink.android.protocol.ScreenLinkProtocol
 import app.screenlink.android.protocol.ServerEvent
 import app.screenlink.android.service.CallForegroundService
 import app.screenlink.android.webrtc.SignalingClient
+import app.screenlink.android.webrtc.CaptureStartResult
 import app.screenlink.android.webrtc.WebRtcManager
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
@@ -4221,7 +4222,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                val started = webRtcManager.startScreenShare(resultData, foregroundAttempt.id)
+                val result = webRtcManager.startScreenShare(resultData, foregroundAttempt.id)
                 if (!validateScreenShareConsent(effectiveToken) ||
                     !CallForegroundService.isCurrentProjectionAttempt(foregroundAttempt)
                 ) {
@@ -4230,17 +4231,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 screenShareGuard.cancelPreparation(effectiveToken)
-                if (started) {
+                if (result is CaptureStartResult.Started) {
                     keepProjectionForeground = true
                     playCue(CallSoundCue.SCREEN_STARTED)
                     _uiState.update { it.copy(sharingScreen = true, screenSharePending = false) }
                     updateSelfParticipantState(sharing = true)
-                } else {
+                } else if (result is CaptureStartResult.Failure) {
                     _uiState.update {
                         it.copy(
                             sharingScreen = false,
                             screenSharePending = false,
-                            errorMessage = "Não foi possível iniciar a captura de tela neste dispositivo."
+                            errorMessage = "Não foi possível iniciar a captura de tela neste dispositivo. Código: ${result.diagnosticCode}."
                         )
                     }
                 }

@@ -21,7 +21,8 @@ import org.webrtc.VideoSink
  */
 internal class ProjectionScreenCapturer(
     private val resultData: Intent,
-    private val callback: MediaProjection.Callback
+    private val callback: MediaProjection.Callback,
+    private val reportStage: (CaptureStartupStage) -> Unit
 ) : VideoCapturer {
     private lateinit var manager: MediaProjectionManager
     private lateinit var textures: SurfaceTextureHelper
@@ -46,12 +47,16 @@ internal class ProjectionScreenCapturer(
 
     override fun startCapture(width: Int, height: Int, framerate: Int) = onTextureThread {
         display.start(width, height) {
+            reportStage(CaptureStartupStage.PROJECTION)
             val accepted = checkNotNull(manager.getMediaProjection(android.app.Activity.RESULT_OK, resultData))
             projection = accepted
+            reportStage(CaptureStartupStage.CALLBACK)
             accepted.registerCallback(callback, textures.handler)
+            reportStage(CaptureStartupStage.SURFACE)
             textures.setTextureSize(width, height)
             val output = Surface(textures.surfaceTexture)
             surface = output
+            reportStage(CaptureStartupStage.DISPLAY)
             checkNotNull(
                 accepted.createVirtualDisplay(
                     "ScreenLink capture", width, height, densityDpi,
@@ -59,6 +64,7 @@ internal class ProjectionScreenCapturer(
                 )
             )
         }
+        reportStage(CaptureStartupStage.FRAMES)
         textures.startListening(VideoSink { frame -> observer.onFrameCaptured(frame) })
         started = true
         observer.onCapturerStarted(true)
@@ -94,6 +100,7 @@ internal class ProjectionScreenCapturer(
             val output = surface
             surface = null
             cleanup("projection surface") { output?.release() }
+            reportStage(CaptureStartupStage.PROJECTION)
             val accepted = projection
             projection = null
             cleanup("projection callback") { accepted?.unregisterCallback(callback) }
