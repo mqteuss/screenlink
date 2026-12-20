@@ -131,6 +131,8 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -166,6 +168,10 @@ import app.screenlink.android.ui.components.AvatarBadge
 import app.screenlink.android.ui.components.ScreenLinkBrandMark
 import app.screenlink.android.ui.motion.GlassNavMotion
 import app.screenlink.android.ui.motion.GlassHomePager
+import app.screenlink.android.ui.motion.GlassEntryButtonLabel
+import app.screenlink.android.ui.motion.GlassEntryNotice
+import app.screenlink.android.ui.motion.GlassEntrySheetHandle
+import app.screenlink.android.ui.motion.glassPressedArtwork
 import app.screenlink.android.ui.motion.LocalScreenBackEnabled
 import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
@@ -437,37 +443,12 @@ fun LandingScreen(
         )
     }
 
-    AnimatedVisibility(
-        visible = state.statusNotice.isNotBlank(),
-        enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
-        exit = fadeOut(tween(160)) + slideOutVertically(tween(180)) { it / 2 },
-        modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 82.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .shadow(
-                    elevation = 3.dp,
-                    shape = RoundedCornerShape(999.dp),
-                    ambientColor = Color.Black.copy(alpha = 0.35f),
-                    spotColor = Color.Black.copy(alpha = 0.35f)
-                )
-                .clip(RoundedCornerShape(999.dp))
-                .background(ScreenLinkColors.ControlGraphite)
-                .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-        ) {
-            Text(
-                text = state.statusNotice,
-                style = MaterialTheme.typography.labelMedium,
-                color = ScreenLinkColors.TextPrimary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
+    GlassEntryNotice(
+        message = state.statusNotice,
+        modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 82.dp),
+        elevated = true
+    )
     }
 
     if (homeInteractive && quickSheetOpen) {
@@ -566,7 +547,12 @@ private fun AppUpdateBanner(
         val path = updateState.downloadedFilePath
         !path.isNullOrBlank() && File(path).let { it.isFile && it.length() > 0L }
     }
-    val percent = (updateState.progress * 100f).roundToInt().coerceIn(0, 100)
+    val reduce = rememberReducedMotionEnabled()
+    val progress = updateState.progress.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+    val visualProgress = animateFloatAsState(progress, if (reduce) snap() else tween(140),
+        label = "verifiedDownloadProgress")
+    val updatePress = remember { MutableInteractionSource() }
+    val percent = (progress * 100f).roundToInt()
     val actionLabel = when {
         updateState.downloading -> "$percent%"
         hasDownloadedFile -> "Instalar"
@@ -629,13 +615,14 @@ private fun AppUpdateBanner(
             }
             Box(
                 modifier = Modifier
-                    .heightIn(min = 34.dp)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(
                         if (updateState.downloading) ScreenLinkColors.SurfaceFloatingHigh
                         else ScreenLinkColors.PrimarySolid
                     )
-                    .clickable(enabled = !updateState.downloading, onClick = onAction)
+                    .clickable(enabled = !updateState.downloading, role = Role.Button, interactionSource = updatePress,
+                        indication = LocalIndication.current, onClick = onAction)
                     .padding(horizontal = 14.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -645,16 +632,17 @@ private fun AppUpdateBanner(
                     fontWeight = FontWeight.SemiBold,
                     color = if (updateState.downloading) ScreenLinkColors.TextPrimary else ScreenLinkColors.PrimarySolidText,
                     maxLines = 1,
-                    softWrap = false
+                    softWrap = false,
+                    modifier = Modifier.glassPressedArtwork(updatePress)
                 )
             }
             if (!updateState.downloading) {
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(ScreenLinkColors.SurfaceFloatingHigh)
-                        .clickable(onClick = onDismiss),
+                        .clickable(role = Role.Button, onClick = onDismiss),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -671,17 +659,18 @@ private fun AppUpdateBanner(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(ScreenLinkColors.SurfaceFloatingHigh)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(updateState.progress.coerceIn(0.02f, 1f))
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(ScreenLinkColors.PrimarySolid)
-                )
-            }
+                    .semantics { progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f) }
+                    .drawWithCache {
+                        val radius = CornerRadius(size.height / 2f)
+                        onDrawBehind {
+                            drawRoundRect(ScreenLinkColors.SurfaceFloatingHigh, cornerRadius = radius)
+                            val width = size.width * visualProgress.value.coerceIn(0f, 1f)
+                            val start = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
+                            if (width > 0f) drawRoundRect(ScreenLinkColors.PrimarySolid, Offset(start, 0f),
+                                Size(width, size.height), CornerRadius(minOf(width, size.height) / 2f))
+                        }
+                    }
+            )
         }
     }
 }
@@ -820,6 +809,8 @@ private fun ChatsTabContent(
     onSubmitJoin: () -> Unit
 ) {
     if (!signedIn) {
+        val accountPress = remember { MutableInteractionSource() }
+        val callPress = remember { MutableInteractionSource() }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -839,6 +830,7 @@ private fun ChatsTabContent(
             )
             Button(
                 onClick = onOpenAuth,
+                interactionSource = accountPress,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 50.dp),
@@ -850,6 +842,7 @@ private fun ChatsTabContent(
             ) {
                 Text(
                     text = "Entrar ou criar conta",
+                    modifier = Modifier.glassPressedArtwork(accountPress),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -862,8 +855,13 @@ private fun ChatsTabContent(
                 modifier = Modifier.padding(vertical = 8.dp)
             )
 
+            Text("Para criar ou entrar numa chamada, não precisa de conta.",
+                style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextSecondary,
+                textAlign = TextAlign.Center)
+
             Button(
                 onClick = onCreateRoom,
+                interactionSource = callPress,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp),
@@ -873,7 +871,7 @@ private fun ChatsTabContent(
                     contentColor = ScreenLinkColors.TextPrimary
                 )
             ) {
-                Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(18.dp).glassPressedArtwork(callPress))
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = "Iniciar chamada",
@@ -904,13 +902,7 @@ private fun ChatsTabContent(
                     disabledContentColor = ScreenLinkColors.TextDisabled
                 )
             ) {
-                Text(
-                    text = if (isJoining) "Entrando…" else "Entrar",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                GlassEntryButtonLabel(if (isJoining) "Entrando…" else "Entrar", isJoining)
             }
         }
         return
@@ -1745,6 +1737,7 @@ private fun JoinCodeBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { GlassEntrySheetHandle() },
         containerColor = ScreenLinkColors.SurfaceElevated,
         contentColor = ScreenLinkColors.TextPrimary
     ) {
@@ -1783,11 +1776,7 @@ private fun JoinCodeBottomSheet(
                     disabledContentColor = ScreenLinkColors.TextDisabled
                 )
             ) {
-                Text(
-                    text = if (isJoining) "Entrando…" else "Entrar",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
+                GlassEntryButtonLabel(if (isJoining) "Entrando…" else "Entrar", isJoining)
             }
             Spacer(Modifier.height(10.dp))
         }
@@ -1836,20 +1825,7 @@ private fun JoinCodeField(
                 cursorColor = ScreenLinkColors.PrimarySolid
             )
         )
-        AnimatedVisibility(
-            visible = errorMessage.isNotBlank(),
-            enter = fadeIn(tween(160)) + expandVertically(tween(160)),
-            exit = fadeOut(tween(120)) + shrinkVertically(tween(120))
-        ) {
-            Text(
-                text = errorMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = ScreenLinkColors.AccentRed,
-                modifier = Modifier
-                    .padding(horizontal = 4.dp)
-                    .semantics { liveRegion = LiveRegionMode.Polite }
-            )
-        }
+        GlassEntryNotice(message = errorMessage, isError = true)
     }
 }
 
@@ -2044,6 +2020,7 @@ private fun QuickActionsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { GlassEntrySheetHandle() },
         containerColor = ScreenLinkColors.SurfaceElevated,
         contentColor = ScreenLinkColors.TextPrimary
     ) {
@@ -2072,18 +2049,19 @@ private fun QuickActionRow(
     label: String,
     onClick: () -> Unit
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(ScreenLinkColors.Surface)
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, interactionSource = interaction, indication = LocalIndication.current, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Icon(icon, contentDescription = null, tint = ScreenLinkColors.TextPrimary, modifier = Modifier.size(20.dp))
+        Icon(icon, contentDescription = null, tint = ScreenLinkColors.TextPrimary, modifier = Modifier.size(20.dp).glassPressedArtwork(interaction))
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
@@ -2111,6 +2089,7 @@ private fun AddFriendAndAccountSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { GlassEntrySheetHandle() },
         containerColor = ScreenLinkColors.SurfaceElevated,
         contentColor = ScreenLinkColors.TextPrimary
     ) {
@@ -2187,17 +2166,10 @@ private fun AddFriendAndAccountSheet(
                 )
             )
 
-            AnimatedVisibility(
-                visible = friendsState.requestFeedback.isNotBlank(),
-                enter = fadeIn(tween(150)) + expandVertically(tween(150)),
-                exit = fadeOut(tween(120)) + shrinkVertically(tween(120))
-            ) {
-                Text(
-                    text = friendsState.requestFeedback,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (friendsState.requestFeedbackIsError) ScreenLinkColors.AccentRed else ScreenLinkColors.TextSecondary
-                )
-            }
+            GlassEntryNotice(
+                message = friendsState.requestFeedback,
+                isError = friendsState.requestFeedbackIsError
+            )
 
             if (friendsState.outgoingRequests.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2345,6 +2317,7 @@ fun ProfileSheet(
     onRemoveProfilePhoto: () -> Unit = {},
     onSave: (name: String, avatar: String, status: String, serverOrigin: String?) -> Unit
 ) {
+    val reduce = rememberReducedMotionEnabled()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var name by rememberSaveable(profile.name) { mutableStateOf(profile.name) }
     var status by rememberSaveable(profile.status) { mutableStateOf(profile.status) }
@@ -2361,15 +2334,16 @@ fun ProfileSheet(
     }
     val hasCustomPhoto = avatar.startsWith("data:image/", ignoreCase = true)
 
-    val chevronRotation by animateFloatAsState(
+    val chevronRotation = animateFloatAsState(
         targetValue = if (advancedExpanded) 180f else 0f,
-        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        animationSpec = if (reduce) snap() else spring(dampingRatio = 1f, stiffness = 640f),
         label = "advancedChevron"
     )
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { GlassEntrySheetHandle() },
         containerColor = ScreenLinkColors.SurfaceElevated,
         contentColor = ScreenLinkColors.TextPrimary
     ) {
@@ -2405,7 +2379,7 @@ fun ProfileSheet(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
                         },
-                        modifier = Modifier.heightIn(min = 38.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                         shape = RoundedCornerShape(999.dp),
                         border = BorderStroke(1.dp, ScreenLinkColors.Border),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -2430,7 +2404,7 @@ fun ProfileSheet(
                     if (hasCustomPhoto) {
                         OutlinedButton(
                             onClick = onRemoveProfilePhoto,
-                            modifier = Modifier.heightIn(min = 38.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                             shape = RoundedCornerShape(999.dp),
                             border = BorderStroke(1.dp, ScreenLinkColors.Border),
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -2463,7 +2437,7 @@ fun ProfileSheet(
             }
 
             FlowRow(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -2471,32 +2445,30 @@ fun ProfileSheet(
                     val selected = preset.id == avatar
                     val ringColor by animateColorAsState(
                         targetValue = if (selected) ScreenLinkColors.PrimarySolid else ScreenLinkColors.Border,
-                        animationSpec = tween(180, easing = FastOutSlowInEasing),
+                        animationSpec = if (reduce) snap() else tween(160, easing = FastOutSlowInEasing),
                         label = "presetRing"
                     )
-                    val scale by animateFloatAsState(
-                        targetValue = if (selected) 1.08f else 1f,
-                        animationSpec = tween(180, easing = FastOutSlowInEasing),
+                    val scale = animateFloatAsState(
+                        targetValue = if (selected && !reduce) 1.06f else 1f,
+                        animationSpec = if (reduce) snap() else spring(dampingRatio = 0.95f, stiffness = 700f),
                         label = "presetScale"
                     )
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
-                            .graphicsLayer {
-                                scaleX = scale
-                                scaleY = scale
-                            }
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .selectable(selected = selected, role = Role.RadioButton) { avatar = preset.id }
+                            .semantics { contentDescription = preset.label },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(Modifier.size(42.dp)
+                            .graphicsLayer { scaleX = scale.value; scaleY = scale.value }
                             .clip(CircleShape)
                             .background(Brush.linearGradient(listOf(Color(preset.colorStart), Color(preset.colorEnd))))
                             .border(if (selected) 2.5.dp else 1.dp, ringColor, CircleShape)
-                            .clickable { avatar = preset.id },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = preset.label.take(1),
-                            color = Color(0xFF0D0D0D),
-                            fontWeight = FontWeight.Bold
-                        )
+                            .clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+                            Text(preset.label.take(1), color = Color(0xFF0D0D0D), fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -2545,7 +2517,9 @@ fun ProfileSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable { advancedExpanded = !advancedExpanded }
+                            .heightIn(min = 48.dp)
+                            .clickable(role = Role.Button) { advancedExpanded = !advancedExpanded }
+                            .semantics { stateDescription = if (advancedExpanded) "Expandidas" else "Recolhidas" }
                             .padding(vertical = 6.dp, horizontal = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
@@ -2561,21 +2535,23 @@ fun ProfileSheet(
                             tint = ScreenLinkColors.TextTertiary,
                             modifier = Modifier
                                 .size(18.dp)
-                                .graphicsLayer { rotationZ = chevronRotation }
+                                .graphicsLayer { rotationZ = chevronRotation.value }
                         )
                     }
                     AnimatedVisibility(
                         visible = advancedExpanded,
-                        enter = fadeIn(tween(180)) + expandVertically(tween(200)),
-                        exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
+                        enter = if (reduce) androidx.compose.animation.EnterTransition.None else expandVertically(tween(180)) + fadeIn(tween(140)),
+                        exit = if (reduce) androidx.compose.animation.ExitTransition.None else shrinkVertically(tween(150)) + fadeOut(tween(100))
                     ) {
                         OutlinedTextField(
                             value = server,
+                            enabled = advancedExpanded,
                             onValueChange = { server = it },
                             label = { Text("Servidor personalizado") },
                             placeholder = { Text(ScreenLinkProtocol.DEFAULT_SERVER_ORIGIN) },
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().then(if (advancedExpanded) Modifier
+                                else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = ScreenLinkColors.BorderStrong,

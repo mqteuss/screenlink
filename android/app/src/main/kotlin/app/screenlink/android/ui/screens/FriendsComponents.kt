@@ -10,6 +10,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.runtime.SideEffect
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -69,6 +72,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.Role
@@ -87,6 +92,11 @@ import app.screenlink.android.model.IncomingRoomInvite
 import app.screenlink.android.model.RoomInviteSendStatus
 import app.screenlink.android.ui.components.SegmentedOptionRow
 import app.screenlink.android.ui.components.AvatarBadge
+import app.screenlink.android.ui.motion.GlassAuthModeSelector
+import app.screenlink.android.ui.motion.GlassEntryButtonLabel
+import app.screenlink.android.ui.motion.GlassEntryNotice
+import app.screenlink.android.ui.motion.GlassEntrySheetHandle
+import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
 
 @Composable
@@ -522,6 +532,7 @@ fun AuthBottomSheet(
     onClearMessages: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val reduce = rememberReducedMotionEnabled()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var isSignUp by rememberSaveable { mutableStateOf(false) }
     var email by rememberSaveable { mutableStateOf("") }
@@ -533,6 +544,7 @@ fun AuthBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { GlassEntrySheetHandle() },
         containerColor = ScreenLinkColors.SurfaceElevated,
         contentColor = ScreenLinkColors.TextPrimary
     ) {
@@ -551,22 +563,21 @@ fun AuthBottomSheet(
                 color = ScreenLinkColors.TextPrimary
             )
 
-            SegmentedOptionRow(
-                options = listOf(false to "Entrar", true to "Criar conta"),
-                selected = isSignUp,
-                onSelect = { signUp ->
+            GlassAuthModeSelector(isSignUp, enabled = !friendsState.authBusy) { signUp ->
+                if (isSignUp != signUp) {
                     isSignUp = signUp
                     onClearMessages()
                 }
-            )
+            }
 
             AnimatedVisibility(
                 visible = isSignUp,
-                enter = fadeIn(tween(160)) + expandVertically(tween(180)),
-                exit = fadeOut(tween(120)) + shrinkVertically(tween(140))
+                enter = if (reduce) EnterTransition.None else expandVertically(tween(180)) + fadeIn(tween(125)),
+                exit = if (reduce) ExitTransition.None else shrinkVertically(tween(140)) + fadeOut(tween(100))
             ) {
                 OutlinedTextField(
                     value = username,
+                    enabled = isSignUp && !friendsState.authBusy,
                     onValueChange = {
                         username = it.lowercase().replace(Regex("[^a-z0-9._]"), "").take(24)
                         onClearMessages()
@@ -575,7 +586,8 @@ fun AuthBottomSheet(
                     placeholder = { Text("ex.: mateus.silva") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().then(if (isSignUp) Modifier
+                        else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = ScreenLinkColors.BorderStrong,
@@ -594,6 +606,7 @@ fun AuthBottomSheet(
             CompositionLocalProvider(LocalAutofillHighlightBrush provides SolidColor(Color.White.copy(alpha = 0.065f))) {
                 OutlinedTextField(
                     value = email,
+                    readOnly = friendsState.authBusy,
                     onValueChange = { email = it; onClearMessages() },
                     label = { Text("E-mail") },
                     singleLine = true,
@@ -616,6 +629,7 @@ fun AuthBottomSheet(
 
                 OutlinedTextField(
                     value = password,
+                    readOnly = friendsState.authBusy,
                     onValueChange = { password = it; onClearMessages() },
                     label = { Text("Senha") },
                     placeholder = { Text("Mínimo 6 caracteres") },
@@ -653,12 +667,8 @@ fun AuthBottomSheet(
                 )
             }
 
-            if (friendsState.authError.isNotBlank()) {
-                Text(friendsState.authError, style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.AccentRed)
-            }
-            if (friendsState.authNotice.isNotBlank()) {
-                Text(friendsState.authNotice, style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextSecondary)
-            }
+            GlassEntryNotice(friendsState.authError, isError = true)
+            GlassEntryNotice(friendsState.authNotice)
 
             Button(
                 onClick = {
@@ -676,9 +686,11 @@ fun AuthBottomSheet(
                     contentColor = ScreenLinkColors.PrimarySolidText
                 )
             ) {
-                Text(
-                    text = if (friendsState.authBusy) "Aguarde…" else if (isSignUp) "Criar conta" else "Entrar",
-                    fontWeight = FontWeight.SemiBold
+                GlassEntryButtonLabel(
+                    if (friendsState.authBusy) {
+                        if (isSignUp) "Criando conta…" else "Entrando…"
+                    } else if (isSignUp) "Criar conta" else "Entrar",
+                    friendsState.authBusy
                 )
             }
             Spacer(Modifier.height(10.dp))
@@ -696,24 +708,32 @@ fun IncomingInviteOverlay(
     joined: Boolean = false,
     error: String? = null
 ) {
+    val reduce = rememberReducedMotionEnabled()
+    var lastInvite by remember { mutableStateOf<IncomingRoomInvite?>(null) }
+    if (invite != null) SideEffect { lastInvite = invite }
+    val interactive = invite != null
     AnimatedVisibility(
-        visible = invite != null,
-        enter = fadeIn(tween(200)) + slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it },
-        exit = fadeOut(tween(150)) + slideOutVertically(tween(160)) { -it },
+        visible = interactive,
+        enter = if (reduce) EnterTransition.None else
+            slideInVertically(tween(210, easing = FastOutSlowInEasing)) { -it / 2 } + fadeIn(tween(130)),
+        exit = if (reduce) ExitTransition.None else
+            slideOutVertically(tween(165)) { -it / 3 } + fadeOut(tween(110)),
         modifier = modifier
             .fillMaxWidth()
             .statusBarsPadding()
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        if (invite != null) {
-            val senderName = invite.senderProfile?.displayName ?: "Um amigo"
-            val handle = invite.senderProfile?.username?.let { "@$it" }.orEmpty()
+        val rendered = invite ?: lastInvite
+        if (rendered != null) {
+            val senderName = rendered.senderProfile?.displayName ?: "Um amigo"
+            val handle = rendered.senderProfile?.username?.let { "@$it" }.orEmpty()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
+                    .then(if (interactive) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() })
+                    .clip(RoundedCornerShape(18.dp))
                     .background(ScreenLinkColors.SurfaceElevated)
-                    .border(1.dp, ScreenLinkColors.BorderStrong, RoundedCornerShape(16.dp))
+                    .border(1.dp, ScreenLinkColors.BorderStrong, RoundedCornerShape(18.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -723,7 +743,7 @@ fun IncomingInviteOverlay(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     AvatarBadge(
-                        avatarId = invite.senderProfile?.avatar ?: "orbit",
+                        avatarId = rendered.senderProfile?.avatar ?: "orbit",
                         name = senderName,
                         size = 38.dp,
                         isActive = true
@@ -745,14 +765,7 @@ fun IncomingInviteOverlay(
                         )
                     }
                 }
-                if (!error.isNullOrBlank()) {
-                    Text(
-                        text = error,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ScreenLinkColors.AccentRed,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-                    )
-                }
+                GlassEntryNotice(error.orEmpty(), isError = true)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -764,7 +777,7 @@ fun IncomingInviteOverlay(
                                 .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                                .clickable(enabled = !busy, role = Role.Button) { onDecline(invite) }
+                                .clickable(enabled = interactive && !busy, role = Role.Button) { invite?.let(onDecline) }
                                 .padding(horizontal = 14.dp, vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -780,7 +793,7 @@ fun IncomingInviteOverlay(
                             .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .background(if (busy) ScreenLinkColors.Surface else ScreenLinkColors.PrimarySolid)
-                            .clickable(enabled = !busy, role = Role.Button) { onAccept(invite) }
+                            .clickable(enabled = interactive && !busy, role = Role.Button) { invite?.let(onAccept) }
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
