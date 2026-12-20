@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createDecipheriv, createHmac } from 'node:crypto';
 import {
   base64ToBytes,
   buildE2eeAad,
+  buildMediaAad,
   bytesToBase64,
+  decryptMediaBytes,
   decryptRelayEnvelope,
   deriveE2eeAesKeyBytes,
+  encryptMediaBytes,
   encryptRelayEnvelope,
   generateE2eeDeviceId,
   generateE2eeKeyPair,
@@ -243,4 +246,76 @@ assert.equal(
   'tampered IV must return null'
 );
 
-console.log('E2EE relay tests passed (screenlink-e2ee-v1): HKDF parity, dm/dm-react/dm-avatar round-trip, wrong key & AAD/ciphertext tamper rejection.');
+// 10. Signal-style media relay AES-256-GCM (screenlink-media-v1)
+const sampleMediaId = 'm_1766188800000_bin99';
+const sampleBinary = new Uint8Array(65_537);
+for (let i = 0; i < sampleBinary.length; i += 1) {
+  sampleBinary[i] = (i * 31 + 17) & 0xff;
+}
+
+const encMedia1 = await encryptMediaBytes(sampleMediaId, sampleBinary);
+const encMedia2 = await encryptMediaBytes(sampleMediaId, sampleBinary);
+const keyBytes = base64ToBytes(encMedia1.relayKeyB64);
+const ivBytes = base64ToBytes(encMedia1.relayIvB64);
+assert.equal(keyBytes.byteLength, 32, 'media key must be 32 bytes (AES-256)');
+assert.equal(ivBytes.byteLength, 12, 'media IV must be 12 bytes (GCM nonce)');
+assert.equal(encMedia1.encryptedBytes.byteLength, sampleBinary.byteLength + 16, 'ciphertext must include 16-byte GCM tag');
+assert.notEqual(encMedia1.relayKeyB64, encMedia2.relayKeyB64, 'each media encryption must use a fresh random key');
+assert.notEqual(encMedia1.relayIvB64, encMedia2.relayIvB64, 'each media encryption must use a fresh random IV');
+
+// Verify wire-format parity with node:crypto AES-256-GCM (ciphertext || 16-byte tag, AAD = utf8("screenlink-media-v1:${mediaId}"))
+assert.equal(
+  new TextDecoder().decode(buildMediaAad(sampleMediaId)),
+  `screenlink-media-v1:${sampleMediaId}`
+);
+const nodeDecipher = createDecipheriv('aes-256-gcm', keyBytes, ivBytes, { authTagLength: 16 });
+nodeDecipher.setAAD(Buffer.from(`screenlink-media-v1:${sampleMediaId}`, 'utf8'));
+nodeDecipher.setAuthTag(encMedia1.encryptedBytes.subarray(encMedia1.encryptedBytes.byteLength - 16));
+const nodePlain = new Uint8Array(
+  Buffer.concat([
+    nodeDecipher.update(encMedia1.encryptedBytes.subarray(0, encMedia1.encryptedBytes.byteLength - 16)),
+    nodeDecipher.final()
+  ])
+);
+assert.deepEqual(nodePlain, sampleBinary, 'encrypted media must match standard AES-256-GCM ciphertext||tag format');
+
+const decMedia = await decryptMediaBytes(
+  sampleMediaId,
+  encMedia1.encryptedBytes,
+  encMedia1.relayKeyB64,
+  encMedia1.relayIvB64
+);
+assert.deepEqual(decMedia, sampleBinary, 'media round-trip must recover exact binary bytes');
+
+// Wrong mediaId AAD rejection -> null
+assert.equal(
+  await decryptMediaBytes('m_other_aad', encMedia1.encryptedBytes, encMedia1.relayKeyB64, encMedia1.relayIvB64),
+  null,
+  'wrong mediaId AAD must return null'
+);
+
+// Tampered ciphertext rejection -> null
+const tamperedMediaCt = new Uint8Array(encMedia1.encryptedBytes);
+tamperedMediaCt[10] ^= 0x04;
+assert.equal(
+  await decryptMediaBytes(sampleMediaId, tamperedMediaCt, encMedia1.relayKeyB64, encMedia1.relayIvB64),
+  null,
+  'tampered media ciphertext must return null'
+);
+
+// Tampered auth tag rejection -> null
+const tamperedMediaTag = new Uint8Array(encMedia1.encryptedBytes);
+tamperedMediaTag[tamperedMediaTag.byteLength - 1] ^= 0x01;
+assert.equal(
+  await decryptMediaBytes(sampleMediaId, tamperedMediaTag, encMedia1.relayKeyB64, encMedia1.relayIvB64),
+  null,
+  'tampered media GCM tag must return null'
+);
+
+// Validation edge cases -> null
+assert.equal(await decryptMediaBytes('', encMedia1.encryptedBytes, encMedia1.relayKeyB64, encMedia1.relayIvB64), null);
+assert.equal(await decryptMediaBytes(sampleMediaId, new Uint8Array(16), encMedia1.relayKeyB64, encMedia1.relayIvB64), null);
+assert.equal(await decryptMediaBytes(sampleMediaId, encMedia1.encryptedBytes, bytesToBase64(new Uint8Array(16)), encMedia1.relayIvB64), null);
+assert.equal(await decryptMediaBytes(sampleMediaId, encMedia1.encryptedBytes, encMedia1.relayKeyB64, bytesToBase64(new Uint8Array(8))), null);
+
+console.log('E2EE relay tests passed (screenlink-e2ee-v1 + screenlink-media-v1): HKDF parity, dm/dm-react/dm-avatar round-trip, media AES-256-GCM round-trip, wrong key & AAD/ciphertext tamper rejection.');

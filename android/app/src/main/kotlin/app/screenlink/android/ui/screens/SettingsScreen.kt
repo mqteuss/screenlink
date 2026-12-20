@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -55,6 +56,7 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PermMedia
@@ -63,6 +65,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -84,6 +87,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -91,6 +96,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.screenlink.android.BuildConfig
+import app.screenlink.android.model.AppUpdateUiState
 import app.screenlink.android.model.ConversationStorageSummary
 import app.screenlink.android.model.LocalStorageStats
 import app.screenlink.android.model.RoomUiState
@@ -103,6 +109,7 @@ import app.screenlink.android.ui.components.ScreenLinkSlider
 import app.screenlink.android.ui.components.ScreenLinkSwitch
 import app.screenlink.android.ui.components.SegmentedOptionRow
 import app.screenlink.android.ui.theme.ScreenLinkColors
+import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -150,7 +157,9 @@ fun SettingsScreen(
         manualBitrateMbps: Float,
         includeSystemAudio: Boolean
     ) -> Unit,
-    onUpdateServerOrigin: (String) -> Unit
+    onUpdateServerOrigin: (String) -> Unit,
+    onCheckForUpdate: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var profileSheetOpen by rememberSaveable { mutableStateOf(false) }
@@ -402,7 +411,9 @@ fun SettingsScreen(
                                     )
                                 },
                                 valueRange = 0f..150f,
-                                step = 1f
+                                step = 1f,
+                                contentDescription = "Volume de saída",
+                                stateDescriptionText = "${audio.outputVolume}%"
                             )
                         }
 
@@ -475,10 +486,12 @@ fun SettingsScreen(
                             }
                             Box(
                                 modifier = Modifier
+                                    .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(ScreenLinkColors.SurfaceFloatingHigh)
                                     .clickable { onTestInterfaceSound() }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Text(
                                     text = "Testar",
@@ -499,7 +512,8 @@ fun SettingsScreen(
                                         enabled,
                                         audio.keepScreenAwake
                                     )
-                                }
+                                },
+                                contentDescription = "Sons da interface"
                             )
                         }
                         HorizontalDivider(color = ScreenLinkColors.BorderSubtle)
@@ -631,6 +645,7 @@ fun SettingsScreen(
                             exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing))
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                val bitrateLabel = "${String.format(Locale.forLanguageTag("pt-BR"), "%.1f", screen.manualBitrateMbps)} Mb/s"
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -642,7 +657,7 @@ fun SettingsScreen(
                                         color = ScreenLinkColors.TextPrimary
                                     )
                                     Text(
-                                        text = "${String.format(Locale.forLanguageTag("pt-BR"), "%.1f", screen.manualBitrateMbps)} Mb/s",
+                                        text = bitrateLabel,
                                         style = MaterialTheme.typography.labelMedium,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.SemiBold,
@@ -664,7 +679,9 @@ fun SettingsScreen(
                                         )
                                     },
                                     valueRange = 0.5f..20f,
-                                    step = 0.5f
+                                    step = 0.5f,
+                                    contentDescription = "Bitrate manual",
+                                    stateDescriptionText = bitrateLabel
                                 )
                             }
                         }
@@ -749,6 +766,13 @@ fun SettingsScreen(
                             }
                         }
                     }
+
+                    // Section 6 — Atualizações
+                    AppUpdatesSectionCard(
+                        updateState = state.appUpdateState,
+                        onCheckForUpdate = onCheckForUpdate,
+                        onDownloadUpdate = onDownloadUpdate
+                    )
 
                     Spacer(Modifier.height(24.dp))
                 }
@@ -1216,6 +1240,183 @@ private fun StorageLegendRow(
 }
 
 @Composable
+private fun AppUpdatesSectionCard(
+    updateState: AppUpdateUiState,
+    onCheckForUpdate: () -> Unit,
+    onDownloadUpdate: () -> Unit
+) {
+    val available = updateState.available
+    val hasDownloadedFile = remember(updateState.downloadedFilePath) {
+        val path = updateState.downloadedFilePath
+        !path.isNullOrBlank() && File(path).let { it.isFile && it.length() > 0L }
+    }
+    val percent = (updateState.progress * 100f).roundToInt().coerceIn(0, 100)
+
+    SettingsSectionCard(title = "Atualizações") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Versão atual · v${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = ScreenLinkColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (available != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(ScreenLinkColors.SurfaceFloatingHigh)
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "v${available.version}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = ScreenLinkColors.AccentGreen,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+
+        if (updateState.statusMessage.isNotBlank()) {
+            Text(
+                text = updateState.statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = when {
+                    updateState.updateOfferUnverified -> ScreenLinkColors.AccentOrange
+                    updateState.updateCheckError != null && available == null -> ScreenLinkColors.AccentRed
+                    available != null && !updateState.downloading -> ScreenLinkColors.AccentGreen
+                    else -> ScreenLinkColors.TextTertiary
+                }
+            )
+        }
+
+        if (updateState.downloading) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(ScreenLinkColors.SurfaceElevated)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(updateState.progress.coerceIn(0.02f, 1f))
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(ScreenLinkColors.PrimarySolid)
+                    )
+                }
+                Text(
+                    text = "$percent%",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = ScreenLinkColors.TextSecondary
+                )
+            }
+        }
+
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            when {
+                updateState.downloading -> {
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(ScreenLinkColors.SurfaceFloatingHigh)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = ScreenLinkColors.TextPrimary
+                        )
+                        Text(
+                            text = "Baixando $percent%",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ScreenLinkColors.TextPrimary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                hasDownloadedFile -> {
+                    CompactPillButton(
+                        icon = Icons.Rounded.Download,
+                        label = "Instalar atualização",
+                        filled = true,
+                        onClick = onDownloadUpdate
+                    )
+                }
+                available != null -> {
+                    CompactPillButton(
+                        icon = Icons.Rounded.Download,
+                        label = "Baixar v${available.version}",
+                        filled = true,
+                        onClick = onDownloadUpdate
+                    )
+                    CompactPillButton(
+                        icon = Icons.Rounded.Refresh,
+                        label = "Verificar novamente",
+                        onClick = onCheckForUpdate
+                    )
+                }
+                else -> {
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(ScreenLinkColors.SurfaceFloatingHigh)
+                            .clickable(enabled = !updateState.checking, onClick = onCheckForUpdate)
+                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (updateState.checking) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = ScreenLinkColors.TextPrimary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                tint = ScreenLinkColors.TextPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Text(
+                            text = if (updateState.checking) "Verificando…" else "Verificar atualizações",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ScreenLinkColors.TextPrimary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingsSectionCard(
     title: String,
     trailing: (@Composable () -> Unit)? = null,
@@ -1256,15 +1457,20 @@ private fun InlineSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { onCheckedChange(!checked) },
+            .heightIn(min = 48.dp)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .semantics(mergeDescendants = true) {},
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -1280,7 +1486,11 @@ private fun InlineSwitchRow(
                 color = ScreenLinkColors.TextTertiary
             )
         }
-        ScreenLinkSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        ScreenLinkSwitch(
+            checked = checked,
+            onCheckedChange = null,
+            enabled = enabled
+        )
     }
 }
 

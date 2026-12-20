@@ -124,6 +124,7 @@ export interface SettingsModalProps {
   onChangeChatAppearance: (next: Partial<{ ownBubble: string; otherBubble: string; nameColor: string }>) => void;
   onResetChatAppearance: () => void;
   onReopenOnboarding: () => void;
+  onOpenShortcuts?: () => void;
   desktopApp: boolean;
   desktopUpdate: DesktopUpdateState | null;
   onCheckForDesktopUpdate: () => void;
@@ -558,7 +559,6 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                 <section className="settings-group">
                   <div className="settings-group-header">
                     <strong>Dispositivos</strong>
-                    <small>Entrada e saída</small>
                   </div>
                   <div className="inline-device-stack">
                     <InlineDeviceSelector
@@ -580,7 +580,6 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                 <section className="settings-group">
                   <div className="settings-group-header">
                     <strong>Volumes</strong>
-                    <small>Este dispositivo</small>
                   </div>
                   <div className="volume-control">
                     <label htmlFor="settings-input-volume">
@@ -644,7 +643,6 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                 <section className="settings-group">
                   <div className="settings-group-header">
                     <strong>Tratamento de voz</strong>
-                    <small>Microfone</small>
                   </div>
                   <div className="voice-settings">
                     {props.voiceSettingKeys.map(key => {
@@ -695,7 +693,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                 <section className="settings-group">
                   <div className="settings-group-header">
                     <strong>Qualidade do compartilhamento</strong>
-                    <small>{props.automaticQuality ? `${props.activeResolution}p · ${props.activeFps} FPS` : 'Manual'}</small>
+                    <small>{props.automaticQuality ? 'Automático' : 'Manual'}</small>
                   </div>
                   <button
                     className={`toggle-row ${props.automaticQuality ? 'is-active' : ''}`}
@@ -1126,7 +1124,6 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                 <section className="settings-group">
                   <div className="settings-group-header">
                     <strong>Movimento e guia</strong>
-                    <small>Preferências locais</small>
                   </div>
                   <button
                     className={`toggle-row ${props.animationsEnabled ? 'is-active' : ''}`}
@@ -1157,6 +1154,23 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                     </span>
                     <Icon name="chevron" />
                   </button>
+                  {props.onOpenShortcuts && (
+                    <button
+                      className="interface-action-row"
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        props.onOpenShortcuts?.();
+                      }}
+                    >
+                      <Icon name="keyboard" />
+                      <span>
+                        <strong>Atalhos de teclado</strong>
+                        <small>Navegação rápida e busca (Ctrl+/ ou ?)</small>
+                      </span>
+                      <Icon name="chevron" />
+                    </button>
+                  )}
                 </section>
 
                 {props.desktopApp && props.desktopUpdate && (
@@ -1171,8 +1185,17 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                         <span>
                           <strong>Atualizações do aplicativo</strong>
                           <small>
-                            Versão {props.desktopUpdate.currentVersion}
-                            {props.desktopUpdate.status === 'portable' ? ' · edição portátil' : ''}
+                            {props.desktopUpdate.status === 'portable'
+                              ? 'Edição portátil'
+                              : props.desktopUpdate.status === 'downloaded'
+                                ? `Atualização ${props.desktopUpdate.version} pronta para instalar`
+                                : props.desktopUpdate.status === 'available'
+                                  ? `Nova versão ${props.desktopUpdate.version} disponível`
+                                  : props.desktopUpdate.status === 'checking'
+                                    ? 'Verificando atualizações…'
+                                    : props.desktopUpdate.status === 'downloading'
+                                      ? 'Baixando atualização…'
+                                      : 'Edição instalada'}
                           </small>
                         </span>
                       </div>

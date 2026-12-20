@@ -52,22 +52,109 @@ export const LobbyStage = memo(function LobbyStage({
   const [speedDialOpen, setSpeedDialOpen] = useState(false);
   const [joinModalOpen, setJoinModalOpen] = useState(false);
   const joinInputRef = useRef<HTMLInputElement>(null);
+  const joinModalRef = useRef<HTMLDivElement>(null);
+  const fabWrapRef = useRef<HTMLDivElement>(null);
+  const fabMainRef = useRef<HTMLButtonElement>(null);
+  const fabMenuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
+  const wasJoinModalOpenRef = useRef(false);
+
+  const restoreFocusToTrigger = () => {
+    const saved = lastFocusedRef.current;
+    const canFocusSaved = Boolean(
+      saved &&
+      saved.isConnected &&
+      !saved.hasAttribute('disabled') &&
+      saved.getAttribute('tabindex') !== '-1' &&
+      saved.offsetParent !== null
+    );
+    const target = canFocusSaved ? saved : fabMainRef.current;
+    target?.focus();
+    lastFocusedRef.current = null;
+  };
 
   useEffect(() => {
     if (joinModalOpen) {
-      const frame = window.requestAnimationFrame(() => joinInputRef.current?.focus());
+      wasJoinModalOpenRef.current = true;
+      joinInputRef.current?.focus();
+      const frame = window.requestAnimationFrame(() => {
+        if (document.activeElement !== joinInputRef.current) {
+          joinInputRef.current?.focus();
+        }
+      });
       return () => window.cancelAnimationFrame(frame);
+    }
+    if (wasJoinModalOpenRef.current) {
+      wasJoinModalOpenRef.current = false;
+      restoreFocusToTrigger();
     }
     return undefined;
   }, [joinModalOpen]);
+
+  useEffect(() => {
+    if (!speedDialOpen || joinModalOpen) return undefined;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && fabWrapRef.current && !fabWrapRef.current.contains(target)) {
+        setSpeedDialOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, [joinModalOpen, speedDialOpen]);
 
   useEffect(() => {
     if (!speedDialOpen && !joinModalOpen) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        if (joinModalOpen) setJoinModalOpen(false);
-        else setSpeedDialOpen(false);
+        if (joinModalOpen) {
+          setJoinModalOpen(false);
+        } else {
+          setSpeedDialOpen(false);
+          fabMainRef.current?.focus();
+        }
+        return;
+      }
+
+      if (joinModalOpen && event.key === 'Tab') {
+        const modal = joinModalRef.current;
+        if (!modal) return;
+        const focusable = Array.from(
+          modal.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+          )
+        ).filter(el => el.offsetParent !== null);
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !modal.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        } else if (event.shiftKey && (active === first || active === modal)) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+
+      if (speedDialOpen && !joinModalOpen && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+        const items = fabMenuItemRefs.current.filter((item): item is HTMLButtonElement => Boolean(item));
+        if (!items.length) return;
+        event.preventDefault();
+        const active = document.activeElement as HTMLElement | null;
+        const currentIndex = items.findIndex(item => item === active);
+        if (event.key === 'ArrowUp') {
+          const nextIndex = currentIndex === -1 ? items.length - 1 : (currentIndex - 1 + items.length) % items.length;
+          items[nextIndex].focus();
+        } else {
+          const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % items.length;
+          items[nextIndex].focus();
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -80,6 +167,9 @@ export const LobbyStage = memo(function LobbyStage({
   };
 
   const handleOpenJoinModal = () => {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const isInsideSpeedDialMenu = Boolean(active && fabWrapRef.current?.contains(active));
+    lastFocusedRef.current = isInsideSpeedDialMenu || !active ? fabMainRef.current : active;
     setSpeedDialOpen(false);
     setJoinModalOpen(true);
   };
@@ -153,9 +243,10 @@ export const LobbyStage = memo(function LobbyStage({
       />
 
       {/* Bottom-Right Speed-Dial + FAB */}
-      <div className={`sl-fab-wrap ${speedDialOpen ? 'is-open' : ''}`}>
+      <div ref={fabWrapRef} className={`sl-fab-wrap ${speedDialOpen ? 'is-open' : ''}`}>
         <div className="sl-fab-actions" role="menu" aria-label="Ações de chamada">
           <button
+            ref={el => { fabMenuItemRefs.current[0] = el; }}
             type="button"
             role="menuitem"
             className="sl-fab-action is-second"
@@ -169,6 +260,7 @@ export const LobbyStage = memo(function LobbyStage({
           </button>
 
           <button
+            ref={el => { fabMenuItemRefs.current[1] = el; }}
             type="button"
             role="menuitem"
             className="sl-fab-action is-first"
@@ -183,10 +275,12 @@ export const LobbyStage = memo(function LobbyStage({
         </div>
 
         <button
+          ref={fabMainRef}
           type="button"
           className={`sl-fab-main ${speedDialOpen ? 'is-open' : ''}`}
           onClick={() => setSpeedDialOpen(open => !open)}
           aria-expanded={speedDialOpen}
+          aria-haspopup="menu"
           aria-label={speedDialOpen ? 'Fechar ações' : 'Nova chamada ou entrar por código'}
           title={speedDialOpen ? 'Fechar' : 'Iniciar ou entrar em chamada'}
         >
@@ -205,7 +299,7 @@ export const LobbyStage = memo(function LobbyStage({
             if (event.target === event.currentTarget) setJoinModalOpen(false);
           }}
         >
-          <div className="sl-join-modal">
+          <div ref={joinModalRef} className="sl-join-modal">
             <header className="sl-join-modal-header">
               <strong>Entrar em chamada</strong>
               <button
@@ -227,7 +321,7 @@ export const LobbyStage = memo(function LobbyStage({
                 <input
                   ref={joinInputRef}
                   aria-label="Código ou link"
-                  aria-describedby="join-room-error"
+                  aria-describedby={joinEntryError ? 'join-room-error' : undefined}
                   aria-invalid={joinEntryError}
                   value={joinValue}
                   onChange={event => onJoinValueChange(event.target.value)}
@@ -242,8 +336,8 @@ export const LobbyStage = memo(function LobbyStage({
                   Entrar
                 </button>
               </div>
-              <p id="join-room-error" className="t-error-msg" role="alert">
-                {invalidEntryMessage}
+              <p id="join-room-error" className="t-error-msg" role="alert" aria-live="assertive">
+                {joinEntryError ? invalidEntryMessage : ''}
               </p>
             </form>
           </div>

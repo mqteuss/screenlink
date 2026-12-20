@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -51,6 +52,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -66,6 +68,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -75,8 +78,11 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PhoneInTalk
+import androidx.compose.material.icons.rounded.PeopleOutline
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -104,6 +110,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -132,6 +143,9 @@ import app.screenlink.android.ui.components.ScreenLinkSwitch
 import app.screenlink.android.ui.components.SegmentedOptionRow
 import app.screenlink.android.ui.components.WebRtcVideoView
 import app.screenlink.android.ui.theme.ScreenLinkColors
+import app.screenlink.android.viewmodel.CallDiagnosticAction
+import app.screenlink.android.viewmodel.CallDiagnosticSummary
+import app.screenlink.android.viewmodel.buildCallDiagnosticSummary
 import kotlinx.coroutines.delay
 import org.webrtc.EglBase
 import org.webrtc.VideoTrack
@@ -183,6 +197,7 @@ fun RoomScreen(
     onFocusScreen: (String?) -> Unit,
     onToggleFullscreen: () -> Unit,
     onSendChat: (String) -> Boolean,
+    onRetryChat: (String) -> Unit = {},
     onChatSheetVisibilityChanged: (Boolean) -> Unit,
     onUpdateQuality: (
         automaticQuality: Boolean,
@@ -196,8 +211,10 @@ fun RoomScreen(
     onClearError: () -> Unit
 ) {
     var chatOpen by rememberSaveable { mutableStateOf(false) }
+    var moreOpen by rememberSaveable { mutableStateOf(false) }
     var audioOpen by rememberSaveable { mutableStateOf(false) }
     var controlsOpen by rememberSaveable { mutableStateOf(false) }
+    var diagnosticOpen by rememberSaveable { mutableStateOf(false) }
     var profileOpen by rememberSaveable { mutableStateOf(false) }
     var authOpen by rememberSaveable { mutableStateOf(false) }
     var leaveDialogOpen by rememberSaveable { mutableStateOf(false) }
@@ -247,7 +264,7 @@ fun RoomScreen(
                     state = state,
                     onCopyCode = onCopyCode,
                     onShareInvite = onShareInvite,
-                    onOpenControls = { controlsOpen = true }
+                    onOpenDiagnostic = { diagnosticOpen = true }
                 )
             }
 
@@ -360,15 +377,20 @@ fun RoomScreen(
                                             )
                                         }
                                         Spacer(Modifier.height(16.dp))
+                                        val hasRemotePeers = state.remoteParticipants.isNotEmpty()
                                         Text(
-                                            text = "Compartilhando sua tela",
+                                            text = if (hasRemotePeers) "Compartilhando sua tela" else "Captura local · aguardando pares",
                                             style = MaterialTheme.typography.titleLarge,
                                             color = ScreenLinkColors.TextPrimary,
                                             textAlign = TextAlign.Center
                                         )
                                         Spacer(Modifier.height(6.dp))
                                         Text(
-                                            text = "Você pode abrir outros aplicativos — a transmissão continua em segundo plano.",
+                                            text = if (hasRemotePeers) {
+                                                "Você pode abrir outros aplicativos — a transmissão continua em segundo plano."
+                                            } else {
+                                                "Sua tela está sendo capturada localmente. O envio começa assim que outro participante entrar na sala."
+                                            },
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = ScreenLinkColors.TextSecondary,
                                             textAlign = TextAlign.Center
@@ -643,15 +665,12 @@ fun RoomScreen(
             if (!state.isFullscreen) {
                 CallDock(
                     state = state,
-                    audioOpen = audioOpen,
-                    controlsOpen = controlsOpen,
+                    moreOpen = moreOpen || audioOpen || controlsOpen,
                     chatOpen = chatOpen,
-                    onTogglePlaybackMute = onTogglePlaybackMute,
                     onToggleMicrophone = onToggleMicrophone,
                     onToggleScreenShare = onToggleScreenShare,
                     onOpenChat = { chatOpen = true },
-                    onOpenAudio = { audioOpen = true },
-                    onOpenControls = { controlsOpen = true },
+                    onOpenMore = { moreOpen = true },
                     onHangupClick = { leaveDialogOpen = true }
                 )
             }
@@ -669,28 +688,71 @@ fun RoomScreen(
             ) {
                 CallDock(
                     state = state,
-                    audioOpen = audioOpen,
-                    controlsOpen = controlsOpen,
+                    moreOpen = moreOpen || audioOpen || controlsOpen,
                     chatOpen = chatOpen,
-                    onTogglePlaybackMute = onTogglePlaybackMute,
                     onToggleMicrophone = onToggleMicrophone,
                     onToggleScreenShare = onToggleScreenShare,
                     onOpenChat = {
                         onToggleFullscreen()
                         chatOpen = true
                     },
-                    onOpenAudio = {
+                    onOpenMore = {
                         onToggleFullscreen()
-                        audioOpen = true
-                    },
-                    onOpenControls = {
-                        onToggleFullscreen()
-                        controlsOpen = true
+                        moreOpen = true
                     },
                     onHangupClick = { leaveDialogOpen = true }
                 )
             }
         }
+    }
+
+    if (diagnosticOpen) {
+        val diagnosticSummary = remember(
+            state.signalingConnected,
+            state.mode,
+            state.remoteParticipants.size,
+            state.connectedPeerCount,
+            state.telemetry,
+            state.turnAvailable,
+            state.sharingScreen,
+            state.screenSharePending,
+            state.microphoneEnabled,
+            state.playbackMuted
+        ) {
+            buildCallDiagnosticSummary(state)
+        }
+        CallDiagnosticSheet(
+            summary = diagnosticSummary,
+            isDisconnected = state.mode == RoomMode.ERROR || state.mode == RoomMode.CONNECTING || !state.signalingConnected,
+            isUnstable = diagnosticSummary.headline == "Conexão instável",
+            onAction = { action ->
+                diagnosticOpen = false
+                when (action) {
+                    CallDiagnosticAction.UNMUTE_PLAYBACK -> onTogglePlaybackMute()
+                    CallDiagnosticAction.RETRY_RECONNECT -> onRetry()
+                }
+            },
+            onDismiss = { diagnosticOpen = false }
+        )
+    }
+
+    if (moreOpen) {
+        RoomMoreSheet(
+            state = state,
+            onTogglePlaybackMute = {
+                onTogglePlaybackMute()
+                moreOpen = false
+            },
+            onOpenAudio = {
+                moreOpen = false
+                audioOpen = true
+            },
+            onOpenControls = {
+                moreOpen = false
+                controlsOpen = true
+            },
+            onDismiss = { moreOpen = false }
+        )
     }
 
     if (chatOpen) {
@@ -700,6 +762,7 @@ fun RoomScreen(
             roomCode = state.joinCode,
             canSend = state.selfId.isNotBlank() && state.mode != RoomMode.ERROR,
             onSend = onSendChat,
+            onRetry = onRetryChat,
             onDismiss = { chatOpen = false }
         )
     }
@@ -788,7 +851,7 @@ private fun RoomTopBar(
     state: RoomUiState,
     onCopyCode: (String) -> Unit,
     onShareInvite: () -> Unit,
-    onOpenControls: () -> Unit
+    onOpenDiagnostic: () -> Unit
 ) {
     val statusDotColor by animateColorAsState(
         targetValue = when {
@@ -813,7 +876,7 @@ private fun RoomTopBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(ScreenLinkColors.SurfaceSecondary)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -832,37 +895,50 @@ private fun RoomTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
+            Box(
                 modifier = Modifier
-                    .heightIn(min = 36.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(ScreenLinkColors.Surface)
-                    .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(999.dp))
-                    .clickable { onOpenControls() }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .heightIn(min = 48.dp)
+                    .clickable(
+                        role = Role.Button,
+                        onClick = onOpenDiagnostic
+                    )
+                    .semantics {
+                        contentDescription = "Diagnóstico da chamada, $statusLabel"
+                        stateDescription = statusLabel
+                    },
+                contentAlignment = Alignment.Center
             ) {
-                Box(
+                Row(
                     modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(statusDotColor)
-                )
-                Text(
-                    text = statusLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ScreenLinkColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    softWrap = false
-                )
+                        .heightIn(min = 34.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(ScreenLinkColors.Surface)
+                        .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(statusDotColor)
+                    )
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ScreenLinkColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        softWrap = false
+                    )
+                }
             }
 
             IconButton(
                 onClick = onShareInvite,
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .background(ScreenLinkColors.SoftSurface)
             ) {
@@ -873,6 +949,127 @@ private fun RoomTopBar(
                     modifier = Modifier.size(18.dp)
                 )
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CallDiagnosticSheet(
+    summary: CallDiagnosticSummary,
+    isDisconnected: Boolean,
+    isUnstable: Boolean,
+    onAction: (CallDiagnosticAction) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val dotColor = when {
+        isDisconnected -> ScreenLinkColors.AccentOrange
+        isUnstable -> ScreenLinkColors.AccentOrange
+        summary.headline == "Conectado" -> ScreenLinkColors.AccentGreen
+        else -> ScreenLinkColors.PrimarySolid
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = ScreenLinkColors.SurfaceTertiary,
+        contentColor = ScreenLinkColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = summary.headline,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ScreenLinkColors.TextPrimary
+                    )
+                    Text(
+                        text = "Diagnóstico da chamada",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ScreenLinkColors.TextTertiary
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(ScreenLinkColors.SurfaceSecondary)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(0.dp)
+            ) {
+                summary.rows.forEachIndexed { idx, row ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = row.label,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ScreenLinkColors.TextSecondary
+                        )
+                        Text(
+                            text = row.value,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = ScreenLinkColors.TextPrimary,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 12.dp)
+                        )
+                    }
+                    if (idx < summary.rows.lastIndex) {
+                        HorizontalDivider(color = ScreenLinkColors.BorderSubtle)
+                    }
+                }
+            }
+
+            summary.nextAction?.let { action ->
+                Button(
+                    onClick = { onAction(action) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ScreenLinkColors.PrimarySolid,
+                        contentColor = ScreenLinkColors.PrimarySolidText
+                    )
+                ) {
+                    Text(
+                        text = action.label,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
         }
     }
 }
@@ -1016,17 +1213,14 @@ private fun EmptyStageContent(
 }
 
 @Composable
-private fun CallDock(
+internal fun CallDock(
     state: RoomUiState,
-    audioOpen: Boolean,
-    controlsOpen: Boolean,
+    moreOpen: Boolean,
     chatOpen: Boolean,
-    onTogglePlaybackMute: () -> Unit,
     onToggleMicrophone: () -> Unit,
     onToggleScreenShare: () -> Unit,
     onOpenChat: () -> Unit,
-    onOpenAudio: () -> Unit,
-    onOpenControls: () -> Unit,
+    onOpenMore: () -> Unit,
     onHangupClick: () -> Unit
 ) {
     BoxWithConstraints(
@@ -1035,11 +1229,15 @@ private fun CallDock(
             .padding(horizontal = 8.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
-        val (buttonSize, spacing, innerHorizontalPadding) = when {
-            maxWidth < 330.dp -> Triple(38.dp, 4.dp, 5.dp)
-            maxWidth < 366.dp -> Triple(41.dp, 5.dp, 6.dp)
-            else -> Triple(44.dp, 6.dp, 7.dp)
+        val spacing = if (maxWidth < 330.dp) 4.dp else 6.dp
+        val innerHorizontalPadding = if (maxWidth < 330.dp) 6.dp else 8.dp
+        val buttonSize = 48.dp
+        val chatLabel = when {
+            state.unreadMessages == 1 -> "Chat, 1 mensagem não lida"
+            state.unreadMessages > 1 -> "Chat, ${state.unreadMessages} mensagens não lidas"
+            else -> "Chat"
         }
+
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(999.dp))
@@ -1049,13 +1247,6 @@ private fun CallDock(
             horizontalArrangement = Arrangement.spacedBy(spacing),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            DockIconButton(
-                icon = if (state.playbackMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                label = if (state.playbackMuted) "Ouvir chamada" else "Silenciar chamada",
-                active = !state.playbackMuted,
-                buttonSize = buttonSize,
-                onClick = onTogglePlaybackMute
-            )
             DockIconButton(
                 icon = if (state.microphoneEnabled) Icons.Rounded.Mic else Icons.Rounded.MicOff,
                 label = if (state.microphoneEnabled) "Silenciar microfone" else "Ativar microfone",
@@ -1074,7 +1265,7 @@ private fun CallDock(
             Box {
                 DockIconButton(
                     icon = Icons.Rounded.ChatBubbleOutline,
-                    label = "Chat",
+                    label = chatLabel,
                     active = chatOpen,
                     buttonSize = buttonSize,
                     onClick = onOpenChat
@@ -1083,7 +1274,9 @@ private fun CallDock(
                     visible = state.unreadMessages > 0,
                     enter = fadeIn(tween(180)) + scaleIn(tween(200, easing = FastOutSlowInEasing), initialScale = 0.6f),
                     exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.6f),
-                    modifier = Modifier.align(Alignment.TopEnd)
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .clearAndSetSemantics {}
                 ) {
                     Box(
                         modifier = Modifier
@@ -1106,20 +1299,27 @@ private fun CallDock(
                     }
                 }
             }
-            DockIconButton(
-                icon = Icons.Rounded.GraphicEq,
-                label = "Ajustes de áudio",
-                active = audioOpen,
-                buttonSize = buttonSize,
-                onClick = onOpenAudio
-            )
-            DockIconButton(
-                icon = Icons.Rounded.MoreHoriz,
-                label = "Controles da sala",
-                active = controlsOpen,
-                buttonSize = buttonSize,
-                onClick = onOpenControls
-            )
+            Box {
+                DockIconButton(
+                    icon = Icons.Rounded.MoreHoriz,
+                    label = if (state.playbackMuted) "Mais opções, áudio da chamada silenciado" else "Mais opções",
+                    active = moreOpen,
+                    buttonSize = buttonSize,
+                    onClick = onOpenMore
+                )
+                if (state.playbackMuted && !moreOpen) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 6.dp, end = 6.dp)
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(ScreenLinkColors.AccentOrange)
+                            .border(1.5.dp, ScreenLinkColors.SurfaceElevated, CircleShape)
+                            .clearAndSetSemantics {}
+                    )
+                }
+            }
             DockIconButton(
                 icon = Icons.Rounded.CallEnd,
                 label = "Sair da chamada",
@@ -1132,6 +1332,110 @@ private fun CallDock(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RoomMoreSheet(
+    state: RoomUiState,
+    onTogglePlaybackMute: () -> Unit,
+    onOpenAudio: () -> Unit,
+    onOpenControls: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val participantCount = state.connectedParticipants.size.coerceAtLeast(1)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = ScreenLinkColors.SurfaceElevated,
+        contentColor = ScreenLinkColors.TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Mais opções",
+                style = MaterialTheme.typography.titleLarge,
+                color = ScreenLinkColors.TextPrimary,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+            )
+            RoomMoreActionRow(
+                icon = if (state.playbackMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                title = if (state.playbackMuted) "Ouvir chamada" else "Silenciar chamada",
+                subtitle = if (state.playbackMuted) "Áudio recebido está silenciado" else "Silenciar todo áudio recebido",
+                onClick = onTogglePlaybackMute
+            )
+            RoomMoreActionRow(
+                icon = Icons.Rounded.GraphicEq,
+                title = "Ajustes de áudio",
+                subtitle = "${state.audioRouteLabel} · volumes e tratamento de voz",
+                onClick = onOpenAudio
+            )
+            RoomMoreActionRow(
+                icon = Icons.Rounded.PeopleOutline,
+                title = "Participantes e configurações",
+                subtitle = "$participantCount na sala · convidar, qualidade e perfil",
+                onClick = onOpenControls
+            )
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
+
+@Composable
+private fun RoomMoreActionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(ScreenLinkColors.SurfaceSecondary)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = ScreenLinkColors.TextPrimary,
+            modifier = Modifier.size(22.dp)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                color = ScreenLinkColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = ScreenLinkColors.TextTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = ScreenLinkColors.TextTertiary,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
 @Composable
 private fun DockIconButton(
     icon: ImageVector,
@@ -1139,7 +1443,7 @@ private fun DockIconButton(
     active: Boolean,
     danger: Boolean = false,
     enabled: Boolean = true,
-    buttonSize: Dp = 42.dp,
+    buttonSize: Dp = 48.dp,
     onClick: () -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -1171,6 +1475,7 @@ private fun DockIconButton(
 
     Box(
         modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .size(buttonSize)
             .graphicsLayer {
                 scaleX = scale
@@ -1180,10 +1485,12 @@ private fun DockIconButton(
             .background(bg)
             .clickable(
                 enabled = enabled,
+                role = Role.Button,
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick
-            ),
+            )
+            .semantics { contentDescription = label },
         contentAlignment = Alignment.Center
     ) {
         AnimatedContent(
@@ -1196,9 +1503,9 @@ private fun DockIconButton(
         ) { currentIcon ->
             Icon(
                 imageVector = currentIcon,
-                contentDescription = label,
+                contentDescription = null,
                 tint = tint,
-                modifier = Modifier.size(19.dp)
+                modifier = Modifier.size(20.dp)
             )
         }
     }
@@ -1289,7 +1596,9 @@ private fun AudioBottomSheet(
                         value = audio.outputVolume.toFloat(),
                         onValueChange = { onSetOutputVolume(it.roundToInt()) },
                         valueRange = 0f..100f,
-                        step = 1f
+                        step = 1f,
+                        contentDescription = "Volume da chamada",
+                        stateDescriptionText = "${audio.outputVolume}%"
                     )
                 }
 
@@ -1324,7 +1633,8 @@ private fun AudioBottomSheet(
                         }
                         ScreenLinkSwitch(
                             checked = audio.interfaceSoundsEnabled,
-                            onCheckedChange = onSetInterfaceSounds
+                            onCheckedChange = onSetInterfaceSounds,
+                            contentDescription = "Sons da interface"
                         )
                     }
                 }
@@ -1399,7 +1709,9 @@ private fun AudioBottomSheet(
                                 value = vol.toFloat(),
                                 onValueChange = { onSetParticipantVolume(participant.id, it.roundToInt()) },
                                 valueRange = 0f..100f,
-                                step = 1f
+                                step = 1f,
+                                contentDescription = "Volume de ${participant.name}",
+                                stateDescriptionText = "$vol%"
                             )
                         }
                     }
@@ -1474,7 +1786,9 @@ private fun AudioBottomSheet(
                                 value = vol.toFloat(),
                                 onValueChange = { onSetScreenVolume(participant.id, it.roundToInt()) },
                                 valueRange = 0f..100f,
-                                step = 1f
+                                step = 1f,
+                                contentDescription = "Áudio da tela de ${participant.name}",
+                                stateDescriptionText = "$vol%"
                             )
                         }
                     }
@@ -1541,6 +1855,7 @@ private fun ChatBottomSheet(
     roomCode: String,
     canSend: Boolean,
     onSend: (String) -> Boolean,
+    onRetry: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1654,17 +1969,73 @@ private fun ChatBottomSheet(
                                             color = ScreenLinkColors.TextTertiary
                                         )
                                         if (own && msg.delivery != null) {
-                                            val icon = when (msg.delivery) {
-                                                ChatDelivery.PENDING -> Icons.Rounded.Schedule
-                                                ChatDelivery.DELIVERED -> Icons.Rounded.DoneAll
-                                                else -> Icons.Rounded.Check
+                                            when (msg.delivery) {
+                                                ChatDelivery.PENDING -> {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Schedule,
+                                                        contentDescription = "Enviando",
+                                                        tint = ScreenLinkColors.TextTertiary,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                }
+                                                ChatDelivery.RECOVERING -> {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Sync,
+                                                        contentDescription = "Reconectando",
+                                                        tint = ScreenLinkColors.TextTertiary,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Reconectando…",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = ScreenLinkColors.TextTertiary
+                                                    )
+                                                }
+                                                ChatDelivery.FAILED -> {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(999.dp))
+                                                            .clickable { onRetry(msg.id) }
+                                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.ErrorOutline,
+                                                            contentDescription = "Falhou",
+                                                            tint = ScreenLinkColors.AccentRed,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                        Text(
+                                                            text = "Tentar novamente",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = ScreenLinkColors.AccentRed
+                                                        )
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Refresh,
+                                                            contentDescription = "Reenviar mensagem",
+                                                            tint = ScreenLinkColors.AccentRed,
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                    }
+                                                }
+                                                ChatDelivery.DELIVERED -> {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.DoneAll,
+                                                        contentDescription = "Entregue",
+                                                        tint = ScreenLinkColors.PrimarySolid,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                }
+                                                ChatDelivery.SENT -> {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = "Enviada",
+                                                        tint = ScreenLinkColors.TextTertiary,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                }
                                             }
-                                            Icon(
-                                                imageVector = icon,
-                                                contentDescription = null,
-                                                tint = if (msg.delivery == ChatDelivery.DELIVERED) ScreenLinkColors.PrimarySolid else ScreenLinkColors.TextTertiary,
-                                                modifier = Modifier.size(13.dp)
-                                            )
                                         }
                                     }
                                 }
@@ -1970,13 +2341,16 @@ private fun ControlsBottomSheet(
                                     color = ScreenLinkColors.TextPrimary
                                 )
                             }
+                            val manualBitrateText = "${String.format(Locale.forLanguageTag("pt-BR"), "%.1f", settings.manualBitrateMbps)} Mb/s"
                             ScreenLinkSlider(
                                 value = settings.manualBitrateMbps,
                                 onValueChange = { value ->
                                     onUpdateQuality(settings.automaticQuality, settings.resolution, settings.fps, false, value)
                                 },
                                 valueRange = 0.5f..20f,
-                                step = 0.5f
+                                step = 0.5f,
+                                contentDescription = "Limite manual de bitrate",
+                                stateDescriptionText = manualBitrateText
                             )
                         }
                     }
@@ -2083,10 +2457,16 @@ private fun SettingsSwitchCard(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(ScreenLinkColors.SurfaceSecondary)
             .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(14.dp))
-            .clickable { onCheckedChange(!checked) }
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .semantics(mergeDescendants = true) {}
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -2103,7 +2483,7 @@ private fun SettingsSwitchCard(
             Text(title, style = MaterialTheme.typography.labelLarge)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
         }
-        ScreenLinkSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        ScreenLinkSwitch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -2117,10 +2497,13 @@ private fun SettingsSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { onCheckedChange(!checked) },
+            .heightIn(min = 48.dp)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .semantics(mergeDescendants = true) {},
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -2128,7 +2511,7 @@ private fun SettingsSwitchRow(
             Text(title, style = MaterialTheme.typography.labelLarge)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextTertiary)
         }
-        ScreenLinkSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        ScreenLinkSwitch(checked = checked, onCheckedChange = null)
     }
 }
 

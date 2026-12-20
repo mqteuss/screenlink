@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, type FormEvent } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Avatar } from './Avatar';
 import { BrandMark, Icon } from './Icons';
 import type { LocalConversation } from '../localMessageStore';
@@ -57,7 +57,9 @@ export interface MessagingSidebarProps {
   speaking: boolean;
   isLeader: boolean;
   desktopApp: boolean;
+  searchFocusTrigger?: number;
   className?: string;
+  onOrderedItemsChange?: (items: MergedConversationItem[]) => void;
   onSelectLobby: () => void;
   onSelectDm: (item: MergedConversationItem) => void;
   onJumpToRoom: () => void;
@@ -88,7 +90,9 @@ export const MessagingSidebar = memo(function MessagingSidebar({
   speaking,
   isLeader,
   desktopApp,
+  searchFocusTrigger = 0,
   className = '',
+  onOrderedItemsChange,
   onSelectLobby,
   onSelectDm,
   onJumpToRoom,
@@ -104,6 +108,8 @@ export const MessagingSidebar = memo(function MessagingSidebar({
   const [friendHandle, setFriendHandle] = useState('');
   const [addingFriend, setAddingFriend] = useState(false);
   const [requestFeedback, setRequestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const lastSearchFocusRef = useRef(searchFocusTrigger);
 
   const mergedItems = useMemo<MergedConversationItem[]>(() => {
     const byId = new Map<string, MergedConversationItem>();
@@ -157,6 +163,19 @@ export const MessagingSidebar = memo(function MessagingSidebar({
       item.title.toLowerCase().includes(term) || item.handle.toLowerCase().includes(term)
     );
   }, [conversations, friends, searchQuery]);
+
+  useEffect(() => {
+    onOrderedItemsChange?.(mergedItems);
+  }, [mergedItems, onOrderedItemsChange]);
+
+  useEffect(() => {
+    if (searchFocusTrigger === lastSearchFocusRef.current) return;
+    lastSearchFocusRef.current = searchFocusTrigger;
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, [searchFocusTrigger]);
 
   const handleToggleAddFriend = () => {
     if (!signedIn) {
@@ -243,6 +262,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
         <label className="sl-sidebar-search">
           <Icon name="search" />
           <input
+            ref={searchInputRef}
             type="search"
             value={searchQuery}
             onChange={event => setSearchQuery(event.target.value)}

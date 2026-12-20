@@ -1,3 +1,51 @@
+import {
+  paginateMessagesPage,
+  queryMediaAndLinks,
+  queryMessagesAround,
+  querySearchMessages,
+  type MediaAndLinksKind,
+  type MediaAndLinksResult,
+  type MessageCursor,
+  type MessagesAroundResult,
+  type MessagesPageResult,
+  type SearchMessagesResult
+} from './messageQueryHelpers';
+
+export type {
+  MediaAndLinksKind,
+  MediaAndLinksResult,
+  MessageCursor,
+  MessagesAroundResult,
+  MessagesPageResult,
+  SearchMessagesResult
+};
+
+export type MessagesPageOptions = {
+  limit?: number;
+  beforeSentAt?: number;
+  beforeId?: string;
+};
+
+export type SearchMessagesOptions = {
+  limit?: number;
+  beforeSentAt?: number;
+  beforeId?: string;
+};
+
+export type ListMediaAndLinksOptions = {
+  kind?: MediaAndLinksKind;
+  limit?: number;
+  beforeSentAt?: number;
+  beforeId?: string;
+  dateFrom?: number;
+  dateTo?: number;
+};
+
+export type MessagesAroundOptions = {
+  beforeLimit?: number;
+  afterLimit?: number;
+};
+
 export type LocalConversationKind = 'dm' | 'room';
 
 export type LocalMessageDelivery = 'pending' | 'sent' | 'delivered' | 'failed';
@@ -19,6 +67,9 @@ export type LocalMediaAttachment = {
   thumbBase64?: string;
   status: LocalMediaStatus;
   totalChunks?: number;
+  relayPath?: string;
+  relayKeyB64?: string;
+  relayIvB64?: string;
 };
 
 export type LocalReplyPreview = {
@@ -121,6 +172,10 @@ type ScreenLinkMessagesDbBridge = {
   listConversations: () => Promise<LocalConversation[]>;
   upsertConversation: (input: UpsertConversationInput) => Promise<LocalConversation>;
   getMessages: (conversationId: string, limit?: number) => Promise<LocalMessage[]>;
+  getMessagesPage?: (conversationId: string, options?: MessagesPageOptions) => Promise<MessagesPageResult<LocalMessage>>;
+  searchMessages?: (conversationId: string, query: string, options?: SearchMessagesOptions) => Promise<SearchMessagesResult<LocalMessage>>;
+  listMediaAndLinks?: (conversationId: string, options?: ListMediaAndLinksOptions) => Promise<MediaAndLinksResult<LocalMessage>>;
+  getMessagesAround?: (conversationId: string, messageId: string, options?: MessagesAroundOptions) => Promise<MessagesAroundResult<LocalMessage>>;
   saveMessage: (message: LocalMessage, options?: SaveMessageOptions) => Promise<SaveMessageResult>;
   saveMedia: (mediaId: string, bytes: Uint8Array, mime: string) => Promise<{ mediaPath: string; size: number }>;
   readMedia: (mediaPath: string) => Promise<Uint8Array | null>;
@@ -169,6 +224,8 @@ const ALLOWED_MEDIA_STATUSES = new Set<LocalMediaStatus>(['ready', 'transferring
 const CUSTOM_AVATAR = /^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+$/i;
 const MEDIA_THUMB_DATA_URL = /^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+$/i;
 const SAFE_MEDIA_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_MEDIA_RELAY_PATH = /^[A-Za-z0-9_-]{8,64}\/[A-Za-z0-9_-]{8,64}\/[A-Za-z0-9_-]{1,128}\.bin$/;
+const SAFE_RELAY_B64 = /^[A-Za-z0-9+/=]+$/;
 
 const MAX_ID_LENGTH = 128;
 const MAX_TITLE_LENGTH = 80;
@@ -357,6 +414,27 @@ function sanitizeMediaThumb(value: unknown): string | undefined {
   return undefined;
 }
 
+function sanitizeMediaRelayPath(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || !SAFE_MEDIA_RELAY_PATH.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function sanitizeMediaRelayKey(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length < 40 || trimmed.length > 64 || !SAFE_RELAY_B64.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function sanitizeMediaRelayIv(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length < 12 || trimmed.length > 32 || !SAFE_RELAY_B64.test(trimmed)) return undefined;
+  return trimmed;
+}
+
 function sanitizeMediaAttachment(raw: LocalMediaAttachment | undefined): LocalMediaAttachment | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const id = String(raw.id ?? '').trim();
@@ -386,6 +464,12 @@ function sanitizeMediaAttachment(raw: LocalMediaAttachment | undefined): LocalMe
   if (thumb) out.thumbBase64 = thumb;
   const totalChunks = sanitizeOptionalInt(raw.totalChunks);
   if (totalChunks !== undefined) out.totalChunks = totalChunks;
+  const relayPath = sanitizeMediaRelayPath(raw.relayPath);
+  if (relayPath) out.relayPath = relayPath;
+  const relayKeyB64 = sanitizeMediaRelayKey(raw.relayKeyB64);
+  if (relayKeyB64) out.relayKeyB64 = relayKeyB64;
+  const relayIvB64 = sanitizeMediaRelayIv(raw.relayIvB64);
+  if (relayIvB64) out.relayIvB64 = relayIvB64;
   return out;
 }
 
@@ -539,6 +623,34 @@ async function idbUpsertConversation(input: UpsertConversationInput): Promise<Lo
   }
 }
 
+async function idbReadAllConversationMessages(conversationId: string): Promise<LocalMessage[]> {
+  const id = sanitizeId(conversationId);
+  if (!id) return [];
+  const db = await openMessagesIndexedDb();
+  try {
+    const tx = db.transaction(STORE_MESSAGES, 'readonly');
+    const index = tx.objectStore(STORE_MESSAGES).index(INDEX_MESSAGES_CONV_TIME);
+    const range = IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER]);
+    const rows: LocalMessage[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const request = index.openCursor(range, 'prev');
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        rows.push(cursor.value as LocalMessage);
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error ?? new Error('Erro ao percorrer mensagens locais.'));
+    });
+    return rows;
+  } finally {
+    db.close();
+  }
+}
+
 async function idbGetMessages(conversationId: string, limit = DEFAULT_MESSAGE_LIMIT): Promise<LocalMessage[]> {
   const id = sanitizeId(conversationId);
   if (!id) return [];
@@ -554,6 +666,60 @@ async function idbGetMessages(conversationId: string, limit = DEFAULT_MESSAGE_LI
   } finally {
     db.close();
   }
+}
+
+async function idbGetMessagesPage(
+  conversationId: string,
+  options: MessagesPageOptions = {}
+): Promise<MessagesPageResult<LocalMessage>> {
+  const id = sanitizeId(conversationId);
+  if (!id) return { messages: [], hasMore: false, nextCursor: null };
+  const rows = await idbReadAllConversationMessages(id);
+  return paginateMessagesPage(rows, options);
+}
+
+async function idbSearchMessages(
+  conversationId: string,
+  query: string,
+  options: SearchMessagesOptions = {}
+): Promise<SearchMessagesResult<LocalMessage>> {
+  const id = sanitizeId(conversationId);
+  if (!id || !String(query ?? '').trim()) {
+    return { messages: [], totalMatches: 0, hasMore: false, nextCursor: null };
+  }
+  const rows = await idbReadAllConversationMessages(id);
+  return querySearchMessages(rows, query, options);
+}
+
+async function idbListMediaAndLinks(
+  conversationId: string,
+  options: ListMediaAndLinksOptions = {}
+): Promise<MediaAndLinksResult<LocalMessage>> {
+  const id = sanitizeId(conversationId);
+  if (!id) return { items: [], hasMore: false, nextCursor: null };
+  const rows = await idbReadAllConversationMessages(id);
+  return queryMediaAndLinks(rows, options);
+}
+
+async function idbGetMessagesAround(
+  conversationId: string,
+  messageId: string,
+  options: MessagesAroundOptions = {}
+): Promise<MessagesAroundResult<LocalMessage>> {
+  const id = sanitizeId(conversationId);
+  const targetId = sanitizeId(messageId);
+  if (!id || !targetId) {
+    return {
+      found: false,
+      messages: [],
+      hasOlder: false,
+      olderCursor: null,
+      hasNewer: false,
+      newerCursor: null
+    };
+  }
+  const rows = await idbReadAllConversationMessages(id);
+  return queryMessagesAround(rows, id, targetId, options);
 }
 
 async function idbSaveMessage(message: LocalMessage, options: SaveMessageOptions = {}): Promise<SaveMessageResult> {
@@ -741,6 +907,21 @@ async function idbUpdateMessageMedia(messageId: string, patch: Partial<LocalMedi
       const totalChunks = sanitizeOptionalInt(patch.totalChunks);
       if (totalChunks !== undefined) nextMedia.totalChunks = totalChunks;
       else delete nextMedia.totalChunks;
+    }
+    if ('relayPath' in patch) {
+      const relayPath = sanitizeMediaRelayPath(patch.relayPath);
+      if (relayPath) nextMedia.relayPath = relayPath;
+      else delete nextMedia.relayPath;
+    }
+    if ('relayKeyB64' in patch) {
+      const relayKeyB64 = sanitizeMediaRelayKey(patch.relayKeyB64);
+      if (relayKeyB64) nextMedia.relayKeyB64 = relayKeyB64;
+      else delete nextMedia.relayKeyB64;
+    }
+    if ('relayIvB64' in patch) {
+      const relayIvB64 = sanitizeMediaRelayIv(patch.relayIvB64);
+      if (relayIvB64) nextMedia.relayIvB64 = relayIvB64;
+      else delete nextMedia.relayIvB64;
     }
     store.put({ ...existing, media: nextMedia });
     await awaitTx(tx);
@@ -1189,6 +1370,68 @@ export async function upsertConversation(input: UpsertConversationInput): Promis
 export async function getMessages(conversationId: string, limit = DEFAULT_MESSAGE_LIMIT): Promise<LocalMessage[]> {
   const native = bridge();
   return native ? native.getMessages(conversationId, limit) : idbGetMessages(conversationId, limit);
+}
+
+export async function getMessagesPage(
+  conversationId: string,
+  options: MessagesPageOptions = {}
+): Promise<MessagesPageResult<LocalMessage>> {
+  const native = bridge();
+  if (native?.getMessagesPage) {
+    return native.getMessagesPage(conversationId, options);
+  }
+  if (native) {
+    const rows = await native.getMessages(conversationId, MAX_MESSAGE_LIMIT);
+    return paginateMessagesPage(rows, options);
+  }
+  return idbGetMessagesPage(conversationId, options);
+}
+
+export async function searchMessages(
+  conversationId: string,
+  query: string,
+  options: SearchMessagesOptions = {}
+): Promise<SearchMessagesResult<LocalMessage>> {
+  const native = bridge();
+  if (native?.searchMessages) {
+    return native.searchMessages(conversationId, query, options);
+  }
+  if (native) {
+    const rows = await native.getMessages(conversationId, MAX_MESSAGE_LIMIT);
+    return querySearchMessages(rows, query, options);
+  }
+  return idbSearchMessages(conversationId, query, options);
+}
+
+export async function listMediaAndLinks(
+  conversationId: string,
+  options: ListMediaAndLinksOptions = {}
+): Promise<MediaAndLinksResult<LocalMessage>> {
+  const native = bridge();
+  if (native?.listMediaAndLinks) {
+    return native.listMediaAndLinks(conversationId, options);
+  }
+  if (native) {
+    const rows = await native.getMessages(conversationId, MAX_MESSAGE_LIMIT);
+    return queryMediaAndLinks(rows, options);
+  }
+  return idbListMediaAndLinks(conversationId, options);
+}
+
+export async function getMessagesAround(
+  conversationId: string,
+  messageId: string,
+  options: MessagesAroundOptions = {}
+): Promise<MessagesAroundResult<LocalMessage>> {
+  const native = bridge();
+  if (native?.getMessagesAround) {
+    return native.getMessagesAround(conversationId, messageId, options);
+  }
+  if (native) {
+    const rows = await native.getMessages(conversationId, MAX_MESSAGE_LIMIT);
+    return queryMessagesAround(rows, conversationId, messageId, options);
+  }
+  return idbGetMessagesAround(conversationId, messageId, options);
 }
 
 export async function saveMessage(message: LocalMessage, options?: SaveMessageOptions): Promise<SaveMessageResult> {

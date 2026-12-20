@@ -95,6 +95,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -1063,17 +1067,32 @@ private fun GalleryAudioRow(
     val isTransferring = media.status == MediaStatus.TRANSFERRING || (transferProgress != null && transferProgress < 1f)
     val isMissing = media.status == MediaStatus.MISSING || (localFile == null && !isTransferring)
 
+    val rowActionLabel = when {
+        isTransferring -> "Baixando áudio"
+        isMissing -> "Baixar áudio"
+        isPlaying -> "Pausar áudio"
+        else -> "Reproduzir áudio"
+    }
+    val rowDurationState = if (media.durationMs > 0L) formatGalleryDuration(media.durationMs) else ""
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(ScreenLinkColors.SurfaceSecondary)
-            .clickable {
+            .clickable(
+                enabled = !isTransferring,
+                role = Role.Button
+            ) {
                 if (localFile != null && !isMissing) {
                     onTogglePlay(localFile)
                 } else if (!isTransferring) {
                     onRequestMissing()
                 }
+            }
+            .semantics {
+                contentDescription = "$rowActionLabel de $senderLabel"
+                if (rowDurationState.isNotBlank()) stateDescription = rowDurationState
             }
             .padding(horizontal = 12.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

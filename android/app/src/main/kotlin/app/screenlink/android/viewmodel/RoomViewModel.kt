@@ -2,6 +2,7 @@ package app.screenlink.android.viewmodel
 
 import android.app.Application
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -15,8 +16,11 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.screenlink.android.BuildConfig
 import app.screenlink.android.audio.CallSoundCue
 import app.screenlink.android.audio.CallSoundPlayer
+import app.screenlink.android.data.AccountScopePolicy
+import app.screenlink.android.data.AppUpdateManager
 import app.screenlink.android.data.ConversationMeta
 import app.screenlink.android.data.DirectAvatarRequest
 import app.screenlink.android.data.DirectAvatarUpdate
@@ -31,11 +35,16 @@ import app.screenlink.android.data.E2eeCrypto
 import app.screenlink.android.data.IncomingDirectMessage
 import app.screenlink.android.data.LocalE2eeDevice
 import app.screenlink.android.data.LocalMessageDatabase
+import app.screenlink.android.data.MessageHistoryPaginator
+import app.screenlink.android.data.MessagePageCursor
 import app.screenlink.android.data.ParsedBroadcastEvent
 import app.screenlink.android.data.ProfilePreferences
 import app.screenlink.android.data.RealtimeDmClient
 import app.screenlink.android.data.SupabaseRepository
+import app.screenlink.android.data.UpdateCheckResult
+import app.screenlink.android.data.UpdateInstallResult
 import app.screenlink.android.model.ActiveSession
+import app.screenlink.android.model.AppUpdateUiState
 import app.screenlink.android.model.AudioSettings
 import app.screenlink.android.model.ChatDelivery
 import app.screenlink.android.model.ChatMessage
@@ -100,6 +109,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences = ProfilePreferences(appContext)
     private val supabaseRepo = SupabaseRepository(appContext)
     private val localDb = LocalMessageDatabase(appContext)
+    private val appUpdateManager = AppUpdateManager(appContext)
     private val soundPlayer = CallSoundPlayer()
     private val initialAudioSettings = preferences.loadAudioSettings()
     private val initialScreenSettings = preferences.loadScreenSettings()
@@ -118,8 +128,22 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<RoomUiState> = _uiState.asStateFlow()
 
     private val participantsMap = LinkedHashMap<String, RoomParticipant>()
-    private val seenChatIds = LinkedHashSet<String>()
-    private val pendingChatAcks = ConcurrentHashMap<String, MutableSet<String>>()
+    private val roomChatTracker = RoomChatDeliveryTracker()
+    private val roomChatTimeoutJobs = ConcurrentHashMap<String, Job>()
+    private val screenShareGuard = ScreenShareSessionGuard()
+    private var screenShareStartJob: Job? = null
+    @Volatile
+    private var activeDirectOlderCursor: MessagePageCursor? = null
+    @Volatile
+    private var activeDirectSearchCursor: MessagePageCursor? = null
+    @Volatile
+    private var activeDirectSearchQuery: String = ""
+    @Volatile
+    private var directLoadToken: Long = 0L
+    @Volatile
+    private var directSearchToken: Long = 0L
+    @Volatile
+    private var lastActiveAccountScope: String? = null
     private val seenIncomingInviteIds = LinkedHashSet<String>()
     private val pendingFriendInviteIds = LinkedHashSet<String>()
     private var copyFeedbackJob: Job? = null
@@ -218,6 +242,14 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         onDisconnected = { code, _ ->
             viewModelScope.launch(Dispatchers.Main) {
                 if (code != 1000 && _uiState.value.session != null) {
+                    val recoveringIds = roomChatTracker.onSignalingDisconnected()
+                    for (msgId in recoveringIds) {
+                        updateChatDelivery(msgId, ChatDelivery.RECOVERING)
+                        scheduleRoomChatRecoveryTimeout(msgId)
+                    }
+                    if (!hasJoinedRoom) {
+                        cancelScreenSharePreparationInternal()
+                    }
                     _uiState.update {
                         it.copy(
                             signalingConnected = false,
@@ -251,6 +283,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         onDataChannelOpen = { peerId ->
             viewModelScope.launch(Dispatchers.Main) {
                 sendOwnHistoryToPeer(peerId)
+                retryRecoveringRoomMessages(setOf(peerId))
             }
         },
         onDataChannelMessage = { peerId, payload ->
@@ -291,9 +324,244 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 stopScreenShare()
             }
         }
-        reloadConversations()
-        if (supabaseRepo.isSignedIn) {
+        lastActiveAccountScope = currentAccountScope()
+        if (supabaseRepo.isSignedIn && lastActiveAccountScope != null) {
+            reloadConversations()
             bootstrapSignedInSocial()
+        } else {
+            _uiState.update { it.copy(conversations = emptyList()) }
+        }
+        checkForAppUpdate(manual = false)
+    }
+
+    private fun currentAccountScope(): String? {
+        val candidate = supabaseRepo.currentUserId ?: _uiState.value.friendsState.ownProfile?.id
+        return candidate?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun currentRoomOwnerScope(): String =
+        AccountScopePolicy.resolveRoomOwnerScope(currentAccountScope())
+
+    private fun resetAccountScopedUiState(nextAccountId: String?) {
+        typingClearJobs.values.forEach { it.cancel() }
+        typingClearJobs.clear()
+        mediaRequestTimeoutJobs.values.forEach { it.cancel() }
+        mediaRequestTimeoutJobs.clear()
+        mediaRequestConversationIds.clear()
+        incomingMediaBuffers.clear()
+        mediaMetaById.clear()
+        seenIncomingInviteIds.clear()
+        pendingFriendInviteIds.clear()
+        localPeerAvatars.clear()
+        avatarBroadcastedToPeers.clear()
+        avatarRequestedPeers.clear()
+        lastTypingSentAtMs = 0L
+        lastTypingSentValue = false
+        lastTypingRecipientId = null
+        resetDirectHistoryState()
+        lastActiveAccountScope = nextAccountId?.trim()?.takeIf { it.isNotBlank() }
+        _uiState.update { state ->
+            state.copy(
+                conversations = emptyList(),
+                activeDmConversationId = null,
+                activeDmMessages = emptyList(),
+                directHasOlderMessages = false,
+                directLoadingOlderMessages = false,
+                directHasNewerMessages = false,
+                directSearchResults = emptyList(),
+                directSearchTotalMatches = 0,
+                directSearchHasMore = false,
+                directSearchLoading = false,
+                peerActivities = emptyMap(),
+                mediaTransferProgress = emptyMap(),
+                storageStats = null
+            )
+        }
+    }
+
+    private fun resetDirectHistoryState() {
+        activeDirectOlderCursor = null
+        activeDirectSearchCursor = null
+        activeDirectSearchQuery = ""
+        directLoadToken += 1L
+        directSearchToken += 1L
+    }
+
+    fun checkForAppUpdate(manual: Boolean) {
+        if (_uiState.value.appUpdateState.checking || _uiState.value.appUpdateState.downloading) return
+        _uiState.update { state ->
+            state.copy(
+                appUpdateState = state.appUpdateState.copy(
+                    checking = true,
+                    statusMessage = if (manual) "Verificando atualizações…" else state.appUpdateState.statusMessage
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = appUpdateManager.checkForUpdate(BuildConfig.VERSION_NAME)
+            _uiState.update { state ->
+                val current = state.appUpdateState
+                when (result) {
+                    is UpdateCheckResult.Available -> {
+                        val found = result.update
+                        val isSameVersion = current.available?.version == found.version
+                        val nextDownloadedPath = if (isSameVersion) current.downloadedFilePath else null
+                        state.copy(
+                            appUpdateState = current.copy(
+                                checking = false,
+                                available = found,
+                                downloadedFilePath = nextDownloadedPath,
+                                dismissed = if (manual) false else (isSameVersion && current.dismissed),
+                                updateCheckError = null,
+                                updateOfferUnverified = false,
+                                statusMessage = "Nova versão v${found.version} disponível"
+                            )
+                        )
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        state.copy(
+                            appUpdateState = current.copy(
+                                checking = false,
+                                available = null,
+                                downloadedFilePath = null,
+                                updateCheckError = null,
+                                updateOfferUnverified = false,
+                                statusMessage = if (manual) "Você já está na versão mais recente" else ""
+                            )
+                        )
+                    }
+                    is UpdateCheckResult.Unavailable -> {
+                        val preserveOffer = current.available != null
+                        state.copy(
+                            appUpdateState = current.copy(
+                                checking = false,
+                                updateCheckError = result.reason,
+                                updateOfferUnverified = preserveOffer,
+                                statusMessage = when {
+                                    preserveOffer && manual ->
+                                        "Não foi possível verificar agora. Oferta anterior mantida sem nova confirmação."
+                                    preserveOffer -> current.statusMessage
+                                    manual -> result.reason
+                                    else -> ""
+                                }
+                            )
+                        )
+                    }
+                    is UpdateCheckResult.InvalidRelease -> {
+                        val preserveOffer = current.available != null
+                        state.copy(
+                            appUpdateState = current.copy(
+                                checking = false,
+                                updateCheckError = result.reason,
+                                updateOfferUnverified = preserveOffer,
+                                statusMessage = when {
+                                    preserveOffer && manual ->
+                                        "Não foi possível confirmar a nova publicação. Oferta anterior mantida sem nova confirmação."
+                                    preserveOffer -> current.statusMessage
+                                    manual -> result.reason
+                                    else -> ""
+                                }
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate(context: Context) {
+        val currentUpdate = _uiState.value.appUpdateState
+        if (currentUpdate.downloading) return
+        val appCtx = context.applicationContext
+        val existingPath = currentUpdate.downloadedFilePath
+        if (!existingPath.isNullOrBlank()) {
+            val existingFile = File(existingPath)
+            if (existingFile.isFile && existingFile.length() > 0L) {
+                handleUpdateInstallResult(appUpdateManager.launchInstaller(appCtx, existingFile))
+                return
+            }
+        }
+        val available = currentUpdate.available ?: return
+        _uiState.update { state ->
+            state.copy(
+                appUpdateState = state.appUpdateState.copy(
+                    downloading = true,
+                    progress = 0f,
+                    dismissed = false,
+                    statusMessage = "Baixando v${available.version}…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val apkFile = appUpdateManager.downloadApk(available.downloadUrl) { progress ->
+                _uiState.update { state ->
+                    state.copy(
+                        appUpdateState = state.appUpdateState.copy(
+                            progress = progress.coerceIn(0f, 1f)
+                        )
+                    )
+                }
+            }
+            if (apkFile == null || !apkFile.isFile || apkFile.length() <= 0L) {
+                _uiState.update { state ->
+                    state.copy(
+                        appUpdateState = state.appUpdateState.copy(
+                            downloading = false,
+                            progress = 0f,
+                            statusMessage = "Falha ao baixar atualização. Tente novamente."
+                        )
+                    )
+                }
+                return@launch
+            }
+            _uiState.update { state ->
+                state.copy(
+                    appUpdateState = state.appUpdateState.copy(
+                        downloading = false,
+                        progress = 1f,
+                        downloadedFilePath = apkFile.absolutePath,
+                        statusMessage = "Atualização pronta para instalar"
+                    )
+                )
+            }
+            handleUpdateInstallResult(appUpdateManager.launchInstaller(appCtx, apkFile))
+        }
+    }
+
+    private fun handleUpdateInstallResult(result: UpdateInstallResult) {
+        val message = when (result) {
+            UpdateInstallResult.LAUNCHED -> "Abrindo instalador…"
+            UpdateInstallResult.NEEDS_UNKNOWN_SOURCES_PERMISSION ->
+                "Permita instalar apps desta fonte e toque em Instalar novamente."
+            UpdateInstallResult.INCOMPATIBLE_PACKAGE ->
+                "O pacote baixado não corresponde a este aplicativo."
+            UpdateInstallResult.VERSION_NOT_NEWER ->
+                "O pacote baixado não é mais novo que a versão instalada."
+            UpdateInstallResult.INVALID_APK ->
+                "O arquivo de atualização é inválido ou está corrompido."
+            UpdateInstallResult.FAILED -> "Não foi possível abrir o instalador."
+        }
+        val shouldClearDownloaded = result == UpdateInstallResult.INCOMPATIBLE_PACKAGE ||
+            result == UpdateInstallResult.VERSION_NOT_NEWER ||
+            result == UpdateInstallResult.INVALID_APK
+        _uiState.update { state ->
+            state.copy(
+                appUpdateState = state.appUpdateState.copy(
+                    downloadedFilePath = if (shouldClearDownloaded) null else state.appUpdateState.downloadedFilePath,
+                    statusMessage = message
+                )
+            )
+        }
+        if (result == UpdateInstallResult.NEEDS_UNKNOWN_SOURCES_PERMISSION || shouldClearDownloaded) {
+            showStatusNotice(message)
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _uiState.update { state ->
+            state.copy(
+                appUpdateState = state.appUpdateState.copy(dismissed = true)
+            )
         }
     }
 
@@ -302,8 +570,28 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun reloadConversations() {
+        val ownerId = currentAccountScope()
+        if (ownerId == null) {
+            resetDirectHistoryState()
+            _uiState.update { state ->
+                state.copy(
+                    conversations = emptyList(),
+                    activeDmConversationId = null,
+                    activeDmMessages = emptyList(),
+                    directHasOlderMessages = false,
+                    directLoadingOlderMessages = false,
+                    directHasNewerMessages = false,
+                    directSearchResults = emptyList(),
+                    directSearchTotalMatches = 0,
+                    directSearchHasMore = false,
+                    directSearchLoading = false
+                )
+            }
+            return
+        }
         viewModelScope.launch {
-            val list = withContext(Dispatchers.IO) { localDb.listConversations() }
+            val list = withContext(Dispatchers.IO) { localDb.listConversations(ownerId) }
+            if (currentAccountScope() != ownerId) return@launch
             for (conv in list) {
                 val peerId = conv.peerUserId ?: continue
                 if (conv.avatar.startsWith("data:image/", ignoreCase = true)) {
@@ -336,20 +624,32 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         handle: String,
         avatar: String
     ) {
+        val ownerId = currentAccountScope() ?: return
         if (peerUserId.isBlank()) return
-        val convId = LocalMessageDatabase.dmConversationId(peerUserId)
+        val convId = AccountScopePolicy.scopedConversationId(ownerId, peerUserId)
+        val sameConv = _uiState.value.activeDmConversationId == convId
+        resetDirectHistoryState()
+        val token = directLoadToken
         _uiState.update { state ->
             state.copy(
                 activeDmConversationId = convId,
-                activeDmMessages = if (state.activeDmConversationId == convId) state.activeDmMessages else emptyList(),
+                activeDmMessages = if (sameConv) state.activeDmMessages else emptyList(),
+                directHasOlderMessages = false,
+                directLoadingOlderMessages = false,
+                directHasNewerMessages = false,
+                directSearchResults = emptyList(),
+                directSearchTotalMatches = 0,
+                directSearchHasMore = false,
+                directSearchLoading = false,
                 conversations = state.conversations.map { conv ->
                     if (conv.id == convId) conv.copy(unreadCount = 0) else conv
                 }
             )
         }
         viewModelScope.launch {
-            val (msgs, convs) = withContext(Dispatchers.IO) {
+            val (page, convs) = withContext(Dispatchers.IO) {
                 localDb.upsertConversation(
+                    ownerAccountId = ownerId,
                     id = convId,
                     kind = "dm",
                     peerUserId = peerUserId,
@@ -357,14 +657,227 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     handle = handle,
                     avatar = avatar
                 )
-                localDb.markConversationRead(convId)
-                localDb.getMessages(convId) to localDb.listConversations()
+                localDb.markConversationRead(ownerId, convId)
+                localDb.getMessagesPage(
+                    ownerAccountId = ownerId,
+                    conversationId = convId,
+                    limit = MessageHistoryPaginator.DEFAULT_PAGE_SIZE
+                ) to localDb.listConversations(ownerId)
             }
+            if (currentAccountScope() != ownerId) return@launch
+            if (directLoadToken != token || _uiState.value.activeDmConversationId != convId) {
+                _uiState.update { state -> state.copy(conversations = convs) }
+                return@launch
+            }
+            activeDirectOlderCursor = page.nextCursor
             _uiState.update { state ->
-                if (state.activeDmConversationId == convId) {
-                    state.copy(activeDmMessages = msgs, conversations = convs)
+                state.copy(
+                    activeDmMessages = page.messages,
+                    directHasOlderMessages = page.hasMore,
+                    directLoadingOlderMessages = false,
+                    directHasNewerMessages = false,
+                    conversations = convs
+                )
+            }
+        }
+    }
+
+    fun loadOlderDirectMessages() {
+        val state = _uiState.value
+        val ownerId = currentAccountScope() ?: return
+        val convId = state.activeDmConversationId ?: return
+        val cursor = activeDirectOlderCursor ?: return
+        if (state.directLoadingOlderMessages || !state.directHasOlderMessages) return
+
+        val token = directLoadToken
+        _uiState.update { it.copy(directLoadingOlderMessages = true) }
+        viewModelScope.launch {
+            val page = withContext(Dispatchers.IO) {
+                localDb.getMessagesPage(
+                    ownerAccountId = ownerId,
+                    conversationId = convId,
+                    limit = MessageHistoryPaginator.DEFAULT_PAGE_SIZE,
+                    beforeCursor = cursor
+                )
+            }
+            if (currentAccountScope() != ownerId || directLoadToken != token || _uiState.value.activeDmConversationId != convId) {
+                return@launch
+            }
+            activeDirectOlderCursor = page.nextCursor
+            _uiState.update { current ->
+                if (current.activeDmConversationId != convId) {
+                    current
                 } else {
-                    state.copy(conversations = convs)
+                    val (merged, _) = MessageHistoryPaginator.mergeOlderPage(current.activeDmMessages, page.messages)
+                    current.copy(
+                        activeDmMessages = merged,
+                        directHasOlderMessages = page.hasMore,
+                        directLoadingOlderMessages = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun jumpToLatestDirectMessages() {
+        val ownerId = currentAccountScope() ?: return
+        val convId = _uiState.value.activeDmConversationId ?: return
+        directLoadToken += 1L
+        val token = directLoadToken
+        activeDirectOlderCursor = null
+        _uiState.update { it.copy(directLoadingOlderMessages = false) }
+        viewModelScope.launch {
+            val page = withContext(Dispatchers.IO) {
+                localDb.getMessagesPage(
+                    ownerAccountId = ownerId,
+                    conversationId = convId,
+                    limit = MessageHistoryPaginator.DEFAULT_PAGE_SIZE
+                )
+            }
+            if (currentAccountScope() != ownerId || directLoadToken != token || _uiState.value.activeDmConversationId != convId) {
+                return@launch
+            }
+            activeDirectOlderCursor = page.nextCursor
+            _uiState.update { current ->
+                if (current.activeDmConversationId != convId) {
+                    current
+                } else {
+                    current.copy(
+                        activeDmMessages = page.messages,
+                        directHasOlderMessages = page.hasMore,
+                        directLoadingOlderMessages = false,
+                        directHasNewerMessages = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun searchDirectMessages(query: String) {
+        val trimmed = query.trim()
+        val ownerId = currentAccountScope()
+        val convId = _uiState.value.activeDmConversationId
+        directSearchToken += 1L
+        val token = directSearchToken
+        activeDirectSearchQuery = trimmed
+        activeDirectSearchCursor = null
+        if (ownerId == null || convId == null || trimmed.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    directSearchResults = emptyList(),
+                    directSearchTotalMatches = 0,
+                    directSearchHasMore = false,
+                    directSearchLoading = false
+                )
+            }
+            return
+        }
+        _uiState.update { it.copy(directSearchLoading = true) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                localDb.searchMessages(
+                    ownerAccountId = ownerId,
+                    conversationId = convId,
+                    query = trimmed,
+                    limit = MessageHistoryPaginator.DEFAULT_SEARCH_PAGE_SIZE
+                )
+            }
+            if (currentAccountScope() != ownerId || directSearchToken != token || _uiState.value.activeDmConversationId != convId) {
+                return@launch
+            }
+            activeDirectSearchCursor = result.nextCursor
+            _uiState.update { current ->
+                if (current.activeDmConversationId != convId) {
+                    current
+                } else {
+                    current.copy(
+                        directSearchResults = result.messages,
+                        directSearchTotalMatches = result.totalMatches,
+                        directSearchHasMore = result.hasMore,
+                        directSearchLoading = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadMoreDirectSearchResults() {
+        val state = _uiState.value
+        val ownerId = currentAccountScope() ?: return
+        val convId = state.activeDmConversationId ?: return
+        val cursor = activeDirectSearchCursor ?: return
+        val query = activeDirectSearchQuery
+        if (query.isEmpty() || state.directSearchLoading || !state.directSearchHasMore) return
+
+        val token = directSearchToken
+        _uiState.update { it.copy(directSearchLoading = true) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                localDb.searchMessages(
+                    ownerAccountId = ownerId,
+                    conversationId = convId,
+                    query = query,
+                    limit = MessageHistoryPaginator.DEFAULT_SEARCH_PAGE_SIZE,
+                    beforeCursor = cursor
+                )
+            }
+            if (currentAccountScope() != ownerId || directSearchToken != token || _uiState.value.activeDmConversationId != convId) {
+                return@launch
+            }
+            activeDirectSearchCursor = result.nextCursor
+            _uiState.update { current ->
+                if (current.activeDmConversationId != convId) {
+                    current
+                } else {
+                    val existingIds = current.directSearchResults.mapTo(HashSet()) { it.id }
+                    val appended = result.messages.filter { it.id !in existingIds }
+                    current.copy(
+                        directSearchResults = current.directSearchResults + appended,
+                        directSearchTotalMatches = result.totalMatches,
+                        directSearchHasMore = result.hasMore,
+                        directSearchLoading = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun jumpToDirectMessage(messageId: String) {
+        if (messageId.isBlank()) return
+        val state = _uiState.value
+        val ownerId = currentAccountScope() ?: return
+        val convId = state.activeDmConversationId ?: return
+        if (state.activeDmMessages.any { it.id == messageId }) {
+            return
+        }
+        directLoadToken += 1L
+        val token = directLoadToken
+        _uiState.update { it.copy(directLoadingOlderMessages = false) }
+        viewModelScope.launch {
+            val around = withContext(Dispatchers.IO) {
+                localDb.getMessagesAround(
+                    ownerAccountId = ownerId,
+                    conversationId = convId,
+                    targetMessageId = messageId,
+                    beforeLimit = MessageHistoryPaginator.DEFAULT_AROUND_BEFORE,
+                    afterLimit = MessageHistoryPaginator.DEFAULT_AROUND_AFTER
+                )
+            }
+            if (!around.found) return@launch
+            if (currentAccountScope() != ownerId || directLoadToken != token || _uiState.value.activeDmConversationId != convId) {
+                return@launch
+            }
+            activeDirectOlderCursor = around.olderCursor
+            _uiState.update { current ->
+                if (current.activeDmConversationId != convId) {
+                    current
+                } else {
+                    current.copy(
+                        activeDmMessages = around.messages,
+                        directHasOlderMessages = around.hasOlder,
+                        directLoadingOlderMessages = false,
+                        directHasNewerMessages = around.hasNewer
+                    )
                 }
             }
         }
@@ -372,16 +885,29 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeDirectChat() {
         notifyDirectTyping(false)
-        _uiState.update { it.copy(activeDmConversationId = null, activeDmMessages = emptyList()) }
+        resetDirectHistoryState()
+        _uiState.update {
+            it.copy(
+                activeDmConversationId = null,
+                activeDmMessages = emptyList(),
+                directHasOlderMessages = false,
+                directLoadingOlderMessages = false,
+                directHasNewerMessages = false,
+                directSearchResults = emptyList(),
+                directSearchTotalMatches = 0,
+                directSearchHasMore = false,
+                directSearchLoading = false
+            )
+        }
         reloadConversations()
     }
 
     fun notifyDirectTyping(typing: Boolean, activity: PeerActivity = PeerActivity.TYPING) {
         val state = _uiState.value
         val convId = state.activeDmConversationId ?: return
-        val selfId = supabaseRepo.currentUserId ?: return
+        val selfId = currentAccountScope() ?: return
         val conv = state.conversations.firstOrNull { it.id == convId }
-        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: return
+        val peerUserId = conv?.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(convId) ?: return
         val now = System.currentTimeMillis()
         if (typing) {
             if (
@@ -417,11 +943,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val text = ScreenLinkProtocol.normalizeChatText(rawText)
         val state = _uiState.value
         val convId = state.activeDmConversationId ?: return false
-        val selfId = supabaseRepo.currentUserId ?: return false
+        val selfId = currentAccountScope() ?: return false
         if (text.isBlank()) return false
 
         val conv = state.conversations.firstOrNull { it.id == convId }
-        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: return false
+        val peerUserId = conv?.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(convId) ?: return false
         val friendProfile = state.friendsState.friends.firstOrNull { it.profile.id == peerUserId }?.profile
         val ownCloud = state.friendsState.ownProfile
         val senderName = ownCloud?.displayName?.ifBlank { state.profile.name } ?: state.profile.name
@@ -453,28 +979,62 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             avatar = friendProfile?.avatar ?: conv?.avatar ?: "orbit"
         )
 
-        // Optimistic local-first update
+        // Optimistic local-first update (if viewing an older historical window, keep it clean until DB reload snaps to latest)
+        val wasViewingOlderWindow = state.directHasNewerMessages
         _uiState.update { current ->
-            if (current.activeDmConversationId == convId) {
-                current.copy(activeDmMessages = current.activeDmMessages + message)
+            if (current.activeDmConversationId == convId && !wasViewingOlderWindow) {
+                current.copy(
+                    activeDmMessages = MessageHistoryPaginator.mergeLiveMessage(
+                        current = current.activeDmMessages,
+                        incoming = message,
+                        viewingOlderWindow = current.directHasNewerMessages
+                    )
+                )
             } else {
                 current
             }
         }
 
         viewModelScope.launch {
-            val (savedMsgs, savedConvs) = withContext(Dispatchers.IO) {
+            val (latestPage, savedConvs) = withContext(Dispatchers.IO) {
                 localDb.saveMessage(
+                    ownerAccountId = selfId,
                     conversationId = convId,
                     message = message,
                     incrementUnread = false,
                     conversationMeta = meta
                 )
-                localDb.getMessages(convId) to localDb.listConversations()
+                val reloadedPage = if (wasViewingOlderWindow) {
+                    localDb.getMessagesPage(selfId, convId, limit = MessageHistoryPaginator.DEFAULT_PAGE_SIZE)
+                } else {
+                    null
+                }
+                reloadedPage to localDb.listConversations(selfId)
+            }
+            if (currentAccountScope() != selfId) return@launch
+            if (latestPage != null && _uiState.value.activeDmConversationId == convId) {
+                activeDirectOlderCursor = latestPage.nextCursor
             }
             _uiState.update { current ->
                 if (current.activeDmConversationId == convId) {
-                    current.copy(activeDmMessages = savedMsgs, conversations = savedConvs)
+                    if (latestPage != null) {
+                        current.copy(
+                            activeDmMessages = latestPage.messages,
+                            directHasOlderMessages = latestPage.hasMore,
+                            directLoadingOlderMessages = false,
+                            directHasNewerMessages = false,
+                            conversations = savedConvs
+                        )
+                    } else {
+                        current.copy(
+                            activeDmMessages = MessageHistoryPaginator.mergeLiveMessage(
+                                current = current.activeDmMessages,
+                                incoming = message,
+                                viewingOlderWindow = current.directHasNewerMessages
+                            ),
+                            conversations = savedConvs
+                        )
+                    }
                 } else {
                     current.copy(conversations = savedConvs)
                 }
@@ -507,13 +1067,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             val deliveredLive = liveDeferred.await()
             val queuedE2ee = queueDeferred.await()
             if (!deliveredLive && !queuedE2ee) {
-                val updatedMsgs = withContext(Dispatchers.IO) {
-                    localDb.updateMessageDelivery(messageId, ChatDelivery.FAILED)
-                    localDb.getMessages(convId)
+                withContext(Dispatchers.IO) {
+                    localDb.updateMessageDelivery(selfId, messageId, ChatDelivery.FAILED)
                 }
+                if (currentAccountScope() != selfId) return@launch
                 _uiState.update { current ->
                     if (current.activeDmConversationId == convId) {
-                        current.copy(activeDmMessages = updatedMsgs)
+                        current.copy(
+                            activeDmMessages = current.activeDmMessages.map { msg ->
+                                if (msg.id == messageId) msg.copy(delivery = ChatDelivery.FAILED) else msg
+                            }
+                        )
                     } else {
                         current
                     }
@@ -526,9 +1090,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     fun sendDirectMedia(uri: Uri, caption: String = "", replyTo: ReplyPreview? = null) {
         val state = _uiState.value
         val convId = state.activeDmConversationId ?: return
-        val selfId = supabaseRepo.currentUserId ?: return
+        val selfId = currentAccountScope() ?: return
         val conv = state.conversations.firstOrNull { it.id == convId }
-        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: return
+        val peerUserId = conv?.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(convId) ?: return
         val friendProfile = state.friendsState.friends.firstOrNull { it.profile.id == peerUserId }?.profile
         val ownCloud = state.friendsState.ownProfile
         val senderName = ownCloud?.displayName?.ifBlank { state.profile.name } ?: state.profile.name
@@ -594,20 +1158,57 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 avatar = friendProfile?.avatar ?: conv?.avatar ?: "orbit"
             )
 
-            val (savedMsgs, savedConvs) = withContext(Dispatchers.IO) {
+            val wasViewingOlderWindow = _uiState.value.activeDmConversationId == convId && _uiState.value.directHasNewerMessages
+            val (latestPage, savedConvs) = withContext(Dispatchers.IO) {
                 localDb.saveMessage(
+                    ownerAccountId = selfId,
                     conversationId = convId,
                     message = message,
                     incrementUnread = false,
                     conversationMeta = meta
                 )
-                localDb.getMessages(convId) to localDb.listConversations()
+                val reloaded = if (wasViewingOlderWindow) {
+                    localDb.getMessagesPage(selfId, convId, limit = MessageHistoryPaginator.DEFAULT_PAGE_SIZE)
+                } else {
+                    null
+                }
+                reloaded to localDb.listConversations(selfId)
+            }
+            if (currentAccountScope() != selfId) return@launch
+            if (latestPage != null && _uiState.value.activeDmConversationId == convId) {
+                activeDirectOlderCursor = latestPage.nextCursor
             }
             _uiState.update { current ->
-                current.copy(
-                    conversations = savedConvs,
-                    activeDmMessages = if (current.activeDmConversationId == convId) savedMsgs else current.activeDmMessages
-                )
+                if (current.activeDmConversationId == convId) {
+                    if (latestPage != null) {
+                        current.copy(
+                            conversations = savedConvs,
+                            activeDmMessages = latestPage.messages,
+                            directHasOlderMessages = latestPage.hasMore,
+                            directLoadingOlderMessages = false,
+                            directHasNewerMessages = false
+                        )
+                    } else {
+                        current.copy(
+                            conversations = savedConvs,
+                            activeDmMessages = MessageHistoryPaginator.mergeLiveMessage(
+                                current = current.activeDmMessages,
+                                incoming = message,
+                                viewingOlderWindow = current.directHasNewerMessages
+                            )
+                        )
+                    }
+                } else {
+                    current.copy(conversations = savedConvs)
+                }
+            }
+
+            val relayResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val enc = E2eeCrypto.encryptMediaBytes(mediaId, prepared.bytes)
+                    val path = supabaseRepo.uploadEncryptedMediaRelay(peerUserId, mediaId, enc.encryptedBytes)
+                    if (path != null) Triple(path, enc.relayKeyB64, enc.relayIvB64) else null
+                }.getOrNull()
             }
 
             val outgoingDm = IncomingDirectMessage(
@@ -634,7 +1235,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     height = prepared.height,
                     durationMs = prepared.durationMs,
                     totalChunks = totalChunks,
-                    thumbBase64 = prepared.thumbBase64
+                    thumbBase64 = prepared.thumbBase64,
+                    relayPath = relayResult?.first,
+                    relayKeyB64 = relayResult?.second,
+                    relayIvB64 = relayResult?.third
                 )
             )
             val dmPayload = RealtimeDmClient.buildDmPayload(peerUserId, outgoingDm)
@@ -667,12 +1271,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { file.delete() }
             return
         }
-        val selfId = supabaseRepo.currentUserId ?: run {
+        val selfId = currentAccountScope() ?: run {
             runCatching { file.delete() }
             return
         }
         val conv = state.conversations.firstOrNull { it.id == convId }
-        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: run {
+        val peerUserId = conv?.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(convId) ?: run {
             runCatching { file.delete() }
             return
         }
@@ -715,19 +1319,19 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     val messageId = "$selfId-$now-${ScreenLinkProtocol.randomBase64Url(4)}"
                     val mediaId = "a-$now-${ScreenLinkProtocol.randomBase64Url(6)}"
                     val savedFile = localDb.saveMediaBytes(mediaId, bytes, "audio/mp4")
-                    Triple(messageId, mediaId, Pair(now, savedFile to bytes.size))
+                    Triple(messageId, mediaId, Triple(now, savedFile, bytes))
                 }.also {
                     runCatching { file.delete() }
                 }
             }
-            val (messageId, mediaId, pair) = savedResult.getOrElse { err ->
+            val (messageId, mediaId, audioMeta) = savedResult.getOrElse { err ->
                 _uiState.update {
                     it.copy(errorMessage = err.message ?: "Não foi possível salvar o áudio.")
                 }
                 return@launch
             }
-            val (now, fileAndSize) = pair
-            val (savedFile, byteCount) = fileAndSize
+            val (now, savedFile, audioBytes) = audioMeta
+            val byteCount = audioBytes.size
             val safeDurationMs = durationMs.coerceIn(0L, MAX_AUDIO_DURATION_MS)
             val totalChunks = max(1, (byteCount + RealtimeDmClient.MEDIA_CHUNK_BYTES - 1) / RealtimeDmClient.MEDIA_CHUNK_BYTES)
 
@@ -763,20 +1367,57 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 avatar = friendProfile?.avatar ?: conv?.avatar ?: "orbit"
             )
 
-            val (savedMsgs, savedConvs) = withContext(Dispatchers.IO) {
+            val wasViewingOlderWindow = _uiState.value.activeDmConversationId == convId && _uiState.value.directHasNewerMessages
+            val (latestPage, savedConvs) = withContext(Dispatchers.IO) {
                 localDb.saveMessage(
+                    ownerAccountId = selfId,
                     conversationId = convId,
                     message = message,
                     incrementUnread = false,
                     conversationMeta = meta
                 )
-                localDb.getMessages(convId) to localDb.listConversations()
+                val reloaded = if (wasViewingOlderWindow) {
+                    localDb.getMessagesPage(selfId, convId, limit = MessageHistoryPaginator.DEFAULT_PAGE_SIZE)
+                } else {
+                    null
+                }
+                reloaded to localDb.listConversations(selfId)
+            }
+            if (currentAccountScope() != selfId) return@launch
+            if (latestPage != null && _uiState.value.activeDmConversationId == convId) {
+                activeDirectOlderCursor = latestPage.nextCursor
             }
             _uiState.update { current ->
-                current.copy(
-                    conversations = savedConvs,
-                    activeDmMessages = if (current.activeDmConversationId == convId) savedMsgs else current.activeDmMessages
-                )
+                if (current.activeDmConversationId == convId) {
+                    if (latestPage != null) {
+                        current.copy(
+                            conversations = savedConvs,
+                            activeDmMessages = latestPage.messages,
+                            directHasOlderMessages = latestPage.hasMore,
+                            directLoadingOlderMessages = false,
+                            directHasNewerMessages = false
+                        )
+                    } else {
+                        current.copy(
+                            conversations = savedConvs,
+                            activeDmMessages = MessageHistoryPaginator.mergeLiveMessage(
+                                current = current.activeDmMessages,
+                                incoming = message,
+                                viewingOlderWindow = current.directHasNewerMessages
+                            )
+                        )
+                    }
+                } else {
+                    current.copy(conversations = savedConvs)
+                }
+            }
+
+            val relayResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val enc = E2eeCrypto.encryptMediaBytes(mediaId, audioBytes)
+                    val path = supabaseRepo.uploadEncryptedMediaRelay(peerUserId, mediaId, enc.encryptedBytes)
+                    if (path != null) Triple(path, enc.relayKeyB64, enc.relayIvB64) else null
+                }.getOrNull()
             }
 
             val outgoingDm = IncomingDirectMessage(
@@ -799,7 +1440,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     height = 0,
                     durationMs = safeDurationMs,
                     totalChunks = totalChunks,
-                    thumbBase64 = null
+                    thumbBase64 = null,
+                    relayPath = relayResult?.first,
+                    relayKeyB64 = relayResult?.second,
+                    relayIvB64 = relayResult?.third
                 )
             )
             val dmPayload = RealtimeDmClient.buildDmPayload(peerUserId, outgoingDm)
@@ -831,15 +1475,18 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         messageId: String,
         delivery: ChatDelivery
     ) {
-        val updatedMsgs = withContext(Dispatchers.IO) {
-            localDb.updateMessageDelivery(messageId, delivery)
-            if (_uiState.value.activeDmConversationId == convId) localDb.getMessages(convId) else null
+        val ownerId = currentAccountScope() ?: return
+        withContext(Dispatchers.IO) {
+            localDb.updateMessageDelivery(ownerId, messageId, delivery)
         }
+        if (currentAccountScope() != ownerId) return
         _uiState.update { current ->
             current.copy(
                 mediaTransferProgress = current.mediaTransferProgress - messageId,
-                activeDmMessages = if (updatedMsgs != null && current.activeDmConversationId == convId) {
-                    updatedMsgs
+                activeDmMessages = if (current.activeDmConversationId == convId) {
+                    current.activeDmMessages.map { msg ->
+                        if (msg.id == messageId) msg.copy(delivery = delivery) else msg
+                    }
                 } else {
                     current.activeDmMessages
                 }
@@ -891,25 +1538,105 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun requestMissingMedia(messageId: String, mediaId: String, peerUserId: String) {
-        val selfId = supabaseRepo.currentUserId ?: return
+        val selfId = currentAccountScope() ?: return
         if (messageId.isBlank() || mediaId.isBlank() || peerUserId.isBlank()) return
-        val convId = LocalMessageDatabase.dmConversationId(peerUserId)
+        val convId = AccountScopePolicy.scopedConversationId(selfId, peerUserId)
         mediaRequestConversationIds[messageId] = convId
         viewModelScope.launch {
-            val updatedMsgs = withContext(Dispatchers.IO) {
-                localDb.updateMessageMediaStatus(messageId, MediaStatus.TRANSFERRING)
-                if (_uiState.value.activeDmConversationId == convId) localDb.getMessages(convId) else null
+            val targetMessage = _uiState.value.activeDmMessages.firstOrNull { it.id == messageId }
+                ?: withContext(Dispatchers.IO) { localDb.getMessageById(selfId, messageId) }
+            withContext(Dispatchers.IO) {
+                localDb.updateMessageMediaStatus(selfId, messageId, MediaStatus.TRANSFERRING)
             }
+            if (currentAccountScope() != selfId) return@launch
             _uiState.update { state ->
                 state.copy(
-                    activeDmMessages = if (updatedMsgs != null && state.activeDmConversationId == convId) {
-                        updatedMsgs
+                    activeDmMessages = if (state.activeDmConversationId == convId) {
+                        state.activeDmMessages.map { msg ->
+                            if (msg.id == messageId && msg.media != null) {
+                                msg.copy(media = msg.media.copy(status = MediaStatus.TRANSFERRING))
+                            } else {
+                                msg
+                            }
+                        }
                     } else {
                         state.activeDmMessages
                     },
-                    mediaTransferProgress = state.mediaTransferProgress + (messageId to 0.02f)
+                    mediaTransferProgress = state.mediaTransferProgress + (messageId to 0.05f)
                 )
             }
+
+            val media = targetMessage?.media
+            val hasRelay = media != null &&
+                media.relayPath.isNotBlank() &&
+                media.relayKeyB64.isNotBlank() &&
+                media.relayIvB64.isNotBlank()
+            if (hasRelay) {
+                val relayPath = media.relayPath
+                val encryptedBytes = supabaseRepo.downloadEncryptedMediaRelay(relayPath) { p ->
+                    val scaled = (0.05f + p * 0.85f).coerceIn(0.05f, 0.92f)
+                    _uiState.update { s ->
+                        s.copy(mediaTransferProgress = s.mediaTransferProgress + (messageId to scaled))
+                    }
+                }
+                if (encryptedBytes != null) {
+                    val plainBytes = withContext(Dispatchers.IO) {
+                        E2eeCrypto.decryptMediaBytes(mediaId, encryptedBytes, media.relayKeyB64, media.relayIvB64)
+                    }
+                    if (plainBytes != null) {
+                        val (savedFile, refreshedConvs) = withContext(Dispatchers.IO) {
+                            val file = localDb.saveMediaBytes(mediaId, plainBytes, media.mime)
+                            localDb.updateMessageMedia(selfId, messageId, file.absolutePath, MediaStatus.READY, plainBytes.size.toLong())
+                            file to localDb.listConversations(selfId)
+                        }
+                        if (currentAccountScope() != selfId) return@launch
+                        // Immediately hard-delete encrypted blob from Supabase Storage relay
+                        viewModelScope.launch(Dispatchers.IO) {
+                            supabaseRepo.deleteEncryptedMediaRelay(relayPath)
+                        }
+                        mediaRequestTimeoutJobs.remove(messageId)?.cancel()
+                        mediaRequestConversationIds.remove(messageId)
+                        _uiState.update { state ->
+                            state.copy(
+                                conversations = refreshedConvs,
+                                activeDmMessages = if (state.activeDmConversationId == convId) {
+                                    state.activeDmMessages.map { msg ->
+                                        if (msg.id == messageId && msg.media != null) {
+                                            msg.copy(
+                                                media = msg.media.copy(
+                                                    localPath = savedFile.absolutePath,
+                                                    status = MediaStatus.READY,
+                                                    size = plainBytes.size.toLong(),
+                                                    relayPath = "",
+                                                    relayKeyB64 = "",
+                                                    relayIvB64 = ""
+                                                )
+                                            )
+                                        } else {
+                                            msg
+                                        }
+                                    }
+                                } else {
+                                    state.activeDmMessages
+                                },
+                                mediaTransferProgress = state.mediaTransferProgress - messageId
+                            )
+                        }
+                        viewModelScope.launch(Dispatchers.IO) {
+                            val token = supabaseRepo.currentAccessToken()
+                            dmClient.sendAck(
+                                recipientId = peerUserId,
+                                messageId = messageId,
+                                senderId = selfId,
+                                accessToken = token
+                            )
+                        }
+                        return@launch
+                    }
+                }
+            }
+
+            // Fallback to live P2P/Broadcast chunk request when relay is absent/expired
             scheduleMediaRequestTimeout(messageId, convId)
             val token = supabaseRepo.currentAccessToken()
             val sent = dmClient.sendMediaRequest(
@@ -936,18 +1663,26 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun revertTimedOutMediaRequest(messageId: String, convId: String) {
         mediaRequestTimeoutJobs.remove(messageId)?.cancel()
         mediaRequestConversationIds.remove(messageId)
-        val result = withContext(Dispatchers.IO) {
-            val existing = localDb.getMessages(convId).firstOrNull { it.id == messageId }
+        val ownerId = currentAccountScope() ?: return
+        val reverted = withContext(Dispatchers.IO) {
+            val existing = localDb.getMessageById(ownerId, messageId)
             if (existing?.media?.status == MediaStatus.READY) {
-                return@withContext null
+                return@withContext false
             }
-            localDb.updateMessageMediaStatus(messageId, MediaStatus.MISSING)
-            if (_uiState.value.activeDmConversationId == convId) localDb.getMessages(convId) else emptyList()
-        } ?: return
+            localDb.updateMessageMediaStatus(ownerId, messageId, MediaStatus.MISSING)
+            true
+        }
+        if (!reverted || currentAccountScope() != ownerId) return
         _uiState.update { state ->
             state.copy(
-                activeDmMessages = if (state.activeDmConversationId == convId && result.isNotEmpty()) {
-                    result
+                activeDmMessages = if (state.activeDmConversationId == convId) {
+                    state.activeDmMessages.map { msg ->
+                        if (msg.id == messageId && msg.media != null) {
+                            msg.copy(media = msg.media.copy(status = MediaStatus.MISSING))
+                        } else {
+                            msg
+                        }
+                    }
                 } else {
                     state.activeDmMessages
                 },
@@ -958,15 +1693,16 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleDirectReaction(messageId: String, emoji: String) {
-        val selfId = supabaseRepo.currentUserId ?: return
+        val selfId = currentAccountScope() ?: return
         val state = _uiState.value
         val convId = state.activeDmConversationId ?: return
         val conv = state.conversations.firstOrNull { it.id == convId }
-        val peerUserId = conv?.peerUserId ?: convId.removePrefix("dm:").takeIf { it.isNotBlank() } ?: return
+        val peerUserId = conv?.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(convId) ?: return
         viewModelScope.launch {
             val newReactions = withContext(Dispatchers.IO) {
-                localDb.toggleReaction(messageId, emoji, selfId)
+                localDb.toggleReaction(selfId, messageId, emoji, selfId)
             }
+            if (currentAccountScope() != selfId) return@launch
             _uiState.update { current ->
                 if (current.activeDmConversationId == convId) {
                     current.copy(
@@ -1002,17 +1738,32 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteDirectMessage(messageId: String) {
+        val ownerId = currentAccountScope() ?: return
         viewModelScope.launch {
-            val (convId, msgs, convs) = withContext(Dispatchers.IO) {
-                val affected = localDb.deleteMessage(messageId)
-                val activeId = _uiState.value.activeDmConversationId
-                val updatedMsgs = if (activeId != null && activeId == affected) localDb.getMessages(activeId) else null
-                Triple(affected, updatedMsgs, localDb.listConversations())
+            val (convId, convs) = withContext(Dispatchers.IO) {
+                val affected = localDb.deleteMessage(ownerId, messageId)
+                affected to localDb.listConversations(ownerId)
             }
+            if (currentAccountScope() != ownerId) return@launch
             _uiState.update { state ->
+                val removedFromSearch = state.directSearchResults.any { it.id == messageId }
                 state.copy(
                     conversations = convs,
-                    activeDmMessages = if (msgs != null && state.activeDmConversationId == convId) msgs else state.activeDmMessages,
+                    activeDmMessages = if (state.activeDmConversationId == convId) {
+                        state.activeDmMessages.filterNot { it.id == messageId }
+                    } else {
+                        state.activeDmMessages
+                    },
+                    directSearchResults = if (removedFromSearch) {
+                        state.directSearchResults.filterNot { it.id == messageId }
+                    } else {
+                        state.directSearchResults
+                    },
+                    directSearchTotalMatches = if (removedFromSearch) {
+                        (state.directSearchTotalMatches - 1).coerceAtLeast(0)
+                    } else {
+                        state.directSearchTotalMatches
+                    },
                     mediaTransferProgress = state.mediaTransferProgress - messageId
                 )
             }
@@ -1026,13 +1777,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun persistIncomingDm(dm: IncomingDirectMessage) {
-        val selfId = supabaseRepo.currentUserId ?: return
+        val selfId = currentAccountScope() ?: return
         if (dm.senderId.isBlank() || dm.senderId == selfId) return
         val normalizedText = ScreenLinkProtocol.normalizeChatText(dm.text)
         val dmMedia = dm.media
         if (normalizedText.isBlank() && dmMedia == null) return
 
-        val convId = LocalMessageDatabase.dmConversationId(dm.senderId)
+        val convId = AccountScopePolicy.scopedConversationId(selfId, dm.senderId)
         val isOpen = _uiState.value.activeDmConversationId == convId
         val attachment = dmMedia?.let { m ->
             MediaAttachment(
@@ -1051,7 +1802,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 durationMs = m.durationMs,
                 thumbBase64 = m.thumbBase64,
                 status = MediaStatus.MISSING,
-                totalChunks = m.totalChunks
+                totalChunks = m.totalChunks,
+                relayPath = m.relayPath.orEmpty(),
+                relayKeyB64 = m.relayKeyB64.orEmpty(),
+                relayIvB64 = m.relayIvB64.orEmpty()
             )
         }
         val replyTo = dm.replyTo?.let { r ->
@@ -1089,25 +1843,36 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         // Clear typing indicator for sender since they sent a message
         typingClearJobs.remove(dm.senderId)?.cancel()
 
-        val (inserted, msgs, convs) = withContext(Dispatchers.IO) {
+        val (inserted, convs) = withContext(Dispatchers.IO) {
             val wasInserted = localDb.saveMessage(
+                ownerAccountId = selfId,
                 conversationId = convId,
                 message = message,
                 incrementUnread = !isOpen,
                 conversationMeta = meta
             )
             if (isOpen) {
-                localDb.markConversationRead(convId)
+                localDb.markConversationRead(selfId, convId)
             }
-            val loadedMsgs = if (isOpen) localDb.getMessages(convId) else emptyList()
-            Triple(wasInserted, loadedMsgs, localDb.listConversations())
+            wasInserted to localDb.listConversations(selfId)
         }
+        if (currentAccountScope() != selfId) return
         withContext(Dispatchers.Main) {
             _uiState.update { state ->
+                val isViewingConv = state.activeDmConversationId == convId
+                val updatedMessages = if (isViewingConv) {
+                    MessageHistoryPaginator.mergeLiveMessage(
+                        current = state.activeDmMessages,
+                        incoming = message,
+                        viewingOlderWindow = state.directHasNewerMessages
+                    )
+                } else {
+                    state.activeDmMessages
+                }
                 state.copy(
                     peerActivities = state.peerActivities - dm.senderId,
                     conversations = convs,
-                    activeDmMessages = if (state.activeDmConversationId == convId) msgs else state.activeDmMessages
+                    activeDmMessages = updatedMessages
                 )
             }
             if (inserted && convId !in _uiState.value.mutedConversationIds) {
@@ -1146,7 +1911,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val trackedMessageId = meta?.messageId ?: buffer.messageId
         val convId = meta?.conversationId
             ?: mediaRequestConversationIds[trackedMessageId]
-            ?: LocalMessageDatabase.dmConversationId(chunk.senderId)
+            ?: currentAccountScope()?.let { AccountScopePolicy.scopedConversationId(it, chunk.senderId) }
+            ?: return
         if (buffer.chunks.size < buffer.total) {
             scheduleMediaRequestTimeout(trackedMessageId, convId)
         }
@@ -1169,7 +1935,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             if (buffer.assembling) return
             buffer.assembling = true
         }
-        val selfId = supabaseRepo.currentUserId ?: return
+        val selfId = currentAccountScope() ?: return
         val out = ByteArrayOutputStream()
         for (i in 0 until expectedTotal) {
             val part = buffer.chunks[i]
@@ -1182,23 +1948,30 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val assembled = out.toByteArray()
         val mime = meta?.mime ?: "application/octet-stream"
         val file = localDb.saveMediaBytes(mediaId, assembled, mime)
-        localDb.updateMessageMedia(messageId, file.absolutePath, MediaStatus.READY, assembled.size.toLong())
+        localDb.updateMessageMedia(selfId, messageId, file.absolutePath, MediaStatus.READY, assembled.size.toLong())
 
         incomingMediaBuffers.remove(mediaId)
         mediaMetaById.remove(mediaId)
         mediaRequestTimeoutJobs.remove(messageId)?.cancel()
         mediaRequestConversationIds.remove(messageId)
 
-        val convId = meta?.conversationId ?: LocalMessageDatabase.dmConversationId(senderId)
-        val refreshedMsgs = if (_uiState.value.activeDmConversationId == convId) localDb.getMessages(convId) else null
-        val refreshedConvs = localDb.listConversations()
+        val convId = meta?.conversationId ?: AccountScopePolicy.scopedConversationId(selfId, senderId)
+        val refreshedMsg = if (_uiState.value.activeDmConversationId == convId) {
+            localDb.getMessageById(selfId, messageId)
+        } else {
+            null
+        }
+        val refreshedConvs = localDb.listConversations(selfId)
+        if (currentAccountScope() != selfId) return
 
         withContext(Dispatchers.Main) {
             _uiState.update { state ->
                 state.copy(
                     conversations = refreshedConvs,
-                    activeDmMessages = if (refreshedMsgs != null && state.activeDmConversationId == convId) {
-                        refreshedMsgs
+                    activeDmMessages = if (refreshedMsg != null && state.activeDmConversationId == convId) {
+                        state.activeDmMessages.map { msg ->
+                            if (msg.id == messageId) refreshedMsg else msg
+                        }
                     } else {
                         state.activeDmMessages
                     },
@@ -1209,9 +1982,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun handleIncomingMediaReq(req: DirectMediaRequest) {
-        val selfId = supabaseRepo.currentUserId ?: return
+        val selfId = currentAccountScope() ?: return
         if (req.senderId == selfId || req.senderId.isBlank()) return
-        val file = localDb.findLocalMediaFileByMediaId(req.mediaId) ?: return
+        val file = localDb.findLocalMediaFileByMediaId(selfId, req.mediaId) ?: return
         val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
         streamMediaChunks(
             recipientId = req.senderId,
@@ -1229,11 +2002,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun persistIncomingReaction(event: DirectReactionEvent) {
-        val selfId = supabaseRepo.currentUserId ?: return
+        val selfId = currentAccountScope() ?: return
         if (event.senderId == selfId) return
         val newReactions = withContext(Dispatchers.IO) {
-            localDb.toggleReaction(event.messageId, event.emoji, event.senderId)
+            localDb.toggleReaction(selfId, event.messageId, event.emoji, event.senderId)
         }
+        if (currentAccountScope() != selfId) return
         withContext(Dispatchers.Main) {
             _uiState.update { state ->
                 if (state.activeDmMessages.any { it.id == event.messageId }) {
@@ -1283,7 +2057,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun persistIncomingAvatar(update: DirectAvatarUpdate) {
-        val selfId = supabaseRepo.currentUserId ?: return
+        val selfId = currentAccountScope() ?: return
         if (update.senderId.isBlank() || update.senderId == selfId) return
         val normalized = ScreenLinkProtocol.normalizeAvatar(update.avatar)
         if (normalized.startsWith("data:image/", ignoreCase = true)) {
@@ -1291,11 +2065,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             localPeerAvatars.remove(update.senderId)
         }
-        val convId = LocalMessageDatabase.dmConversationId(update.senderId)
+        val convId = AccountScopePolicy.scopedConversationId(selfId, update.senderId)
         val convs = withContext(Dispatchers.IO) {
-            localDb.updateConversationAvatar(convId, normalized)
-            localDb.listConversations()
+            localDb.updateConversationAvatar(selfId, convId, normalized)
+            localDb.listConversations(selfId)
         }
+        if (currentAccountScope() != selfId) return
         withContext(Dispatchers.Main) {
             _uiState.update { state ->
                 state.copy(
@@ -1629,14 +2404,22 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun handleDmAck(ack: DirectMessageAck) {
+        val ownerId = currentAccountScope() ?: return
         viewModelScope.launch {
-            val activeId = _uiState.value.activeDmConversationId
-            val updatedMsgs = withContext(Dispatchers.IO) {
-                localDb.updateMessageDelivery(ack.messageId, ChatDelivery.DELIVERED)
-                if (activeId != null) localDb.getMessages(activeId) else null
+            withContext(Dispatchers.IO) {
+                localDb.updateMessageDelivery(ownerId, ack.messageId, ChatDelivery.DELIVERED)
             }
-            if (updatedMsgs != null && _uiState.value.activeDmConversationId == activeId) {
-                _uiState.update { it.copy(activeDmMessages = updatedMsgs) }
+            if (currentAccountScope() != ownerId) return@launch
+            _uiState.update { state ->
+                if (state.activeDmMessages.any { it.id == ack.messageId }) {
+                    state.copy(
+                        activeDmMessages = state.activeDmMessages.map { msg ->
+                            if (msg.id == ack.messageId) msg.copy(delivery = ChatDelivery.DELIVERED) else msg
+                        }
+                    )
+                } else {
+                    state
+                }
             }
         }
     }
@@ -1652,19 +2435,32 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearDirectConversation(conversationId: String) {
+        val ownerId = currentAccountScope() ?: return
         viewModelScope.launch {
             val shouldRefreshStats = _uiState.value.settingsOpen
             val (convs, stats) = withContext(Dispatchers.IO) {
-                localDb.clearConversation(conversationId)
-                val updatedConvs = localDb.listConversations()
-                val updatedStats = if (shouldRefreshStats) localDb.getStorageStats() else null
+                localDb.clearConversation(ownerId, conversationId)
+                val updatedConvs = localDb.listConversations(ownerId)
+                val updatedStats = if (shouldRefreshStats) localDb.getStorageStats(ownerId) else null
                 updatedConvs to updatedStats
             }
+            if (currentAccountScope() != ownerId) return@launch
+            if (_uiState.value.activeDmConversationId == conversationId) {
+                resetDirectHistoryState()
+            }
             _uiState.update { state ->
+                val clearedActive = state.activeDmConversationId == conversationId
                 state.copy(
                     conversations = convs,
                     storageStats = stats ?: state.storageStats,
-                    activeDmMessages = if (state.activeDmConversationId == conversationId) emptyList() else state.activeDmMessages
+                    activeDmMessages = if (clearedActive) emptyList() else state.activeDmMessages,
+                    directHasOlderMessages = if (clearedActive) false else state.directHasOlderMessages,
+                    directLoadingOlderMessages = if (clearedActive) false else state.directLoadingOlderMessages,
+                    directHasNewerMessages = if (clearedActive) false else state.directHasNewerMessages,
+                    directSearchResults = if (clearedActive) emptyList() else state.directSearchResults,
+                    directSearchTotalMatches = if (clearedActive) 0 else state.directSearchTotalMatches,
+                    directSearchHasMore = if (clearedActive) false else state.directSearchHasMore,
+                    directSearchLoading = if (clearedActive) false else state.directSearchLoading
                 )
             }
             if (shouldRefreshStats) {
@@ -1683,8 +2479,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshStorageStats() {
+        val ownerId = currentAccountScope().orEmpty()
         viewModelScope.launch {
-            val stats = withContext(Dispatchers.IO) { localDb.getStorageStats() }
+            val stats = withContext(Dispatchers.IO) { localDb.getStorageStats(ownerId) }
+            if (currentAccountScope().orEmpty() != ownerId) return@launch
             _uiState.update { it.copy(storageStats = stats) }
         }
     }
@@ -1700,21 +2498,28 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearConversationMedia(conversationId: String) {
+        val ownerId = currentAccountScope() ?: return
         viewModelScope.launch {
-            val activeId = _uiState.value.activeDmConversationId
-            val (result, convs, activeMsgs, stats) = withContext(Dispatchers.IO) {
-                val pair = localDb.clearConversationMedia(conversationId)
-                val updatedConvs = localDb.listConversations()
-                val updatedMsgs = if (activeId == conversationId) localDb.getMessages(conversationId) else null
-                val updatedStats = localDb.getStorageStats()
-                Quad(pair, updatedConvs, updatedMsgs, updatedStats)
+            val (result, convs, stats) = withContext(Dispatchers.IO) {
+                val pair = localDb.clearConversationMedia(ownerId, conversationId)
+                val updatedConvs = localDb.listConversations(ownerId)
+                val updatedStats = localDb.getStorageStats(ownerId)
+                Triple(pair, updatedConvs, updatedStats)
             }
+            if (currentAccountScope() != ownerId) return@launch
             _uiState.update { state ->
                 state.copy(
                     conversations = convs,
                     storageStats = stats,
-                    activeDmMessages = if (activeMsgs != null && state.activeDmConversationId == conversationId) {
-                        activeMsgs
+                    activeDmMessages = if (state.activeDmConversationId == conversationId) {
+                        state.activeDmMessages.map { msg ->
+                            val media = msg.media
+                            if (media != null) {
+                                msg.copy(media = media.copy(localPath = null, status = MediaStatus.MISSING, size = 0L))
+                            } else {
+                                msg
+                            }
+                        }
                     } else {
                         state.activeDmMessages
                     }
@@ -1732,23 +2537,26 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearAllLocalMedia() {
+        val ownerId = currentAccountScope() ?: return
         viewModelScope.launch {
-            val activeId = _uiState.value.activeDmConversationId
-            val (result, convs, activeMsgs, stats) = withContext(Dispatchers.IO) {
-                val pair = localDb.clearAllMedia()
-                val updatedConvs = localDb.listConversations()
-                val updatedMsgs = if (activeId != null) localDb.getMessages(activeId) else null
-                val updatedStats = localDb.getStorageStats()
-                Quad(pair, updatedConvs, updatedMsgs, updatedStats)
+            val (result, convs, stats) = withContext(Dispatchers.IO) {
+                val pair = localDb.clearAllMedia(ownerId)
+                val updatedConvs = localDb.listConversations(ownerId)
+                val updatedStats = localDb.getStorageStats(ownerId)
+                Triple(pair, updatedConvs, updatedStats)
             }
+            if (currentAccountScope() != ownerId) return@launch
             _uiState.update { state ->
                 state.copy(
                     conversations = convs,
                     storageStats = stats,
-                    activeDmMessages = if (activeMsgs != null && state.activeDmConversationId == activeId) {
-                        activeMsgs
-                    } else {
-                        state.activeDmMessages
+                    activeDmMessages = state.activeDmMessages.map { msg ->
+                        val media = msg.media
+                        if (media != null) {
+                            msg.copy(media = media.copy(localPath = null, status = MediaStatus.MISSING, size = 0L))
+                        } else {
+                            msg
+                        }
                     }
                 )
             }
@@ -1764,38 +2572,52 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearAllLocalData() {
+        val ownerId = currentAccountScope() ?: return
         viewModelScope.launch {
             incomingMediaBuffers.clear()
             mediaMetaById.clear()
             mediaRequestTimeoutJobs.values.forEach { it.cancel() }
             mediaRequestTimeoutJobs.clear()
             mediaRequestConversationIds.clear()
-            seenChatIds.clear()
+            roomChatTimeoutJobs.values.forEach { it.cancel() }
+            roomChatTimeoutJobs.clear()
+            roomChatTracker.clear()
             val (convs, stats) = withContext(Dispatchers.IO) {
-                localDb.clearAllLocalData()
-                localDb.listConversations() to localDb.getStorageStats()
+                localDb.clearAllLocalData(ownerId)
+                localDb.listConversations(ownerId) to localDb.getStorageStats(ownerId)
             }
+            if (currentAccountScope() != ownerId) return@launch
+            resetDirectHistoryState()
             _uiState.update { state ->
                 state.copy(
                     conversations = convs,
                     storageStats = stats,
                     activeDmConversationId = null,
                     activeDmMessages = emptyList(),
+                    directHasOlderMessages = false,
+                    directLoadingOlderMessages = false,
+                    directHasNewerMessages = false,
+                    directSearchResults = emptyList(),
+                    directSearchTotalMatches = 0,
+                    directSearchHasMore = false,
+                    directSearchLoading = false,
                     mediaTransferProgress = emptyMap()
                 )
             }
-            showStatusNotice("Todos os dados locais foram apagados.")
+            showStatusNotice("Todos os dados locais desta conta foram apagados.")
         }
     }
 
     fun vacuumLocalDatabase() {
+        val ownerId = currentAccountScope().orEmpty()
         viewModelScope.launch {
             val (freed, stats) = withContext(Dispatchers.IO) {
-                val beforeBytes = localDb.getStorageStats().dbBytes
+                val beforeBytes = localDb.getStorageStats(ownerId).dbBytes
                 localDb.vacuumDatabase()
-                val afterStats = localDb.getStorageStats()
+                val afterStats = localDb.getStorageStats(ownerId)
                 (beforeBytes - afterStats.dbBytes).coerceAtLeast(0L) to afterStats
             }
+            if (currentAccountScope().orEmpty() != ownerId) return@launch
             _uiState.update { it.copy(storageStats = stats) }
             val notice = if (freed > 0L) {
                 "Banco compactado (${formatStorageBytes(freed)} liberados)"
@@ -1813,8 +2635,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun exportMediaToPublicFolder(): Int {
+        val ownerId = currentAccountScope() ?: return 0
         val (exported, skipped, total) = withContext(Dispatchers.IO) {
-            val files = localDb.listLocalMediaFiles()
+            val files = localDb.listLocalMediaFiles(ownerId)
             if (files.isEmpty()) return@withContext Triple(0, 0, 0)
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 return@withContext Triple(0, 0, -1)
@@ -2027,7 +2850,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun bootstrapSignedInSocial() {
-        supabaseRepo.currentUserId?.let { dmClient.connect(it) }
+        val initialUserId = supabaseRepo.currentUserId?.trim()?.takeIf { it.isNotBlank() }
+        if (AccountScopePolicy.shouldResetAccountSession(lastActiveAccountScope, initialUserId)) {
+            resetAccountScopedUiState(initialUserId)
+        }
+        initialUserId?.let { dmClient.connect(it) }
+        reloadConversations()
         viewModelScope.launch {
             val local = _uiState.value.profile
             val cloud = supabaseRepo.ensureOwnProfile(
@@ -2036,6 +2864,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 statusText = local.status
             )
             if (cloud != null) {
+                if (AccountScopePolicy.shouldResetAccountSession(lastActiveAccountScope, cloud.id)) {
+                    resetAccountScopedUiState(cloud.id)
+                    reloadConversations()
+                }
                 dmClient.connect(cloud.id)
                 val resolvedAvatar = if (local.avatar.startsWith("data:image/", ignoreCase = true)) {
                     local.avatar
@@ -2085,7 +2917,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun refreshFriendsNow() {
+        val ownerId = currentAccountScope() ?: return
         val snap = supabaseRepo.fetchFriendsSnapshot() ?: return
+        if (currentAccountScope() != ownerId) return
         for (inv in snap.incomingInvites) {
             if (seenIncomingInviteIds.add(inv.id)) {
                 playCue(CallSoundCue.PARTICIPANT_JOINED)
@@ -2094,7 +2928,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val syncedConversations = withContext(Dispatchers.IO) {
             for (friend in snap.friends) {
                 localDb.upsertConversation(
-                    id = LocalMessageDatabase.dmConversationId(friend.profile.id),
+                    ownerAccountId = ownerId,
+                    id = AccountScopePolicy.scopedConversationId(ownerId, friend.profile.id),
                     kind = "dm",
                     peerUserId = friend.profile.id,
                     title = friend.profile.displayName,
@@ -2102,8 +2937,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     avatar = friend.profile.avatar
                 )
             }
-            localDb.listConversations()
+            localDb.listConversations(ownerId)
         }
+        if (currentAccountScope() != ownerId) return
         for (conv in syncedConversations) {
             val peerId = conv.peerUserId ?: continue
             if (conv.avatar.startsWith("data:image/", ignoreCase = true)) {
@@ -2220,22 +3056,28 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         friendsPollingJob?.cancel()
         friendsPollingJob = null
         dmClient.disconnect()
-        seenIncomingInviteIds.clear()
-        pendingFriendInviteIds.clear()
-        localPeerAvatars.clear()
-        avatarBroadcastedToPeers.clear()
-        avatarRequestedPeers.clear()
-        mediaRequestTimeoutJobs.values.forEach { it.cancel() }
-        mediaRequestTimeoutJobs.clear()
-        mediaRequestConversationIds.clear()
+        resetAccountScopedUiState(null)
+        _uiState.update {
+            it.copy(
+                friendsState = FriendsUiState(signedIn = false),
+                conversations = emptyList(),
+                activeDmConversationId = null,
+                activeDmMessages = emptyList(),
+                peerActivities = emptyMap(),
+                storageStats = null
+            )
+        }
         viewModelScope.launch {
             supabaseRepo.signOut()
+            resetAccountScopedUiState(null)
             _uiState.update {
                 it.copy(
                     friendsState = FriendsUiState(signedIn = false),
+                    conversations = emptyList(),
                     activeDmConversationId = null,
                     activeDmMessages = emptyList(),
-                    peerActivities = emptyMap()
+                    peerActivities = emptyMap(),
+                    storageStats = null
                 )
             }
         }
@@ -2483,9 +3325,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     private fun startSession(session: ActiveSession) {
         hasJoinedRoom = false
         callSoundConnectedPlayed = false
+        screenShareStartJob?.cancel()
+        screenShareStartJob = null
+        screenShareGuard.invalidateSession()
         participantsMap.clear()
-        seenChatIds.clear()
-        pendingChatAcks.clear()
+        roomChatTimeoutJobs.values.forEach { it.cancel() }
+        roomChatTimeoutJobs.clear()
+        roomChatTracker.clear()
         webRtcManager.leaveCallCleanup()
 
         _uiState.update {
@@ -2542,9 +3388,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         CallForegroundService.stop(appContext)
         hasJoinedRoom = false
         callSoundConnectedPlayed = false
+        screenShareStartJob?.cancel()
+        screenShareStartJob = null
+        screenShareGuard.invalidateSession()
         participantsMap.clear()
-        seenChatIds.clear()
-        pendingChatAcks.clear()
+        roomChatTimeoutJobs.values.forEach { it.cancel() }
+        roomChatTimeoutJobs.clear()
+        roomChatTracker.clear()
 
         _uiState.update {
             it.copy(
@@ -2685,25 +3535,90 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         updateAudioSettings(keepScreenAwake = enabled)
     }
 
-    fun markScreenSharePending(pending: Boolean) {
-        _uiState.update { it.copy(screenSharePending = pending) }
+    private fun currentRoomSessionId(): String? =
+        _uiState.value.session?.invite?.roomId?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun isCurrentlyInConnectedRoom(): Boolean =
+        _uiState.value.mode == RoomMode.CONNECTED && hasJoinedRoom && currentRoomSessionId() != null
+
+    fun beginScreenSharePreparation(): Long? {
+        screenShareStartJob?.cancel()
+        screenShareStartJob = null
+        val token = screenShareGuard.beginPreparation(
+            inRoom = isCurrentlyInConnectedRoom(),
+            roomId = currentRoomSessionId()
+        )
+        _uiState.update {
+            it.copy(
+                screenSharePending = token != null,
+                errorMessage = if (token != null) "" else it.errorMessage
+            )
+        }
+        return token
     }
 
-    fun startScreenShareWithProjection(resultData: Intent) {
-        if (_uiState.value.mode != RoomMode.CONNECTED) {
+    fun cancelScreenSharePreparation(token: Long? = null) {
+        cancelScreenSharePreparationInternal(token)
+    }
+
+    private fun cancelScreenSharePreparationInternal(token: Long? = null) {
+        if (screenShareGuard.cancelPreparation(token)) {
+            screenShareStartJob?.cancel()
+            screenShareStartJob = null
             _uiState.update { it.copy(screenSharePending = false) }
-            return
+        } else if (token == null && !screenShareGuard.isPending()) {
+            _uiState.update { it.copy(screenSharePending = false) }
+        }
+    }
+
+    fun validateScreenShareConsent(token: Long?): Boolean {
+        return screenShareGuard.validateConsent(
+            token = token,
+            inRoom = isCurrentlyInConnectedRoom(),
+            currentRoomId = currentRoomSessionId()
+        )
+    }
+
+    fun markScreenSharePending(pending: Boolean) {
+        if (pending) {
+            beginScreenSharePreparation()
+        } else {
+            cancelScreenSharePreparation()
+        }
+    }
+
+    fun startScreenShareWithProjection(resultData: Intent, token: Long? = null) {
+        val effectiveToken = if (token != null) {
+            if (!validateScreenShareConsent(token)) {
+                cancelScreenSharePreparationInternal(token)
+                return
+            }
+            token
+        } else {
+            beginScreenSharePreparation() ?: return
         }
         _uiState.update { it.copy(screenSharePending = true, errorMessage = "") }
 
-        viewModelScope.launch {
+        screenShareStartJob?.cancel()
+        screenShareStartJob = viewModelScope.launch {
             CallForegroundService.startForMediaProjection(appContext, _uiState.value.joinCode)
             val ready = withTimeoutOrNull(4_000L) {
                 CallForegroundService.mediaProjectionReady.first { it }
             } ?: false
 
+            if (!validateScreenShareConsent(effectiveToken)) {
+                if (isCurrentlyInConnectedRoom()) {
+                    CallForegroundService.updateForCallOnly(appContext, _uiState.value.joinCode)
+                } else {
+                    CallForegroundService.stop(appContext)
+                }
+                cancelScreenSharePreparationInternal(effectiveToken)
+                return@launch
+            }
+
             if (!ready) {
                 CallForegroundService.updateForCallOnly(appContext, _uiState.value.joinCode)
+                screenShareGuard.cancelPreparation(effectiveToken)
                 _uiState.update {
                     it.copy(
                         screenSharePending = false,
@@ -2714,6 +3629,20 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val started = webRtcManager.startScreenShare(resultData)
+            if (!validateScreenShareConsent(effectiveToken)) {
+                if (started) {
+                    webRtcManager.stopScreenShare()
+                }
+                if (isCurrentlyInConnectedRoom()) {
+                    CallForegroundService.updateForCallOnly(appContext, _uiState.value.joinCode)
+                } else {
+                    CallForegroundService.stop(appContext)
+                }
+                cancelScreenSharePreparationInternal(effectiveToken)
+                return@launch
+            }
+
+            screenShareGuard.cancelPreparation(effectiveToken)
             if (started) {
                 playCue(CallSoundCue.SCREEN_STARTED)
                 _uiState.update { it.copy(sharingScreen = true, screenSharePending = false) }
@@ -2732,7 +3661,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopScreenShare() {
-        val wasSharing = _uiState.value.sharingScreen
+        val selfId = _uiState.value.selfId
+        val wasSharing = _uiState.value.sharingScreen ||
+            (selfId.isNotBlank() && participantsMap[selfId]?.sharing == true)
+        screenShareStartJob?.cancel()
+        screenShareStartJob = null
+        screenShareGuard.invalidateSession()
         webRtcManager.stopScreenShare()
         if (_uiState.value.mode == RoomMode.CONNECTED) {
             CallForegroundService.updateForCallOnly(appContext, _uiState.value.joinCode)
@@ -2796,29 +3730,98 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             sentAt = System.currentTimeMillis(),
             delivery = if (recipients.isEmpty()) ChatDelivery.SENT else ChatDelivery.PENDING
         )
-        appendChatMessage(message)
+        val initialDelivery = roomChatTracker.trackOutgoing(message, recipients.toSet())
+        appendChatMessage(message.copy(delivery = initialDelivery))
 
         if (recipients.isNotEmpty()) {
-            pendingChatAcks[message.id] = recipients.toMutableSet()
-            val wirePayload = ScreenLinkProtocol.buildDataChannelMessage(message)
-            var sentAny = false
-            var missingDirect = false
-            for (peerId in recipients) {
-                if (webRtcManager.sendChatDataChannel(peerId, wirePayload)) {
-                    sentAny = true
-                } else {
-                    missingDirect = true
+            val sentAny = dispatchRoomChatMessage(message, recipients)
+            val nextDelivery = roomChatTracker.markSendResult(message.id, sentAny)
+            if (nextDelivery != null) {
+                updateChatDelivery(message.id, nextDelivery)
+                if (nextDelivery == ChatDelivery.RECOVERING) {
+                    scheduleRoomChatRecoveryTimeout(message.id)
                 }
-            }
-            if (missingDirect) {
-                val fallbackSent = signalingClient.send(ScreenLinkProtocol.buildChatFallback(message))
-                sentAny = sentAny || fallbackSent
-            }
-            if (sentAny) {
-                updateChatDelivery(message.id, ChatDelivery.SENT)
             }
         }
         return true
+    }
+
+    fun retryRoomChatMessage(messageId: String): Boolean {
+        val state = _uiState.value
+        if (messageId.isBlank() || state.selfId.isBlank() || state.mode == RoomMode.ERROR) return false
+        val recipients = state.remoteParticipants.map { it.id }
+        val fallback = state.chatMessages.firstOrNull {
+            it.id == messageId && it.senderId == state.selfId && it.delivery == ChatDelivery.FAILED
+        }
+        val retryMessage = roomChatTracker.prepareManualRetry(
+            messageId = messageId,
+            currentRecipients = recipients.toSet(),
+            fallbackMessage = fallback
+        ) ?: run {
+            if (fallback != null && recipients.isEmpty()) {
+                showStatusNotice("Nenhum participante conectado para reenviar.")
+            }
+            return false
+        }
+        updateChatDelivery(messageId, ChatDelivery.PENDING)
+        val sentAny = dispatchRoomChatMessage(retryMessage, recipients)
+        val nextDelivery = roomChatTracker.markSendResult(messageId, sentAny)
+        if (nextDelivery != null) {
+            updateChatDelivery(messageId, nextDelivery)
+            if (nextDelivery == ChatDelivery.RECOVERING) {
+                scheduleRoomChatRecoveryTimeout(messageId)
+            } else {
+                roomChatTimeoutJobs.remove(messageId)?.cancel()
+            }
+        }
+        return true
+    }
+
+    private fun dispatchRoomChatMessage(message: ChatMessage, recipients: List<String>): Boolean {
+        val wirePayload = ScreenLinkProtocol.buildDataChannelMessage(message)
+        var sentAny = false
+        var missingDirect = false
+        for (peerId in recipients) {
+            if (webRtcManager.sendChatDataChannel(peerId, wirePayload)) {
+                sentAny = true
+            } else {
+                missingDirect = true
+            }
+        }
+        if (missingDirect) {
+            val fallbackSent = signalingClient.send(ScreenLinkProtocol.buildChatFallback(message))
+            sentAny = sentAny || fallbackSent
+        }
+        return sentAny
+    }
+
+    private fun scheduleRoomChatRecoveryTimeout(messageId: String) {
+        roomChatTimeoutJobs.remove(messageId)?.cancel()
+        roomChatTimeoutJobs[messageId] = viewModelScope.launch {
+            delay(RoomChatDeliveryTracker.DEFAULT_RECOVERY_TIMEOUT_MS)
+            val expiredIds = roomChatTracker.checkTimeouts()
+            for (expiredId in expiredIds) {
+                roomChatTimeoutJobs.remove(expiredId)
+                updateChatDelivery(expiredId, ChatDelivery.FAILED)
+            }
+        }
+    }
+
+    private fun retryRecoveringRoomMessages(connectedPeerIds: Set<String>) {
+        if (connectedPeerIds.isEmpty()) return
+        val toRetry = roomChatTracker.markTransportRecovered(connectedPeerIds)
+        for (msg in toRetry) {
+            val sentAny = dispatchRoomChatMessage(msg, connectedPeerIds.toList())
+            val next = roomChatTracker.markSendResult(msg.id, sentAny)
+            if (next != null) {
+                updateChatDelivery(msg.id, next)
+                if (next == ChatDelivery.RECOVERING) {
+                    scheduleRoomChatRecoveryTimeout(msg.id)
+                } else {
+                    roomChatTimeoutJobs.remove(msg.id)?.cancel()
+                }
+            }
+        }
     }
 
     fun currentInviteLink(): String? {
@@ -2911,11 +3914,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
                 val roomId = event.invite.roomId
                 if (roomId.isNotBlank()) {
-                    val roomConvId = LocalMessageDatabase.roomConversationId(roomId)
+                    val roomOwnerId = currentRoomOwnerScope()
+                    val roomConvId = AccountScopePolicy.scopedRoomConversationId(roomOwnerId, roomId)
                     val roomTitle = if (event.joinCode.isNotBlank()) "Sala ${event.joinCode.uppercase()}" else "Sala"
                     viewModelScope.launch {
                         val stored = withContext(Dispatchers.IO) {
                             localDb.upsertConversation(
+                                ownerAccountId = roomOwnerId,
                                 id = roomConvId,
                                 kind = "room",
                                 peerUserId = null,
@@ -2923,10 +3928,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 handle = event.joinCode.uppercase(),
                                 avatar = "orbit"
                             )
-                            localDb.getMessages(roomConvId)
+                            localDb.getMessages(roomOwnerId, roomConvId)
                         }
                         if (stored.isNotEmpty() && _uiState.value.session?.invite?.roomId == roomId) {
-                            val fresh = stored.filter { seenChatIds.add(it.id) }
+                            val fresh = stored.filter { roomChatTracker.recordKnownId(it.id) }
                             if (fresh.isNotEmpty()) {
                                 _uiState.update { state ->
                                     val merged = (state.chatMessages + fresh)
@@ -2945,6 +3950,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         .map { it.id }
                         .toSet()
                     webRtcManager.prunePeers(activeRemoteIds)
+                    retryRecoveringRoomMessages(activeRemoteIds)
                 }
 
                 for (participant in event.participants) {
@@ -2982,6 +3988,19 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             is ServerEvent.ParticipantLeft -> {
                 val removed = participantsMap.remove(event.peerId)
                 webRtcManager.destroyPeer(event.peerId)
+                val disconnectResult = roomChatTracker.onPeerDisconnected(event.peerId)
+                for (id in disconnectResult.deliveredIds) {
+                    roomChatTimeoutJobs.remove(id)?.cancel()
+                    updateChatDelivery(id, ChatDelivery.DELIVERED)
+                }
+                for (id in disconnectResult.recoveringIds) {
+                    updateChatDelivery(id, ChatDelivery.RECOVERING)
+                    scheduleRoomChatRecoveryTimeout(id)
+                }
+                for (id in disconnectResult.failedIds) {
+                    roomChatTimeoutJobs.remove(id)?.cancel()
+                    updateChatDelivery(id, ChatDelivery.FAILED)
+                }
                 _uiState.update { state ->
                     state.copy(
                         participantVolumes = state.participantVolumes - event.peerId,
@@ -3040,6 +4059,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             ServerEvent.RoomClosed -> {
                 if (callSoundConnectedPlayed) playCue(CallSoundCue.CALL_DISCONNECTED)
                 callSoundConnectedPlayed = false
+                screenShareStartJob?.cancel()
+                screenShareStartJob = null
+                screenShareGuard.invalidateSession()
+                roomChatTimeoutJobs.values.forEach { it.cancel() }
+                roomChatTimeoutJobs.clear()
                 if (_uiState.value.isOwner) preferences.clearOwnedSession()
                 webRtcManager.leaveCallCleanup()
                 CallForegroundService.stop(appContext)
@@ -3049,6 +4073,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                         mode = RoomMode.ERROR,
                         signalingConnected = false,
                         sharingScreen = false,
+                        screenSharePending = false,
                         microphoneEnabled = false,
                         errorMessage = "O criador encerrou a sala.",
                         savedOwnerSession = preferences.loadOwnedSession()
@@ -3064,6 +4089,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     event.code == "ROOM_FULL" ||
                     event.code == "HOST_OFFLINE"
                 if (fatal) {
+                    screenShareStartJob?.cancel()
+                    screenShareStartJob = null
+                    screenShareGuard.invalidateSession()
+                    roomChatTimeoutJobs.values.forEach { it.cancel() }
+                    roomChatTimeoutJobs.clear()
                     if (_uiState.value.isOwner && event.code == "ROOM_NOT_FOUND") {
                         preferences.clearOwnedSession()
                     }
@@ -3075,6 +4105,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         mode = if (fatal) RoomMode.ERROR else it.mode,
                         signalingConnected = if (fatal) false else it.signalingConnected,
+                        screenSharePending = if (fatal) false else it.screenSharePending,
                         errorMessage = event.message,
                         savedOwnerSession = preferences.loadOwnedSession()
                     )
@@ -3105,7 +4136,11 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         val selfId = _uiState.value.selfId
         if (selfId.isBlank()) return
         val ownMessages = _uiState.value.chatMessages.filter {
-            !it.system && it.senderId == selfId && it.delivery != ChatDelivery.PENDING && it.delivery != ChatDelivery.FAILED
+            !it.system &&
+                it.senderId == selfId &&
+                it.delivery != ChatDelivery.PENDING &&
+                it.delivery != ChatDelivery.RECOVERING &&
+                it.delivery != ChatDelivery.FAILED
         }
         if (ownMessages.isEmpty()) return
         val payload = ScreenLinkProtocol.buildDataChannelHistory(ownMessages)
@@ -3113,12 +4148,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun acknowledgeChat(messageId: String, peerId: String) {
-        val awaiting = pendingChatAcks[messageId] ?: return
-        awaiting.remove(peerId)
-        if (awaiting.isEmpty()) {
-            pendingChatAcks.remove(messageId)
-            updateChatDelivery(messageId, ChatDelivery.DELIVERED)
-        }
+        val delivery = roomChatTracker.acknowledge(messageId, peerId) ?: return
+        roomChatTimeoutJobs.remove(messageId)?.cancel()
+        updateChatDelivery(messageId, delivery)
     }
 
     private fun updateChatDelivery(messageId: String, delivery: ChatDelivery) {
@@ -3129,9 +4161,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
             )
         }
-        if (delivery != ChatDelivery.PENDING) {
+        if (delivery != ChatDelivery.PENDING && delivery != ChatDelivery.RECOVERING) {
+            val roomOwnerId = currentRoomOwnerScope()
             viewModelScope.launch(Dispatchers.IO) {
-                localDb.updateMessageDelivery(messageId, delivery)
+                localDb.updateMessageDelivery(roomOwnerId, messageId, delivery)
             }
         }
     }
@@ -3150,7 +4183,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun appendChatMessage(message: ChatMessage) {
-        if (!seenChatIds.add(message.id)) return
+        if (!roomChatTracker.shouldAcceptIncoming(message.id)) return
         val isOwn = message.senderId == _uiState.value.selfId
         val activeSession = _uiState.value.session
         _uiState.update { state ->
@@ -3166,10 +4199,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         }
         val roomId = activeSession?.invite?.roomId
         if (!roomId.isNullOrBlank() && !message.system) {
-            val roomConvId = LocalMessageDatabase.roomConversationId(roomId)
+            val roomOwnerId = currentRoomOwnerScope()
+            val roomConvId = AccountScopePolicy.scopedRoomConversationId(roomOwnerId, roomId)
             val roomTitle = activeSession.joinCode.uppercase().takeIf { it.isNotBlank() }?.let { "Sala $it" } ?: "Sala"
             viewModelScope.launch(Dispatchers.IO) {
                 localDb.saveMessage(
+                    ownerAccountId = roomOwnerId,
                     conversationId = roomConvId,
                     message = message,
                     incrementUnread = false,
@@ -3228,6 +4263,12 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         friendsPollingJob?.cancel()
+        screenShareStartJob?.cancel()
+        screenShareStartJob = null
+        screenShareGuard.invalidateSession()
+        roomChatTimeoutJobs.values.forEach { it.cancel() }
+        roomChatTimeoutJobs.clear()
+        roomChatTracker.clear()
         typingClearJobs.values.forEach { it.cancel() }
         typingClearJobs.clear()
         mediaRequestTimeoutJobs.values.forEach { it.cancel() }

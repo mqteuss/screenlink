@@ -4,32 +4,25 @@ import './OnboardingDialog.css';
 
 export const ONBOARDING_STEPS: Array<{ icon: IconName; eyebrow: string; title: string; description: string; points: string[] }> = [
   {
-    icon: 'guide',
-    eyebrow: 'Visão geral',
-    title: 'Bem-vindo ao ScreenLink',
-    description: 'Salas diretas para voz, chat e compartilhamento de tela com baixa latência e interface limpa.',
-    points: ['Conexão direta P2P entre participantes', 'Conta opcional para chamar amigos em 1 clique']
+    icon: 'chat',
+    eyebrow: 'Mensagens',
+    title: 'Conversas salvas neste dispositivo',
+    description: 'Use a barra lateral para abrir amigos e conversas diretas. O histórico fica salvo em SQLite local, com fotos, vídeos e áudios sob demanda.',
+    points: ['Histórico local em SQLite neste computador', 'Fotos, vídeos e áudios carregados sob demanda']
   },
   {
-    icon: 'users',
-    eyebrow: 'Início rápido',
-    title: 'Crie ou entre direto no palco',
-    description: 'Inicie uma nova chamada ou cole um código na tela inicial. Todas as preferências ficam em Configurações.',
-    points: ['Código curto, link e QR Code sempre na barra superior', 'Painel lateral único e recolhível para Chat, Sala e Amigos']
+    icon: 'phone',
+    eyebrow: 'Chamadas',
+    title: 'Crie ou entre com um clique',
+    description: 'Na tela Chamadas, use o botão + no canto inferior direito para iniciar uma Nova chamada ou entrar por Código ou link.',
+    points: ['Nova chamada ou código pelo botão +', 'Código, link e QR ficam na barra superior da sala']
   },
   {
-    icon: 'microphone',
-    eyebrow: 'Controles',
-    title: 'Áudio e tela independentes',
-    description: 'Use a barra flutuante inferior para microfone e tela. As setas abrem dispositivos, volumes e bitrate sem sair da chamada.',
-    points: ['Parar a tela mantém a chamada ativa', 'Tela cheia e miniplayer disponíveis em Mais opções']
-  },
-  {
-    icon: 'grid',
-    eyebrow: 'Transmissões',
-    title: 'Palco livre para suas telas',
-    description: 'Feche o painel lateral para usar 100% da janela ou destaque uma tela principal quando houver várias ativas.',
-    points: ['Troque de tela em destaque com um clique', 'Participantes ficam fora da área do vídeo compartilhado']
+    icon: 'screen',
+    eyebrow: 'Na chamada',
+    title: 'Microfone e tela independentes',
+    description: 'A barra flutuante inferior controla microfone e tela de forma independente. Clique em uma tela para focar e volte para todas quando quiser.',
+    points: ['Parar de compartilhar não encerra a chamada', 'Clique em uma tela para focar ou ver todas']
   }
 ];
 
@@ -39,43 +32,45 @@ const OnboardingPreview = memo(function OnboardingPreview({ step }: { step: numb
       <div className="onboarding-preview-app">
         <header className="preview-topbar">
           <div className="preview-brand"><BrandMark /><i /></div>
-          {step >= 2 && <div className="preview-room-chip"><span>AB12CD</span><b /></div>}
+          {step === 2 && <div className="preview-room-chip"><span>AB12CD</span><b /></div>}
           <div className="preview-topbar-actions">
-            <span className={step === 3 ? 'is-active' : ''} />
+            <span className={step === 2 ? 'is-active' : ''} />
             <span />
             <span className="is-avatar" />
           </div>
         </header>
         <div className="preview-workspace">
-          <section className="preview-stage">
-            {step === 0 && (
-              <div className="preview-welcome">
+          {step === 0 && (
+            <div className="preview-dm-layout">
+              <aside className="preview-sidebar">
+                <div className="preview-sidebar-row is-active"><span /><i /></div>
+                <div className="preview-sidebar-row"><span /><i /></div>
+                <div className="preview-sidebar-row"><span /><i /></div>
+              </aside>
+              <section className="preview-dm-thread">
+                <div className="preview-bubble is-in" />
+                <div className="preview-bubble is-out" />
+                <div className="preview-bubble is-in is-media" />
+                <div className="preview-dm-composer"><i /><b /></div>
+              </section>
+            </div>
+          )}
+          {step === 1 && (
+            <section className="preview-stage preview-calls-stage">
+              <div className="preview-calls-center">
                 <div className="preview-brand-tile"><BrandMark /></div>
-                <strong>Sua sala pronta</strong>
-                <span>Voz · tela · chat</span>
+                <strong>Chamadas</strong>
+                <span className="preview-preset-chip">1080p · 60 FPS</span>
               </div>
-            )}
-            {step === 1 && (
-              <div className="preview-room-entry">
-                <div className="preview-brand-tile"><BrandMark /></div>
-                <strong>Inicie uma chamada</strong>
-                <span className="preview-start-button"><Icon name="users" />Iniciar chamada</span>
-                <div className="preview-code"><Icon name="link" /><span>AB12CD</span><b>Entrar</b></div>
+              <div className="preview-fab-stack">
+                <div className="preview-fab-item"><span>Código ou link</span><b><Icon name="link" /></b></div>
+                <div className="preview-fab-item"><span>Nova chamada</span><b className="is-primary"><Icon name="phone" /></b></div>
+                <div className="preview-fab-main"><Icon name="plus" /></div>
               </div>
-            )}
-            {step === 2 && (
-              <>
-                <div className="preview-call-person"><span /><strong>Você</strong></div>
-                <div className="preview-audio-card"><i /><i /><i /></div>
-                <div className="preview-dock">
-                  <span><Icon name="volume" /></span>
-                  <span className="is-highlighted"><Icon name="microphone" /></span>
-                  <span className="is-highlighted"><Icon name="screen" /></span>
-                  <span><Icon name="more" /></span>
-                </div>
-              </>
-            )}
-            {step === 3 && (
+            </section>
+          )}
+          {step === 2 && (
+            <section className="preview-stage">
               <div className="preview-screen-focus">
                 <div className="preview-main-screen">
                   <span />
@@ -84,21 +79,17 @@ const OnboardingPreview = memo(function OnboardingPreview({ step }: { step: numb
                 </div>
                 <div className="preview-screen-list">
                   <span className="preview-all-screens"><Icon name="grid" />Todas</span>
-                  <div><span /><strong>Tela de Bruno</strong></div>
-                  <div><span /><strong>Sua tela</strong></div>
+                  <div><span /><strong>Bruno</strong></div>
+                  <div><span /><strong>Você</strong></div>
                 </div>
               </div>
-            )}
-          </section>
-          {(step === 1 || step === 3) && (
-            <aside className="preview-drawer">
-              <div className="preview-drawer-tabs"><span className="is-active" /><span /></div>
-              {step === 3 ? (
-                <div className="preview-chat-thread"><span /><span /><span /></div>
-              ) : (
-                <div className="preview-settings-lines"><i /><i /><i /><i /></div>
-              )}
-            </aside>
+              <div className="preview-dock">
+                <span><Icon name="volume" /></span>
+                <span className="is-highlighted"><Icon name="microphone" /></span>
+                <span className="is-highlighted"><Icon name="screen" /></span>
+                <span><Icon name="more" /></span>
+              </div>
+            </section>
           )}
         </div>
       </div>
@@ -122,10 +113,16 @@ const OnboardingDialog = memo(function OnboardingDialog({
   onFinish
 }: OnboardingDialogProps) {
   const dialogRef = useRef<HTMLElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const onboarding = ONBOARDING_STEPS[step] ?? ONBOARDING_STEPS[0];
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) return undefined;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && !dialogRef.current?.contains(active)) {
+      previousFocusRef.current = active;
+    }
+
     const handleTutorialKeys = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -141,10 +138,11 @@ const OnboardingDialog = memo(function OnboardingDialog({
       if (!focusable.length) return;
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
+      const currentActive = document.activeElement;
+      if (event.shiftKey && (currentActive === first || currentActive === dialog)) {
         event.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
+      } else if (!event.shiftKey && currentActive === last) {
         event.preventDefault();
         first.focus();
       }
@@ -154,6 +152,13 @@ const OnboardingDialog = memo(function OnboardingDialog({
     return () => {
       window.cancelAnimationFrame(focusFrame);
       document.removeEventListener('keydown', handleTutorialKeys);
+      const restoreTarget = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (restoreTarget && restoreTarget.isConnected) {
+        window.requestAnimationFrame(() => {
+          if (restoreTarget.isConnected) restoreTarget.focus({ preventScroll: true });
+        });
+      }
     };
   }, [onFinish, onStepChange, open]);
 

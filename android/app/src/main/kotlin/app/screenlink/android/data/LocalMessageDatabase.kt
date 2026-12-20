@@ -2,6 +2,7 @@ package app.screenlink.android.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import app.screenlink.android.model.ChatDelivery
@@ -52,6 +53,7 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             """
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
+                owner_account_id TEXT NOT NULL DEFAULT '',
                 kind TEXT NOT NULL,
                 peer_user_id TEXT,
                 title TEXT NOT NULL,
@@ -68,6 +70,8 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             """
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
+                owner_account_id TEXT NOT NULL DEFAULT '',
+                protocol_id TEXT,
                 conversation_id TEXT NOT NULL,
                 sender_id TEXT NOT NULL,
                 sender_name TEXT NOT NULL,
@@ -86,6 +90,9 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 media_duration_ms INTEGER,
                 media_thumb TEXT,
                 media_status TEXT,
+                media_relay_path TEXT,
+                media_relay_key TEXT,
+                media_relay_iv TEXT,
                 reply_to_id TEXT,
                 reply_to_sender TEXT,
                 reply_to_text TEXT,
@@ -93,30 +100,89 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             )
             """.trimIndent()
         )
+        createIndexes(db)
+    }
+
+    private fun createIndexes(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS idx_messages_conv_time ON messages(conversation_id, sent_at ASC)"
         )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_conversations_owner ON conversations(owner_account_id, last_message_at DESC, updated_at DESC)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_messages_owner_conv_time ON messages(owner_account_id, conversation_id, sent_at ASC)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_messages_owner_protocol ON messages(owner_account_id, protocol_id)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_messages_owner_conv_sent_id ON messages(owner_account_id, conversation_id, sent_at DESC, id DESC)"
+        )
+    }
+
+    private fun readTableColumns(db: SQLiteDatabase, table: String): Set<String> {
+        val columns = HashSet<String>()
+        db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            val nameIdx = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                    columns.add(cursor.getString(nameIdx))
+                }
+            }
+        }
+        return columns
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
-        val existingColumns = HashSet<String>()
-        db.rawQuery("PRAGMA table_info(messages)", null).use { cursor ->
-            val nameIdx = cursor.getColumnIndex("name")
-            while (cursor.moveToNext()) {
-                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
-                    existingColumns.add(cursor.getString(nameIdx))
-                }
+        val existingConvColumns = readTableColumns(db, "conversations")
+        for ((column, sqlType) in CONVERSATION_V4_COLUMNS) {
+            if (!existingConvColumns.contains(column)) {
+                db.execSQL("ALTER TABLE conversations ADD COLUMN $column $sqlType")
             }
         }
+        val existingColumns = readTableColumns(db, "messages")
         for ((column, sqlType) in MESSAGE_V2_COLUMNS) {
             if (!existingColumns.contains(column)) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN $column $sqlType")
             }
         }
+        for ((column, sqlType) in MESSAGE_V3_COLUMNS) {
+            if (!existingColumns.contains(column)) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN $column $sqlType")
+            }
+        }
+        for ((column, sqlType) in MESSAGE_V4_COLUMNS) {
+            if (!existingColumns.contains(column)) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN $column $sqlType")
+            }
+        }
+        // Additive migration only: legacy rows keep owner_account_id = '' intact and untouched.
+        createIndexes(db)
     }
 
-    fun listConversations(): List<LocalConversation> {
+    fun countLegacyUnscopedConversations(): Int {
+        return readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM conversations WHERE owner_account_id = ?",
+            arrayOf(AccountScopePolicy.LEGACY_OWNER_ACCOUNT_ID)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        }
+    }
+
+    fun countLegacyUnscopedMessages(): Int {
+        return readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM messages WHERE owner_account_id = ?",
+            arrayOf(AccountScopePolicy.LEGACY_OWNER_ACCOUNT_ID)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        }
+    }
+
+    fun listConversations(ownerAccountId: String): List<LocalConversation> {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty()) return emptyList()
         val db = readableDatabase
         val result = mutableListOf<LocalConversation>()
         db.rawQuery(
@@ -124,9 +190,10 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             SELECT id, kind, peer_user_id, title, handle, avatar,
                    last_message_text, last_message_at, unread_count, updated_at
             FROM conversations
+            WHERE owner_account_id = ?
             ORDER BY last_message_at DESC, updated_at DESC
             """.trimIndent(),
-            null
+            arrayOf(owner)
         ).use { cursor ->
             while (cursor.moveToNext()) {
                 result.add(
@@ -149,6 +216,7 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun upsertConversation(
+        ownerAccountId: String,
         id: String,
         kind: String,
         peerUserId: String?,
@@ -157,12 +225,15 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         avatar: String,
         forceAvatar: Boolean = false
     ) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || id.isBlank()) return
         val db = writableDatabase
         val now = System.currentTimeMillis()
         db.beginTransaction()
         try {
             upsertConversationInternal(
                 db = db,
+                ownerAccountId = owner,
                 id = id,
                 meta = ConversationMeta(
                     kind = kind,
@@ -180,138 +251,437 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun updateConversationAvatar(conversationId: String, avatar: String) {
-        if (conversationId.isBlank()) return
+    fun updateConversationAvatar(ownerAccountId: String, conversationId: String, avatar: String) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || conversationId.isBlank()) return
         val db = writableDatabase
         val now = System.currentTimeMillis()
         val safeAvatar = avatar.trim().ifBlank { "orbit" }
         db.beginTransaction()
         try {
-            ensureConversationExists(db, conversationId, now)
+            ensureConversationExists(db, owner, conversationId, now)
             val values = ContentValues().apply {
                 put("avatar", safeAvatar)
                 put("updated_at", now)
             }
-            db.update("conversations", values, "id = ?", arrayOf(conversationId))
+            db.update("conversations", values, "id = ? AND owner_account_id = ?", arrayOf(conversationId, owner))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
     }
 
-    fun getMessages(conversationId: String, limit: Int = 200): List<ChatMessage> {
+    fun getMessages(ownerAccountId: String, conversationId: String, limit: Int = 200): List<ChatMessage> {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || conversationId.isBlank()) return emptyList()
         val safeLimit = limit.coerceIn(1, 1000)
         val db = readableDatabase
         val result = mutableListOf<ChatMessage>()
         db.rawQuery(
             """
-            SELECT id, sender_id, sender_name, text, sent_at, is_system, delivery,
-                   media_id, media_kind, media_mime, media_path, media_name,
-                   media_size, media_width, media_height, media_duration_ms,
-                   media_thumb, media_status,
-                   reply_to_id, reply_to_sender, reply_to_text, reactions_json
+            SELECT $MESSAGE_SELECT_COLUMNS
             FROM (
-                SELECT id, sender_id, sender_name, text, sent_at, is_system, delivery,
-                       media_id, media_kind, media_mime, media_path, media_name,
-                       media_size, media_width, media_height, media_duration_ms,
-                       media_thumb, media_status,
-                       reply_to_id, reply_to_sender, reply_to_text, reactions_json
+                SELECT $MESSAGE_SELECT_COLUMNS
                 FROM messages
-                WHERE conversation_id = ?
+                WHERE owner_account_id = ? AND conversation_id = ?
                 ORDER BY sent_at DESC, id DESC
                 LIMIT ?
             )
             ORDER BY sent_at ASC, id ASC
             """.trimIndent(),
-            arrayOf(conversationId, safeLimit.toString())
+            arrayOf(owner, conversationId, safeLimit.toString())
         ).use { cursor ->
             while (cursor.moveToNext()) {
-                val deliveryRaw = if (cursor.isNull(6)) null else cursor.getString(6)
-                val delivery = deliveryRaw?.let { raw ->
-                    runCatching { ChatDelivery.valueOf(raw) }.getOrNull()
-                }
-                val mediaId = if (cursor.isNull(7)) null else cursor.getString(7)
-                val media = if (!mediaId.isNullOrBlank()) {
-                    val kindRaw = if (cursor.isNull(8)) "IMAGE" else cursor.getString(8)
-                    val kind = when {
-                        kindRaw.equals("VIDEO", ignoreCase = true) -> MediaKind.VIDEO
-                        kindRaw.equals("AUDIO", ignoreCase = true) -> MediaKind.AUDIO
-                        else -> MediaKind.IMAGE
-                    }
-                    val mime = if (cursor.isNull(9)) {
-                        when (kind) {
-                            MediaKind.VIDEO -> "video/mp4"
-                            MediaKind.AUDIO -> "audio/mp4"
-                            MediaKind.IMAGE -> "image/jpeg"
-                        }
-                    } else {
-                        cursor.getString(9)
-                    }
-                    val localPath = if (cursor.isNull(10)) null else cursor.getString(10)
-                    val statusRaw = if (cursor.isNull(17)) null else cursor.getString(17)
-                    val status = statusRaw?.let { raw ->
-                        runCatching { MediaStatus.valueOf(raw) }.getOrNull()
-                    } ?: if (localPath != null) MediaStatus.READY else MediaStatus.MISSING
-                    MediaAttachment(
-                        id = mediaId,
-                        kind = kind,
-                        mime = mime,
-                        localPath = localPath,
-                        name = if (cursor.isNull(11)) "" else cursor.getString(11),
-                        size = if (cursor.isNull(12)) 0L else cursor.getLong(12),
-                        width = if (cursor.isNull(13)) 0 else cursor.getInt(13),
-                        height = if (cursor.isNull(14)) 0 else cursor.getInt(14),
-                        durationMs = if (cursor.isNull(15)) 0L else cursor.getLong(15),
-                        thumbBase64 = if (cursor.isNull(16)) null else cursor.getString(16),
-                        status = status
-                    )
-                } else {
-                    null
-                }
-                val replyId = if (cursor.isNull(18)) null else cursor.getString(18)
-                val replyTo = if (!replyId.isNullOrBlank()) {
-                    ReplyPreview(
-                        id = replyId,
-                        senderName = if (cursor.isNull(19)) "" else cursor.getString(19),
-                        text = if (cursor.isNull(20)) "" else cursor.getString(20)
-                    )
-                } else {
-                    null
-                }
-                val reactionsRaw = if (cursor.isNull(21)) null else cursor.getString(21)
-                val reactions = parseReactionsJson(reactionsRaw)
-                result.add(
-                    ChatMessage(
-                        id = cursor.getString(0),
-                        senderId = cursor.getString(1),
-                        senderName = cursor.getString(2),
-                        text = cursor.getString(3),
-                        sentAt = cursor.getLong(4),
-                        system = cursor.getInt(5) != 0,
-                        delivery = delivery,
-                        media = media,
-                        replyTo = replyTo,
-                        reactions = reactions
-                    )
-                )
+                result.add(parseMessageCursor(cursor))
             }
         }
         return result
     }
 
+    fun getMessagesPage(
+        ownerAccountId: String,
+        conversationId: String,
+        limit: Int = MessageHistoryPaginator.DEFAULT_PAGE_SIZE,
+        beforeCursor: MessagePageCursor? = null
+    ): MessagePageResult {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || conversationId.isBlank()) {
+            return MessagePageResult(messages = emptyList(), hasMore = false, nextCursor = null)
+        }
+        val safeLimit = limit.coerceIn(1, 1000)
+        val fetchLimit = safeLimit + 1
+        val whereClause = if (beforeCursor != null) {
+            "owner_account_id = ? AND conversation_id = ? AND (sent_at < ? OR (sent_at = ? AND id < ?))"
+        } else {
+            "owner_account_id = ? AND conversation_id = ?"
+        }
+        val args = if (beforeCursor != null) {
+            arrayOf(
+                owner,
+                conversationId,
+                beforeCursor.sentAt.toString(),
+                beforeCursor.sentAt.toString(),
+                beforeCursor.rowId,
+                fetchLimit.toString()
+            )
+        } else {
+            arrayOf(owner, conversationId, fetchLimit.toString())
+        }
+        val rowsDesc = ArrayList<Pair<String, ChatMessage>>(fetchLimit)
+        readableDatabase.rawQuery(
+            """
+            SELECT $MESSAGE_SELECT_COLUMNS
+            FROM messages
+            WHERE $whereClause
+            ORDER BY sent_at DESC, id DESC
+            LIMIT ?
+            """.trimIndent(),
+            args
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                rowsDesc.add(parseMessageRow(cursor))
+            }
+        }
+        val hasMore = rowsDesc.size > safeLimit
+        val pageDesc = if (hasMore) rowsDesc.subList(0, safeLimit) else rowsDesc
+        val nextCursor = if (hasMore && pageDesc.isNotEmpty()) {
+            val (storageId, oldestMsg) = pageDesc.last()
+            MessagePageCursor(sentAt = oldestMsg.sentAt, rowId = storageId)
+        } else {
+            null
+        }
+        val messagesAsc = ArrayList<ChatMessage>(pageDesc.size)
+        for (i in pageDesc.indices.reversed()) {
+            messagesAsc.add(pageDesc[i].second)
+        }
+        return MessagePageResult(
+            messages = messagesAsc,
+            hasMore = hasMore,
+            nextCursor = nextCursor
+        )
+    }
+
+    fun searchMessages(
+        ownerAccountId: String,
+        conversationId: String,
+        query: String,
+        limit: Int = MessageHistoryPaginator.DEFAULT_SEARCH_PAGE_SIZE,
+        beforeCursor: MessagePageCursor? = null
+    ): MessageSearchResult {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        val normalizedQuery = query.trim().lowercase(java.util.Locale.ROOT)
+        if (owner.isEmpty() || conversationId.isBlank() || normalizedQuery.isEmpty()) {
+            return MessageSearchResult(messages = emptyList(), totalMatches = 0, hasMore = false, nextCursor = null)
+        }
+        val safeLimit = limit.coerceIn(1, 500)
+        val db = readableDatabase
+
+        // Single-pass scan over lightweight columns ordered by the composite cursor index
+        // so Unicode case-insensitive matching (e.g. á/Á, ç/Ç) and totalMatches are 100% exact.
+        var totalMatches = 0
+        var hasMore = false
+        val pageRowIds = ArrayList<String>(safeLimit)
+        var lastPageCursor: MessagePageCursor? = null
+
+        db.rawQuery(
+            """
+            SELECT id, sent_at, text, media_name
+            FROM messages
+            WHERE owner_account_id = ? AND conversation_id = ? AND is_system = 0
+            ORDER BY sent_at DESC, id DESC
+            """.trimIndent(),
+            arrayOf(owner, conversationId)
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val rowId = cursor.getString(0)
+                val sentAt = cursor.getLong(1)
+                val text = if (cursor.isNull(2)) "" else cursor.getString(2)
+                val mediaName = if (cursor.isNull(3)) null else cursor.getString(3)
+                if (!MessageHistoryPaginator.matchesQuery(text, mediaName, normalizedQuery)) {
+                    continue
+                }
+                totalMatches += 1
+                if (beforeCursor != null && !MessageHistoryPaginator.isStrictlyBefore(sentAt, rowId, beforeCursor)) {
+                    continue
+                }
+                if (pageRowIds.size < safeLimit) {
+                    pageRowIds.add(rowId)
+                    lastPageCursor = MessagePageCursor(sentAt = sentAt, rowId = rowId)
+                } else {
+                    hasMore = true
+                }
+            }
+        }
+
+        if (pageRowIds.isEmpty()) {
+            return MessageSearchResult(messages = emptyList(), totalMatches = totalMatches, hasMore = false, nextCursor = null)
+        }
+
+        val placeholders = pageRowIds.joinToString(",") { "?" }
+        val fetchArgs = Array(pageRowIds.size + 2) { idx ->
+            when (idx) {
+                0 -> owner
+                1 -> conversationId
+                else -> pageRowIds[idx - 2]
+            }
+        }
+        val fetchedByRowId = HashMap<String, ChatMessage>(pageRowIds.size * 2)
+        db.rawQuery(
+            """
+            SELECT $MESSAGE_SELECT_COLUMNS
+            FROM messages
+            WHERE owner_account_id = ? AND conversation_id = ? AND id IN ($placeholders)
+            """.trimIndent(),
+            fetchArgs
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val (storageId, msg) = parseMessageRow(cursor)
+                fetchedByRowId[storageId] = msg
+            }
+        }
+
+        val orderedResults = ArrayList<ChatMessage>(pageRowIds.size)
+        for (rowId in pageRowIds) {
+            fetchedByRowId[rowId]?.let { orderedResults.add(it) }
+        }
+        return MessageSearchResult(
+            messages = orderedResults,
+            totalMatches = totalMatches,
+            hasMore = hasMore,
+            nextCursor = if (hasMore) lastPageCursor else null
+        )
+    }
+
+    fun getMessagesAround(
+        ownerAccountId: String,
+        conversationId: String,
+        targetMessageId: String,
+        beforeLimit: Int = MessageHistoryPaginator.DEFAULT_AROUND_BEFORE,
+        afterLimit: Int = MessageHistoryPaginator.DEFAULT_AROUND_AFTER
+    ): MessageAroundResult {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || conversationId.isBlank() || targetMessageId.isBlank()) {
+            return MessageAroundResult(false, emptyList(), false, null, false, null)
+        }
+        val safeBefore = beforeLimit.coerceIn(0, 500)
+        val safeAfter = afterLimit.coerceIn(0, 500)
+        val db = readableDatabase
+
+        val targetPair = db.rawQuery(
+            """
+            SELECT $MESSAGE_SELECT_COLUMNS
+            FROM messages
+            WHERE owner_account_id = ? AND conversation_id = ? AND (protocol_id = ? OR id = ?)
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(owner, conversationId, targetMessageId, targetMessageId)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) parseMessageRow(cursor) else null
+        } ?: return MessageAroundResult(false, emptyList(), false, null, false, null)
+
+        val (targetRowId, targetMsg) = targetPair
+        val targetSentAt = targetMsg.sentAt
+        val targetCursor = MessagePageCursor(sentAt = targetSentAt, rowId = targetRowId)
+
+        val olderRaw = ArrayList<Pair<String, ChatMessage>>(safeBefore + 1)
+        db.rawQuery(
+            """
+            SELECT $MESSAGE_SELECT_COLUMNS
+            FROM messages
+            WHERE owner_account_id = ? AND conversation_id = ?
+              AND (sent_at < ? OR (sent_at = ? AND id < ?))
+            ORDER BY sent_at DESC, id DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(
+                owner,
+                conversationId,
+                targetSentAt.toString(),
+                targetSentAt.toString(),
+                targetRowId,
+                (safeBefore + 1).toString()
+            )
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                olderRaw.add(parseMessageRow(cursor))
+            }
+        }
+        val hasOlder = olderRaw.size > safeBefore
+        val olderDesc = if (hasOlder) olderRaw.subList(0, safeBefore) else olderRaw
+        val olderCursor = if (hasOlder) {
+            olderDesc.lastOrNull()?.let { (id, msg) -> MessagePageCursor(sentAt = msg.sentAt, rowId = id) } ?: targetCursor
+        } else {
+            null
+        }
+
+        val newerRaw = ArrayList<Pair<String, ChatMessage>>(safeAfter + 1)
+        db.rawQuery(
+            """
+            SELECT $MESSAGE_SELECT_COLUMNS
+            FROM messages
+            WHERE owner_account_id = ? AND conversation_id = ?
+              AND (sent_at > ? OR (sent_at = ? AND id > ?))
+            ORDER BY sent_at ASC, id ASC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(
+                owner,
+                conversationId,
+                targetSentAt.toString(),
+                targetSentAt.toString(),
+                targetRowId,
+                (safeAfter + 1).toString()
+            )
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                newerRaw.add(parseMessageRow(cursor))
+            }
+        }
+        val hasNewer = newerRaw.size > safeAfter
+        val newerAsc = if (hasNewer) newerRaw.subList(0, safeAfter) else newerRaw
+        val newerCursor = if (hasNewer) {
+            newerAsc.lastOrNull()?.let { (id, msg) -> MessagePageCursor(sentAt = msg.sentAt, rowId = id) } ?: targetCursor
+        } else {
+            null
+        }
+
+        val combined = ArrayList<ChatMessage>(olderDesc.size + 1 + newerAsc.size)
+        for (i in olderDesc.indices.reversed()) {
+            combined.add(olderDesc[i].second)
+        }
+        combined.add(targetMsg)
+        for (pair in newerAsc) {
+            combined.add(pair.second)
+        }
+
+        return MessageAroundResult(
+            found = true,
+            messages = combined,
+            hasOlder = hasOlder,
+            olderCursor = olderCursor,
+            hasNewer = hasNewer,
+            newerCursor = newerCursor
+        )
+    }
+
+    private fun parseMessageRow(cursor: Cursor): Pair<String, ChatMessage> {
+        val storageId = cursor.getString(0)
+        return storageId to parseMessageCursor(cursor)
+    }
+
+    fun getMessageById(ownerAccountId: String, messageId: String): ChatMessage? {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || messageId.isBlank()) return null
+        val rowIdKey = AccountScopePolicy.scopedMessageRowId(owner, messageId)
+        return readableDatabase.rawQuery(
+            """
+            SELECT $MESSAGE_SELECT_COLUMNS
+            FROM messages
+            WHERE owner_account_id = ? AND (id = ? OR protocol_id = ?)
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(owner, rowIdKey, messageId)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) parseMessageCursor(cursor) else null
+        }
+    }
+
+    private fun parseMessageCursor(cursor: Cursor): ChatMessage {
+        val deliveryRaw = if (cursor.isNull(6)) null else cursor.getString(6)
+        val delivery = deliveryRaw?.let { raw ->
+            runCatching { ChatDelivery.valueOf(raw) }.getOrNull()
+        }
+        val mediaId = if (cursor.isNull(7)) null else cursor.getString(7)
+        val media = if (!mediaId.isNullOrBlank()) {
+            val kindRaw = if (cursor.isNull(8)) "IMAGE" else cursor.getString(8)
+            val kind = when {
+                kindRaw.equals("VIDEO", ignoreCase = true) -> MediaKind.VIDEO
+                kindRaw.equals("AUDIO", ignoreCase = true) -> MediaKind.AUDIO
+                else -> MediaKind.IMAGE
+            }
+            val mime = if (cursor.isNull(9)) {
+                when (kind) {
+                    MediaKind.VIDEO -> "video/mp4"
+                    MediaKind.AUDIO -> "audio/mp4"
+                    MediaKind.IMAGE -> "image/jpeg"
+                }
+            } else {
+                cursor.getString(9)
+            }
+            val localPath = if (cursor.isNull(10)) null else cursor.getString(10)
+            val statusRaw = if (cursor.isNull(17)) null else cursor.getString(17)
+            val status = statusRaw?.let { raw ->
+                runCatching { MediaStatus.valueOf(raw) }.getOrNull()
+            } ?: if (localPath != null) MediaStatus.READY else MediaStatus.MISSING
+            MediaAttachment(
+                id = mediaId,
+                kind = kind,
+                mime = mime,
+                localPath = localPath,
+                name = if (cursor.isNull(11)) "" else cursor.getString(11),
+                size = if (cursor.isNull(12)) 0L else cursor.getLong(12),
+                width = if (cursor.isNull(13)) 0 else cursor.getInt(13),
+                height = if (cursor.isNull(14)) 0 else cursor.getInt(14),
+                durationMs = if (cursor.isNull(15)) 0L else cursor.getLong(15),
+                thumbBase64 = if (cursor.isNull(16)) null else cursor.getString(16),
+                status = status,
+                relayPath = if (cursor.isNull(22)) "" else cursor.getString(22),
+                relayKeyB64 = if (cursor.isNull(23)) "" else cursor.getString(23),
+                relayIvB64 = if (cursor.isNull(24)) "" else cursor.getString(24)
+            )
+        } else {
+            null
+        }
+        val replyId = if (cursor.isNull(18)) null else cursor.getString(18)
+        val replyTo = if (!replyId.isNullOrBlank()) {
+            ReplyPreview(
+                id = replyId,
+                senderName = if (cursor.isNull(19)) "" else cursor.getString(19),
+                text = if (cursor.isNull(20)) "" else cursor.getString(20)
+            )
+        } else {
+            null
+        }
+        val reactionsRaw = if (cursor.isNull(21)) null else cursor.getString(21)
+        val reactions = parseReactionsJson(reactionsRaw)
+        val protocolId = if (cursor.columnCount > 25 && !cursor.isNull(25)) {
+            cursor.getString(25).takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        return ChatMessage(
+            id = protocolId ?: cursor.getString(0),
+            senderId = cursor.getString(1),
+            senderName = cursor.getString(2),
+            text = cursor.getString(3),
+            sentAt = cursor.getLong(4),
+            system = cursor.getInt(5) != 0,
+            delivery = delivery,
+            media = media,
+            replyTo = replyTo,
+            reactions = reactions
+        )
+    }
+
     fun saveMessage(
+        ownerAccountId: String,
         conversationId: String,
         message: ChatMessage,
         incrementUnread: Boolean,
         conversationMeta: ConversationMeta? = null
     ): Boolean {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || conversationId.isBlank() || message.id.isBlank()) return false
+        val rowIdKey = AccountScopePolicy.scopedMessageRowId(owner, message.id)
         val db = writableDatabase
         val now = System.currentTimeMillis()
         var inserted = false
         db.beginTransaction()
         try {
             val values = ContentValues().apply {
-                put("id", message.id)
+                put("id", rowIdKey)
+                put("owner_account_id", owner)
+                put("protocol_id", message.id)
                 put("conversation_id", conversationId)
                 put("sender_id", message.senderId)
                 put("sender_name", message.senderName)
@@ -332,6 +702,9 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                     put("media_duration_ms", media.durationMs)
                     if (media.thumbBase64 != null) put("media_thumb", media.thumbBase64) else putNull("media_thumb")
                     put("media_status", media.status.name)
+                    if (media.relayPath.isNotBlank()) put("media_relay_path", media.relayPath) else putNull("media_relay_path")
+                    if (media.relayKeyB64.isNotBlank()) put("media_relay_key", media.relayKeyB64) else putNull("media_relay_key")
+                    if (media.relayIvB64.isNotBlank()) put("media_relay_iv", media.relayIvB64) else putNull("media_relay_iv")
                 }
                 val reply = message.replyTo
                 if (reply != null) {
@@ -347,9 +720,9 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             inserted = rowId != -1L
 
             if (conversationMeta != null) {
-                upsertConversationInternal(db, conversationId, conversationMeta, now)
+                upsertConversationInternal(db, owner, conversationId, conversationMeta, now)
             } else {
-                ensureConversationExists(db, conversationId, now)
+                ensureConversationExists(db, owner, conversationId, now)
             }
 
             if (inserted) {
@@ -363,7 +736,7 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                             last_message_at = CASE WHEN ? >= last_message_at THEN ? ELSE last_message_at END,
                             unread_count = MIN(999, unread_count + ?),
                             updated_at = ?
-                        WHERE id = ?
+                        WHERE id = ? AND owner_account_id = ?
                         """.trimIndent(),
                         arrayOf<Any>(
                             message.sentAt,
@@ -372,7 +745,8 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                             message.sentAt,
                             unreadDelta,
                             now,
-                            conversationId
+                            conversationId,
+                            owner
                         )
                     )
                 }
@@ -411,44 +785,58 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         }.getOrNull()
     }
 
-    fun findLocalMediaFileByMediaId(mediaId: String): File? {
-        if (mediaId.isBlank()) return null
+    fun findLocalMediaFileByMediaId(ownerAccountId: String, mediaId: String): File? {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || mediaId.isBlank()) return null
         val path = readableDatabase.rawQuery(
-            "SELECT media_path FROM messages WHERE media_id = ? AND media_path IS NOT NULL LIMIT 1",
-            arrayOf(mediaId)
+            "SELECT media_path FROM messages WHERE owner_account_id = ? AND media_id = ? AND media_path IS NOT NULL LIMIT 1",
+            arrayOf(owner, mediaId)
         ).use { cursor ->
             if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
         }
         return getMediaFile(path)
     }
 
-    fun updateMessageMedia(messageId: String, localPath: String, status: MediaStatus, size: Long? = null) {
+    fun updateMessageMedia(ownerAccountId: String, messageId: String, localPath: String, status: MediaStatus, size: Long? = null) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || messageId.isBlank()) return
+        val rowIdKey = AccountScopePolicy.scopedMessageRowId(owner, messageId)
         val db = writableDatabase
         val values = ContentValues().apply {
             put("media_path", localPath)
             put("media_status", status.name)
             if (size != null) put("media_size", size)
+            if (status == MediaStatus.READY) {
+                putNull("media_relay_path")
+                putNull("media_relay_key")
+                putNull("media_relay_iv")
+            }
         }
-        db.update("messages", values, "id = ?", arrayOf(messageId))
+        db.update("messages", values, MESSAGE_OWNER_LOOKUP_WHERE, arrayOf(owner, rowIdKey, messageId))
     }
 
-    fun updateMessageMediaStatus(messageId: String, status: MediaStatus) {
+    fun updateMessageMediaStatus(ownerAccountId: String, messageId: String, status: MediaStatus) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || messageId.isBlank()) return
+        val rowIdKey = AccountScopePolicy.scopedMessageRowId(owner, messageId)
         val db = writableDatabase
         val values = ContentValues().apply {
             put("media_status", status.name)
         }
-        db.update("messages", values, "id = ?", arrayOf(messageId))
+        db.update("messages", values, MESSAGE_OWNER_LOOKUP_WHERE, arrayOf(owner, rowIdKey, messageId))
     }
 
-    fun toggleReaction(messageId: String, emoji: String, userId: String): Map<String, List<String>> {
-        if (messageId.isBlank() || emoji.isBlank() || userId.isBlank()) return emptyMap()
+    fun toggleReaction(ownerAccountId: String, messageId: String, emoji: String, userId: String): Map<String, List<String>> {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || messageId.isBlank() || emoji.isBlank() || userId.isBlank()) return emptyMap()
+        val rowIdKey = AccountScopePolicy.scopedMessageRowId(owner, messageId)
         val db = writableDatabase
         var updated: Map<String, List<String>> = emptyMap()
         db.beginTransaction()
         try {
             val currentJson = db.rawQuery(
-                "SELECT reactions_json FROM messages WHERE id = ? LIMIT 1",
-                arrayOf(messageId)
+                "SELECT reactions_json FROM messages WHERE $MESSAGE_OWNER_LOOKUP_WHERE LIMIT 1",
+                arrayOf(owner, rowIdKey, messageId)
             ).use { cursor ->
                 if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
             }
@@ -469,7 +857,7 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 if (updated.isEmpty()) putNull("reactions_json")
                 else put("reactions_json", serializeReactionsJson(updated))
             }
-            db.update("messages", values, "id = ?", arrayOf(messageId))
+            db.update("messages", values, MESSAGE_OWNER_LOOKUP_WHERE, arrayOf(owner, rowIdKey, messageId))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -477,16 +865,18 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         return updated
     }
 
-    fun deleteMessage(messageId: String): String? {
-        if (messageId.isBlank()) return null
+    fun deleteMessage(ownerAccountId: String, messageId: String): String? {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || messageId.isBlank()) return null
+        val rowIdKey = AccountScopePolicy.scopedMessageRowId(owner, messageId)
         val db = writableDatabase
         var convId: String? = null
         var mediaPath: String? = null
         db.beginTransaction()
         try {
             db.rawQuery(
-                "SELECT conversation_id, media_path FROM messages WHERE id = ? LIMIT 1",
-                arrayOf(messageId)
+                "SELECT conversation_id, media_path FROM messages WHERE $MESSAGE_OWNER_LOOKUP_WHERE LIMIT 1",
+                arrayOf(owner, rowIdKey, messageId)
             ).use { cursor ->
                 if (cursor.moveToFirst()) {
                     convId = if (cursor.isNull(0)) null else cursor.getString(0)
@@ -495,8 +885,8 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             }
             val deletedConvId = convId
             if (deletedConvId != null) {
-                db.delete("messages", "id = ?", arrayOf(messageId))
-                recomputeConversationPreview(db, deletedConvId)
+                db.delete("messages", MESSAGE_OWNER_LOOKUP_WHERE, arrayOf(owner, rowIdKey, messageId))
+                recomputeConversationPreview(db, owner, deletedConvId)
             }
             db.setTransactionSuccessful()
         } finally {
@@ -506,40 +896,47 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         return convId
     }
 
-    fun updateMessageDelivery(messageId: String, delivery: ChatDelivery) {
+    fun updateMessageDelivery(ownerAccountId: String, messageId: String, delivery: ChatDelivery) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || messageId.isBlank()) return
+        val rowIdKey = AccountScopePolicy.scopedMessageRowId(owner, messageId)
         val db = writableDatabase
         val values = ContentValues().apply { put("delivery", delivery.name) }
-        db.update("messages", values, "id = ?", arrayOf(messageId))
+        db.update("messages", values, MESSAGE_OWNER_LOOKUP_WHERE, arrayOf(owner, rowIdKey, messageId))
     }
 
-    fun markConversationRead(conversationId: String) {
+    fun markConversationRead(ownerAccountId: String, conversationId: String) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || conversationId.isBlank()) return
         val db = writableDatabase
         val values = ContentValues().apply { put("unread_count", 0) }
-        db.update("conversations", values, "id = ?", arrayOf(conversationId))
+        db.update("conversations", values, "id = ? AND owner_account_id = ?", arrayOf(conversationId, owner))
     }
 
-    fun clearConversation(conversationId: String) {
+    fun clearConversation(ownerAccountId: String, conversationId: String) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || conversationId.isBlank()) return
         val db = writableDatabase
         val now = System.currentTimeMillis()
         val mediaPaths = mutableListOf<String>()
         db.beginTransaction()
         try {
             db.rawQuery(
-                "SELECT media_path FROM messages WHERE conversation_id = ? AND media_path IS NOT NULL",
-                arrayOf(conversationId)
+                "SELECT media_path FROM messages WHERE owner_account_id = ? AND conversation_id = ? AND media_path IS NOT NULL",
+                arrayOf(owner, conversationId)
             ).use { cursor ->
                 while (cursor.moveToNext()) {
                     if (!cursor.isNull(0)) mediaPaths.add(cursor.getString(0))
                 }
             }
-            db.delete("messages", "conversation_id = ?", arrayOf(conversationId))
+            db.delete("messages", "owner_account_id = ? AND conversation_id = ?", arrayOf(owner, conversationId))
             val values = ContentValues().apply {
                 put("last_message_text", "")
                 put("last_message_at", 0L)
                 put("unread_count", 0)
                 put("updated_at", now)
             }
-            db.update("conversations", values, "id = ?", arrayOf(conversationId))
+            db.update("conversations", values, "id = ? AND owner_account_id = ?", arrayOf(conversationId, owner))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -549,7 +946,8 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun getStorageStats(): LocalStorageStats {
+    fun getStorageStats(ownerAccountId: String): LocalStorageStats {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
         val db = readableDatabase
         val dbBytes = listOf(
             dbFile,
@@ -557,11 +955,28 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             File("${dbFile.absolutePath}-shm")
         ).sumOf { f -> if (f.isFile) f.length() else 0L }
 
+        if (owner.isEmpty()) {
+            return LocalStorageStats(
+                dbPath = dbFile.absolutePath,
+                mediaDirPath = mediaDir.absolutePath,
+                dbBytes = dbBytes,
+                photoCount = 0,
+                photoBytes = 0L,
+                videoCount = 0,
+                videoBytes = 0L,
+                audioCount = 0,
+                audioBytes = 0L,
+                messageCount = 0,
+                conversationCount = 0,
+                conversations = emptyList()
+            )
+        }
+
         data class ConvRow(val id: String, val title: String, val handle: String, val avatar: String, val kind: String)
         val convMap = LinkedHashMap<String, ConvRow>()
         db.rawQuery(
-            "SELECT id, title, handle, avatar, kind FROM conversations",
-            null
+            "SELECT id, title, handle, avatar, kind FROM conversations WHERE owner_account_id = ?",
+            arrayOf(owner)
         ).use { cursor ->
             while (cursor.moveToNext()) {
                 val id = cursor.getString(0)
@@ -590,8 +1005,8 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         var audioBytes = 0L
 
         db.rawQuery(
-            "SELECT conversation_id, media_id, media_kind, media_path, media_size FROM messages",
-            null
+            "SELECT conversation_id, media_id, media_kind, media_path, media_size FROM messages WHERE owner_account_id = ?",
+            arrayOf(owner)
         ).use { cursor ->
             while (cursor.moveToNext()) {
                 messageCount += 1
@@ -629,29 +1044,6 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        // Count any orphan files sitting on disk inside screenlink_media/
-        mediaDir.listFiles()?.forEach { file ->
-            if (!file.isFile) return@forEach
-            val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
-            if (globalCountedFiles.add(canonical)) {
-                val len = file.length().coerceAtLeast(0L)
-                when {
-                    isAudioExtension(file.extension) -> {
-                        audioCount += 1
-                        audioBytes += len
-                    }
-                    isVideoExtension(file.extension) -> {
-                        videoCount += 1
-                        videoBytes += len
-                    }
-                    else -> {
-                        photoCount += 1
-                        photoBytes += len
                     }
                 }
             }
@@ -699,14 +1091,16 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         )
     }
 
-    fun clearConversationMedia(conversationId: String): Pair<Int, Long> {
+    fun clearConversationMedia(ownerAccountId: String, conversationId: String): Pair<Int, Long> {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || conversationId.isBlank()) return 0 to 0L
         val db = writableDatabase
         val mediaPaths = mutableListOf<String>()
         db.beginTransaction()
         try {
             db.rawQuery(
-                "SELECT media_path FROM messages WHERE conversation_id = ? AND media_path IS NOT NULL",
-                arrayOf(conversationId)
+                "SELECT media_path FROM messages WHERE owner_account_id = ? AND conversation_id = ? AND media_path IS NOT NULL",
+                arrayOf(owner, conversationId)
             ).use { cursor ->
                 while (cursor.moveToNext()) {
                     if (!cursor.isNull(0)) mediaPaths.add(cursor.getString(0))
@@ -717,7 +1111,12 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 put("media_status", MediaStatus.MISSING.name)
                 put("media_size", 0L)
             }
-            db.update("messages", values, "conversation_id = ? AND media_id IS NOT NULL", arrayOf(conversationId))
+            db.update(
+                "messages",
+                values,
+                "owner_account_id = ? AND conversation_id = ? AND media_id IS NOT NULL",
+                arrayOf(owner, conversationId)
+            )
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -742,11 +1141,41 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         return removedFiles to freedBytes
     }
 
-    fun clearAllMedia(): Pair<Int, Long> {
+    fun clearAllMedia(ownerAccountId: String): Pair<Int, Long> {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty()) return 0 to 0L
+        val db = writableDatabase
+        val mediaPaths = mutableListOf<String>()
+        db.beginTransaction()
+        try {
+            db.rawQuery(
+                "SELECT media_path FROM messages WHERE owner_account_id = ? AND media_path IS NOT NULL",
+                arrayOf(owner)
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (!cursor.isNull(0)) mediaPaths.add(cursor.getString(0))
+                }
+            }
+            val values = ContentValues().apply {
+                putNull("media_path")
+                put("media_status", MediaStatus.MISSING.name)
+                put("media_size", 0L)
+            }
+            db.update("messages", values, "owner_account_id = ? AND media_id IS NOT NULL", arrayOf(owner))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
         var removedFiles = 0
         var freedBytes = 0L
-        mediaDir.listFiles()?.forEach { file ->
-            if (file.isFile) {
+        for (path in mediaPaths.distinct()) {
+            val file = getMediaFile(path) ?: continue
+            val stillUsed = readableDatabase.rawQuery(
+                "SELECT 1 FROM messages WHERE media_path = ? LIMIT 1",
+                arrayOf(path)
+            ).use { cursor -> cursor.moveToFirst() }
+            if (!stillUsed) {
                 val len = file.length().coerceAtLeast(0L)
                 if (runCatching { file.delete() }.getOrDefault(false)) {
                     removedFiles += 1
@@ -754,32 +1183,33 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 }
             }
         }
-
-        val db = writableDatabase
-        val values = ContentValues().apply {
-            putNull("media_path")
-            put("media_status", MediaStatus.MISSING.name)
-            put("media_size", 0L)
-        }
-        db.update("messages", values, "media_id IS NOT NULL", null)
         vacuumDatabase()
         return removedFiles to freedBytes
     }
 
-    fun clearAllLocalData() {
+    fun clearAllLocalData(ownerAccountId: String) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty()) return
         val db = writableDatabase
+        val mediaPaths = mutableListOf<String>()
         db.beginTransaction()
         try {
-            db.delete("messages", null, null)
-            db.delete("conversations", null, null)
+            db.rawQuery(
+                "SELECT media_path FROM messages WHERE owner_account_id = ? AND media_path IS NOT NULL",
+                arrayOf(owner)
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (!cursor.isNull(0)) mediaPaths.add(cursor.getString(0))
+                }
+            }
+            db.delete("messages", "owner_account_id = ?", arrayOf(owner))
+            db.delete("conversations", "owner_account_id = ?", arrayOf(owner))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-        mediaDir.listFiles()?.forEach { file ->
-            if (file.isFile) {
-                runCatching { file.delete() }
-            }
+        for (path in mediaPaths.distinct()) {
+            deleteMediaFileIfUnreferenced(path)
         }
         vacuumDatabase()
     }
@@ -794,7 +1224,9 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun listLocalMediaFiles(): List<Triple<File, String, String>> {
+    fun listLocalMediaFiles(ownerAccountId: String): List<Triple<File, String, String>> {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty()) return emptyList()
         val db = readableDatabase
         val seen = HashSet<String>()
         val result = mutableListOf<Triple<File, String, String>>()
@@ -802,10 +1234,10 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             """
             SELECT media_path, media_mime, media_name, media_id
             FROM messages
-            WHERE media_path IS NOT NULL AND (media_status = 'READY' OR media_status IS NULL)
+            WHERE owner_account_id = ? AND media_path IS NOT NULL AND (media_status = 'READY' OR media_status IS NULL)
             ORDER BY sent_at DESC
             """.trimIndent(),
-            null
+            arrayOf(owner)
         ).use { cursor ->
             while (cursor.moveToNext()) {
                 val path = if (cursor.isNull(0)) null else cursor.getString(0)
@@ -855,18 +1287,18 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    private fun recomputeConversationPreview(db: SQLiteDatabase, conversationId: String) {
+    private fun recomputeConversationPreview(db: SQLiteDatabase, ownerAccountId: String, conversationId: String) {
         var previewText = ""
         var previewAt = 0L
         db.rawQuery(
             """
             SELECT text, sent_at, media_kind, media_id
             FROM messages
-            WHERE conversation_id = ? AND is_system = 0
+            WHERE owner_account_id = ? AND conversation_id = ? AND is_system = 0
             ORDER BY sent_at DESC, id DESC
             LIMIT 1
             """.trimIndent(),
-            arrayOf(conversationId)
+            arrayOf(ownerAccountId, conversationId)
         ).use { cursor ->
             if (cursor.moveToFirst()) {
                 val text = if (cursor.isNull(0)) "" else cursor.getString(0)
@@ -887,11 +1319,12 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             put("last_message_at", previewAt)
             put("updated_at", System.currentTimeMillis())
         }
-        db.update("conversations", values, "id = ?", arrayOf(conversationId))
+        db.update("conversations", values, "id = ? AND owner_account_id = ?", arrayOf(conversationId, ownerAccountId))
     }
 
     private fun upsertConversationInternal(
         db: SQLiteDatabase,
+        ownerAccountId: String,
         id: String,
         meta: ConversationMeta,
         now: Long,
@@ -900,6 +1333,7 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         val incomingAvatar = meta.avatar.trim().ifBlank { "orbit" }
         val insertValues = ContentValues().apply {
             put("id", id)
+            put("owner_account_id", ownerAccountId)
             put("kind", meta.kind)
             if (meta.peerUserId != null) put("peer_user_id", meta.peerUserId) else putNull("peer_user_id")
             put("title", meta.title.ifBlank { "Conversa" })
@@ -916,8 +1350,8 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 false
             } else {
                 val existingAvatar = db.rawQuery(
-                    "SELECT avatar FROM conversations WHERE id = ? LIMIT 1",
-                    arrayOf(id)
+                    "SELECT avatar FROM conversations WHERE id = ? AND owner_account_id = ? LIMIT 1",
+                    arrayOf(id, ownerAccountId)
                 ).use { cursor ->
                     if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
                 }
@@ -933,16 +1367,17 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 }
                 put("updated_at", now)
             }
-            db.update("conversations", updateValues, "id = ?", arrayOf(id))
+            db.update("conversations", updateValues, "id = ? AND owner_account_id = ?", arrayOf(id, ownerAccountId))
         }
     }
 
-    private fun ensureConversationExists(db: SQLiteDatabase, id: String, now: Long) {
-        val kind = if (id.startsWith("room:")) "room" else "dm"
-        val peerUserId = if (kind == "dm") id.removePrefix("dm:").takeIf { it.isNotBlank() } else null
+    private fun ensureConversationExists(db: SQLiteDatabase, ownerAccountId: String, id: String, now: Long) {
+        val kind = AccountScopePolicy.parseConversationKind(id)
+        val peerUserId = if (kind == "dm") AccountScopePolicy.extractPeerUserIdFromConversationId(id) else null
         val defaultTitle = if (kind == "room") "Sala" else "Conversa"
         val values = ContentValues().apply {
             put("id", id)
+            put("owner_account_id", ownerAccountId)
             put("kind", kind)
             if (peerUserId != null) put("peer_user_id", peerUserId) else putNull("peer_user_id")
             put("title", defaultTitle)
@@ -958,10 +1393,24 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "screenlink_messages.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 4
         const val MEDIA_DIR_NAME = "screenlink_media"
 
+        private const val MESSAGE_OWNER_LOOKUP_WHERE = "owner_account_id = ? AND (id = ? OR protocol_id = ?)"
+
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+        private const val MESSAGE_SELECT_COLUMNS =
+            "id, sender_id, sender_name, text, sent_at, is_system, delivery, " +
+                "media_id, media_kind, media_mime, media_path, media_name, " +
+                "media_size, media_width, media_height, media_duration_ms, " +
+                "media_thumb, media_status, " +
+                "reply_to_id, reply_to_sender, reply_to_text, reactions_json, " +
+                "media_relay_path, media_relay_key, media_relay_iv, protocol_id"
+
+        private val CONVERSATION_V4_COLUMNS: List<Pair<String, String>> = listOf(
+            "owner_account_id" to "TEXT NOT NULL DEFAULT ''"
+        )
 
         private val MESSAGE_V2_COLUMNS: List<Pair<String, String>> = listOf(
             "media_id" to "TEXT",
@@ -981,8 +1430,23 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             "reactions_json" to "TEXT"
         )
 
+        private val MESSAGE_V3_COLUMNS: List<Pair<String, String>> = listOf(
+            "media_relay_path" to "TEXT",
+            "media_relay_key" to "TEXT",
+            "media_relay_iv" to "TEXT"
+        )
+
+        private val MESSAGE_V4_COLUMNS: List<Pair<String, String>> = listOf(
+            "owner_account_id" to "TEXT NOT NULL DEFAULT ''",
+            "protocol_id" to "TEXT"
+        )
+
         fun dmConversationId(peerUserId: String): String = "dm:$peerUserId"
         fun roomConversationId(roomId: String): String = "room:$roomId"
+        fun scopedDmConversationId(ownerAccountId: String, peerUserId: String): String =
+            AccountScopePolicy.scopedConversationId(ownerAccountId, peerUserId)
+        fun scopedRoomConversationId(ownerAccountId: String, roomId: String): String =
+            AccountScopePolicy.scopedRoomConversationId(ownerAccountId, roomId)
 
         fun computeMessagePreview(text: String, media: MediaAttachment?): String {
             return when {

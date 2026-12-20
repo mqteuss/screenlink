@@ -1,8 +1,11 @@
 const E2EE_STORAGE_KEY = 'screenlink:e2ee-device:v1';
 const E2EE_INFO_STRING = 'screenlink-e2ee-v1';
+const MEDIA_AAD_PREFIX = 'screenlink-media-v1:';
 const DEVICE_ID_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
+const AES_KEY_LENGTH = 32;
 const AES_IV_LENGTH = 12;
 const AES_TAG_BITS = 128;
+const AES_TAG_BYTES = 16;
 
 export type E2eeEnvelopeKind = 'dm' | 'dm-react' | 'dm-avatar';
 
@@ -381,6 +384,114 @@ export async function decryptRelayEnvelope(params: {
       kind: parsed.kind,
       payload: parsed.payload
     };
+  } catch {
+    return null;
+  }
+}
+
+export function buildMediaAad(mediaId: string): Uint8Array {
+  return textEncoder.encode(`${MEDIA_AAD_PREFIX}${mediaId}`);
+}
+
+/**
+ * Encrypts raw media bytes locally with a fresh random AES-256-GCM key and 12-byte IV.
+ * Shared wire contract (screenlink-media-v1 — matches Android JCA byte-for-byte):
+ *   - mediaKey: 32 random bytes (base64 -> relayKeyB64)
+ *   - mediaIv:  12 random bytes (base64 -> relayIvB64)
+ *   - aad:      utf8("screenlink-media-v1:${mediaId}")
+ *   - output:   ciphertext || 16-byte GCM tag
+ */
+export async function encryptMediaBytes(
+  mediaId: string,
+  rawBytes: Uint8Array
+): Promise<{ encryptedBytes: Uint8Array; relayKeyB64: string; relayIvB64: string }> {
+  const cleanMediaId = typeof mediaId === 'string' ? mediaId.trim() : '';
+  if (!cleanMediaId) {
+    throw new Error('ID de mídia obrigatório para criptografia.');
+  }
+  if (!(rawBytes instanceof Uint8Array) || rawBytes.byteLength === 0) {
+    throw new Error('Conteúdo de mídia vazio para criptografia.');
+  }
+
+  const subtle = getSubtle();
+  const mediaKey = new Uint8Array(AES_KEY_LENGTH);
+  const mediaIv = new Uint8Array(AES_IV_LENGTH);
+  globalThis.crypto.getRandomValues(mediaKey);
+  globalThis.crypto.getRandomValues(mediaIv);
+
+  const aesKey = await subtle.importKey(
+    'raw',
+    toArrayBuffer(mediaKey),
+    { name: 'AES-GCM' },
+    false,
+    ['encrypt']
+  );
+
+  const aad = buildMediaAad(cleanMediaId);
+  const encryptedBuf = await subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toArrayBuffer(mediaIv),
+      additionalData: toArrayBuffer(aad),
+      tagLength: AES_TAG_BITS
+    },
+    aesKey,
+    toArrayBuffer(rawBytes)
+  );
+
+  return {
+    encryptedBytes: new Uint8Array(encryptedBuf),
+    relayKeyB64: bytesToBase64(mediaKey),
+    relayIvB64: bytesToBase64(mediaIv)
+  };
+}
+
+/**
+ * Decrypts AES-256-GCM media bytes encrypted under screenlink-media-v1.
+ * Returns null cleanly on invalid inputs, mismatched AAD, or auth tag failure.
+ */
+export async function decryptMediaBytes(
+  mediaId: string,
+  encryptedBytes: Uint8Array,
+  relayKeyB64: string,
+  relayIvB64: string
+): Promise<Uint8Array | null> {
+  try {
+    const cleanMediaId = typeof mediaId === 'string' ? mediaId.trim() : '';
+    if (!cleanMediaId) return null;
+    if (!(encryptedBytes instanceof Uint8Array) || encryptedBytes.byteLength <= AES_TAG_BYTES) {
+      return null;
+    }
+    if (typeof relayKeyB64 !== 'string' || typeof relayIvB64 !== 'string') return null;
+
+    const mediaKey = base64ToBytes(relayKeyB64);
+    const mediaIv = base64ToBytes(relayIvB64);
+    if (mediaKey.byteLength !== AES_KEY_LENGTH || mediaIv.byteLength !== AES_IV_LENGTH) {
+      return null;
+    }
+
+    const subtle = getSubtle();
+    const aesKey = await subtle.importKey(
+      'raw',
+      toArrayBuffer(mediaKey),
+      { name: 'AES-GCM' },
+      false,
+      ['decrypt']
+    );
+
+    const aad = buildMediaAad(cleanMediaId);
+    const plainBuf = await subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: toArrayBuffer(mediaIv),
+        additionalData: toArrayBuffer(aad),
+        tagLength: AES_TAG_BITS
+      },
+      aesKey,
+      toArrayBuffer(encryptedBytes)
+    );
+
+    return new Uint8Array(plainBuf);
   } catch {
     return null;
   }

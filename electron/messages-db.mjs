@@ -5,10 +5,14 @@ import { DatabaseSync } from 'node:sqlite';
 const ALLOWED_KINDS = new Set(['dm', 'room']);
 const ALLOWED_DELIVERIES = new Set(['pending', 'sent', 'delivered', 'failed']);
 const ALLOWED_MEDIA_KINDS = new Set(['image', 'video', 'audio']);
+const QUERY_MEDIA_KINDS = new Set(['image', 'photo', 'video', 'audio']);
+const URL_TEXT_PATTERN = /https?:\/\/[^\s<>"')]+/i;
 const ALLOWED_MEDIA_STATUSES = new Set(['ready', 'transferring', 'missing']);
 const CUSTOM_AVATAR = /^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+$/i;
 const MEDIA_THUMB_DATA_URL = /^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+$/i;
 const SAFE_MEDIA_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_MEDIA_RELAY_PATH = /^[A-Za-z0-9_-]{8,64}\/[A-Za-z0-9_-]{8,64}\/[A-Za-z0-9_-]{1,128}\.bin$/;
+const SAFE_RELAY_B64 = /^[A-Za-z0-9+/=]+$/;
 
 const MAX_ID_LENGTH = 128;
 const MAX_TITLE_LENGTH = 80;
@@ -67,6 +71,9 @@ const MIGRATION_COLUMNS = Object.freeze([
   ['media_duration_ms', 'INTEGER'],
   ['media_thumb', 'TEXT'],
   ['media_status', 'TEXT'],
+  ['media_relay_path', 'TEXT'],
+  ['media_relay_key', 'TEXT'],
+  ['media_relay_iv', 'TEXT'],
   ['reply_to_id', 'TEXT'],
   ['reply_to_sender', 'TEXT'],
   ['reply_to_text', 'TEXT'],
@@ -155,6 +162,38 @@ function sanitizeLimit(value) {
   return Math.min(MAX_MESSAGE_LIMIT, Math.max(1, Math.trunc(num)));
 }
 
+function sanitizeWindowLimit(value, fallback = 40, min = 0) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(MAX_MESSAGE_LIMIT, Math.max(min, Math.trunc(num)));
+}
+
+function sanitizeCursor(beforeSentAt, beforeId) {
+  if (beforeSentAt === undefined || beforeSentAt === null || beforeSentAt === '') return null;
+  const sentAt = Number(beforeSentAt);
+  if (!Number.isFinite(sentAt) || sentAt < 0) return null;
+  const id = typeof beforeId === 'string' ? sanitizeId(beforeId) : '';
+  if (!id) return null;
+  return { sentAt: Math.trunc(sentAt), id };
+}
+
+function isRowStrictlyOlderThanCursor(row, cursor) {
+  const rowSentAt = Number(row.sent_at || 0);
+  const rowId = String(row.id);
+  if (rowSentAt !== cursor.sentAt) return rowSentAt < cursor.sentAt;
+  return rowId < cursor.id;
+}
+
+function rowHasMedia(row) {
+  if (!row.media_kind || typeof row.media_kind !== 'string') return false;
+  const kind = row.media_kind.trim().toLowerCase();
+  return kind.length > 0 && (QUERY_MEDIA_KINDS.has(kind) || kind !== '');
+}
+
+function rowHasUrl(row) {
+  return Boolean(row.text && URL_TEXT_PATTERN.test(String(row.text)));
+}
+
 function sanitizeMediaId(value) {
   const cleaned = String(value ?? '').trim();
   if (!SAFE_MEDIA_ID.test(cleaned)) {
@@ -192,6 +231,27 @@ function sanitizeMediaThumb(value) {
 function sanitizeMediaStatus(value, fallback = 'missing') {
   if (typeof value === 'string' && ALLOWED_MEDIA_STATUSES.has(value)) return value;
   return fallback;
+}
+
+function sanitizeMediaRelayPath(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || !SAFE_MEDIA_RELAY_PATH.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeMediaRelayKey(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length < 40 || trimmed.length > 64 || !SAFE_RELAY_B64.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeMediaRelayIv(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length < 12 || trimmed.length > 32 || !SAFE_RELAY_B64.test(trimmed)) return null;
+  return trimmed;
 }
 
 function sanitizeReactionEmoji(value) {
@@ -279,6 +339,9 @@ function sanitizeMediaInput(media, mediaDir) {
   const durationMs = sanitizeOptionalInt(media.durationMs);
   const thumb = sanitizeMediaThumb(media.thumbBase64);
   const status = sanitizeMediaStatus(media.status, safePath ? 'ready' : 'transferring');
+  const relayPath = sanitizeMediaRelayPath(media.relayPath);
+  const relayKeyB64 = sanitizeMediaRelayKey(media.relayKeyB64);
+  const relayIvB64 = sanitizeMediaRelayIv(media.relayIvB64);
 
   return {
     id,
@@ -291,7 +354,10 @@ function sanitizeMediaInput(media, mediaDir) {
     height,
     durationMs,
     thumb,
-    status
+    status,
+    relayPath,
+    relayKeyB64,
+    relayIvB64
   };
 }
 
@@ -349,6 +415,9 @@ function mapMessageRow(row) {
     if (row.media_height !== null && row.media_height !== undefined) media.height = Number(row.media_height);
     if (row.media_duration_ms !== null && row.media_duration_ms !== undefined) media.durationMs = Number(row.media_duration_ms);
     if (row.media_thumb) media.thumbBase64 = String(row.media_thumb);
+    if (row.media_relay_path) media.relayPath = String(row.media_relay_path);
+    if (row.media_relay_key) media.relayKeyB64 = String(row.media_relay_key);
+    if (row.media_relay_iv) media.relayIvB64 = String(row.media_relay_iv);
     msg.media = media;
   }
 
@@ -372,6 +441,7 @@ const MESSAGE_SELECT_COLUMNS = `
   id, conversation_id, sender_id, sender_name, text, sent_at, is_system, delivery,
   media_id, media_kind, media_mime, media_path, media_name, media_size,
   media_width, media_height, media_duration_ms, media_thumb, media_status,
+  media_relay_path, media_relay_key, media_relay_iv,
   reply_to_id, reply_to_sender, reply_to_text, reactions_json
 `;
 
@@ -409,6 +479,7 @@ export function createMessagesDb(dbPath) {
       delivery TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_messages_conv_time ON messages(conversation_id, sent_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_messages_conv_sent_id ON messages(conversation_id, sent_at DESC, id DESC);
   `);
 
   // Idempotent schema migration for existing v1 databases
@@ -542,6 +613,48 @@ export function createMessagesDb(dbPath) {
     ORDER BY sent_at ASC, _rid ASC
   `);
 
+  const stmtGetMessagesPageFirst = database.prepare(`
+    SELECT ${MESSAGE_SELECT_COLUMNS}
+    FROM messages
+    WHERE conversation_id = ?
+    ORDER BY sent_at DESC, id DESC
+    LIMIT ?
+  `);
+
+  const stmtGetMessagesPageBefore = database.prepare(`
+    SELECT ${MESSAGE_SELECT_COLUMNS}
+    FROM messages
+    WHERE conversation_id = ? AND (sent_at < ? OR (sent_at = ? AND id < ?))
+    ORDER BY sent_at DESC, id DESC
+    LIMIT ?
+  `);
+
+  const stmtGetMessagesAroundNewer = database.prepare(`
+    SELECT ${MESSAGE_SELECT_COLUMNS}
+    FROM messages
+    WHERE conversation_id = ? AND (sent_at > ? OR (sent_at = ? AND id > ?))
+    ORDER BY sent_at ASC, id ASC
+    LIMIT ?
+  `);
+
+  const stmtGetAllConvNonSystemDesc = database.prepare(`
+    SELECT ${MESSAGE_SELECT_COLUMNS}
+    FROM messages
+    WHERE conversation_id = ? AND is_system = 0
+    ORDER BY sent_at DESC, id DESC
+  `);
+
+  const stmtGetConvMediaAndLinksDesc = database.prepare(`
+    SELECT ${MESSAGE_SELECT_COLUMNS}
+    FROM messages
+    WHERE conversation_id = ? AND is_system = 0 AND (
+      (media_kind IS NOT NULL AND media_kind != '')
+      OR LOWER(text) LIKE '%http://%'
+      OR LOWER(text) LIKE '%https://%'
+    )
+    ORDER BY sent_at DESC, id DESC
+  `);
+
   const stmtGetLatestMessage = database.prepare(`
     SELECT text, sent_at, media_kind
     FROM messages
@@ -567,9 +680,10 @@ export function createMessagesDb(dbPath) {
       id, conversation_id, sender_id, sender_name, text, sent_at, is_system, delivery,
       media_id, media_kind, media_mime, media_path, media_name, media_size,
       media_width, media_height, media_duration_ms, media_thumb, media_status,
+      media_relay_path, media_relay_key, media_relay_iv,
       reply_to_id, reply_to_sender, reply_to_text, reactions_json
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const stmtUpdateDelivery = database.prepare(`
@@ -735,6 +849,151 @@ export function createMessagesDb(dbPath) {
       const safeLimit = sanitizeLimit(limit);
       return stmtGetMessages.all(id, safeLimit).map(mapMessageRow);
     },
+    getMessagesPage(conversationId, options = {}) {
+      const id = sanitizeId(conversationId);
+      if (!id) return { messages: [], hasMore: false, nextCursor: null };
+      const limit = sanitizeWindowLimit(options?.limit, 100, 1);
+      const cursor = sanitizeCursor(options?.beforeSentAt, options?.beforeId);
+      const rows = cursor
+        ? stmtGetMessagesPageBefore.all(id, cursor.sentAt, cursor.sentAt, cursor.id, limit + 1)
+        : stmtGetMessagesPageFirst.all(id, limit + 1);
+      const hasMore = rows.length > limit;
+      const pageDesc = hasMore ? rows.slice(0, limit) : rows;
+      const messages = pageDesc.reverse().map(mapMessageRow);
+      const oldest = messages[0];
+      return {
+        messages,
+        hasMore,
+        nextCursor: hasMore && oldest ? { sentAt: oldest.sentAt, id: oldest.id } : null
+      };
+    },
+    searchMessages(conversationId, query, options = {}) {
+      const id = sanitizeId(conversationId);
+      const trimmed = String(query ?? '').trim();
+      if (!id || !trimmed) {
+        return { messages: [], totalMatches: 0, hasMore: false, nextCursor: null };
+      }
+      const qLower = trimmed.toLowerCase();
+      const limit = sanitizeWindowLimit(options?.limit, 100, 1);
+      const cursor = sanitizeCursor(options?.beforeSentAt, options?.beforeId);
+
+      const candidates = stmtGetAllConvNonSystemDesc.all(id);
+      const allMatches = [];
+      for (const row of candidates) {
+        const text = row.text ? String(row.text).toLowerCase() : '';
+        const mediaName = row.media_name ? String(row.media_name).toLowerCase() : '';
+        if ((text && text.includes(qLower)) || (mediaName && mediaName.includes(qLower))) {
+          allMatches.push(row);
+        }
+      }
+
+      const totalMatches = allMatches.length;
+      const eligible = cursor
+        ? allMatches.filter(row => isRowStrictlyOlderThanCursor(row, cursor))
+        : allMatches;
+      const hasMore = eligible.length > limit;
+      const pageRows = hasMore ? eligible.slice(0, limit) : eligible;
+      const messages = pageRows.map(mapMessageRow);
+      const oldest = messages[messages.length - 1];
+      return {
+        messages,
+        totalMatches,
+        hasMore,
+        nextCursor: hasMore && oldest ? { sentAt: oldest.sentAt, id: oldest.id } : null
+      };
+    },
+    listMediaAndLinks(conversationId, options = {}) {
+      const id = sanitizeId(conversationId);
+      if (!id) return { items: [], hasMore: false, nextCursor: null };
+      const kind = options?.kind === 'media' || options?.kind === 'links' ? options.kind : 'all';
+      const limit = sanitizeWindowLimit(options?.limit, 50, 1);
+      const cursor = sanitizeCursor(options?.beforeSentAt, options?.beforeId);
+      const dateFrom = options?.dateFrom !== undefined && options?.dateFrom !== null && Number.isFinite(Number(options.dateFrom))
+        ? Math.trunc(Number(options.dateFrom))
+        : null;
+      const dateTo = options?.dateTo !== undefined && options?.dateTo !== null && Number.isFinite(Number(options.dateTo))
+        ? Math.trunc(Number(options.dateTo))
+        : null;
+
+      const candidates = stmtGetConvMediaAndLinksDesc.all(id);
+      const filtered = [];
+      for (const row of candidates) {
+        const sentAt = Number(row.sent_at || 0);
+        if (dateFrom !== null && sentAt < dateFrom) continue;
+        if (dateTo !== null && sentAt > dateTo) continue;
+        const hasMedia = rowHasMedia(row);
+        const hasUrl = rowHasUrl(row);
+        if (kind === 'media' && !hasMedia) continue;
+        if (kind === 'links' && !hasUrl) continue;
+        if (kind === 'all' && !hasMedia && !hasUrl) continue;
+        if (cursor && !isRowStrictlyOlderThanCursor(row, cursor)) continue;
+        filtered.push(row);
+        if (filtered.length > limit) break;
+      }
+
+      const hasMore = filtered.length > limit;
+      const pageRows = hasMore ? filtered.slice(0, limit) : filtered;
+      const items = pageRows.map(mapMessageRow);
+      const oldest = items[items.length - 1];
+      return {
+        items,
+        hasMore,
+        nextCursor: hasMore && oldest ? { sentAt: oldest.sentAt, id: oldest.id } : null
+      };
+    },
+    getMessagesAround(conversationId, messageId, options = {}) {
+      const id = sanitizeId(conversationId);
+      const targetId = sanitizeId(messageId);
+      if (!id || !targetId) {
+        return {
+          found: false,
+          messages: [],
+          hasOlder: false,
+          olderCursor: null,
+          hasNewer: false,
+          newerCursor: null
+        };
+      }
+      const targetRow = stmtGetMessage.get(targetId);
+      if (!targetRow || String(targetRow.conversation_id) !== id) {
+        return {
+          found: false,
+          messages: [],
+          hasOlder: false,
+          olderCursor: null,
+          hasNewer: false,
+          newerCursor: null
+        };
+      }
+
+      const beforeLimit = sanitizeWindowLimit(options?.beforeLimit, 40, 0);
+      const afterLimit = sanitizeWindowLimit(options?.afterLimit, 40, 0);
+      const targetSentAt = Number(targetRow.sent_at || 0);
+      const targetRowId = String(targetRow.id);
+
+      const olderRaw = stmtGetMessagesPageBefore.all(id, targetSentAt, targetSentAt, targetRowId, beforeLimit + 1);
+      const hasOlder = olderRaw.length > beforeLimit;
+      const olderAsc = (hasOlder ? olderRaw.slice(0, beforeLimit) : olderRaw).reverse().map(mapMessageRow);
+      const olderCursor = hasOlder && olderAsc.length > 0
+        ? { sentAt: olderAsc[0].sentAt, id: olderAsc[0].id }
+        : null;
+
+      const newerRaw = stmtGetMessagesAroundNewer.all(id, targetSentAt, targetSentAt, targetRowId, afterLimit + 1);
+      const hasNewer = newerRaw.length > afterLimit;
+      const newerAsc = (hasNewer ? newerRaw.slice(0, afterLimit) : newerRaw).map(mapMessageRow);
+      const newerCursor = hasNewer && newerAsc.length > 0
+        ? { sentAt: newerAsc[newerAsc.length - 1].sentAt, id: newerAsc[newerAsc.length - 1].id }
+        : null;
+
+      return {
+        found: true,
+        messages: [...olderAsc, mapMessageRow(targetRow), ...newerAsc],
+        hasOlder,
+        olderCursor,
+        hasNewer,
+        newerCursor
+      };
+    },
     saveMessage(message, options = {}) {
       if (!message || typeof message !== 'object') {
         throw new Error('Mensagem inválida.');
@@ -789,6 +1048,9 @@ export function createMessagesDb(dbPath) {
           media?.durationMs ?? null,
           media?.thumb ?? null,
           media?.status ?? null,
+          media?.relayPath ?? null,
+          media?.relayKeyB64 ?? null,
+          media?.relayIvB64 ?? null,
           replyTo?.id ?? null,
           replyTo?.senderName ?? null,
           replyTo?.text ?? null,
@@ -916,6 +1178,18 @@ export function createMessagesDb(dbPath) {
       if ('thumbBase64' in patch) {
         sets.push('media_thumb = ?');
         values.push(sanitizeMediaThumb(patch.thumbBase64));
+      }
+      if ('relayPath' in patch) {
+        sets.push('media_relay_path = ?');
+        values.push(sanitizeMediaRelayPath(patch.relayPath));
+      }
+      if ('relayKeyB64' in patch) {
+        sets.push('media_relay_key = ?');
+        values.push(sanitizeMediaRelayKey(patch.relayKeyB64));
+      }
+      if ('relayIvB64' in patch) {
+        sets.push('media_relay_iv = ?');
+        values.push(sanitizeMediaRelayIv(patch.relayIvB64));
       }
 
       if (sets.length === 0) return false;
@@ -1194,6 +1468,10 @@ const IPC_CHANNELS = Object.freeze({
   listConversations: 'screenlink:messages:list-conversations',
   upsertConversation: 'screenlink:messages:upsert-conversation',
   getMessages: 'screenlink:messages:get-messages',
+  getMessagesPage: 'screenlink:messages:get-messages-page',
+  searchMessages: 'screenlink:messages:search-messages',
+  listMediaAndLinks: 'screenlink:messages:list-media-and-links',
+  getMessagesAround: 'screenlink:messages:get-messages-around',
   saveMessage: 'screenlink:messages:save-message',
   saveMedia: 'screenlink:messages:save-media',
   readMedia: 'screenlink:messages:read-media',
@@ -1246,6 +1524,26 @@ export function registerMessagesDbIpc({
   ipcMain.handle(IPC_CHANNELS.getMessages, (event, conversationId, limit) => {
     assertTrusted(event);
     return ensureDb().getMessages(conversationId, limit);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.getMessagesPage, (event, conversationId, options) => {
+    assertTrusted(event);
+    return ensureDb().getMessagesPage(conversationId, options);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.searchMessages, (event, conversationId, query, options) => {
+    assertTrusted(event);
+    return ensureDb().searchMessages(conversationId, query, options);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.listMediaAndLinks, (event, conversationId, options) => {
+    assertTrusted(event);
+    return ensureDb().listMediaAndLinks(conversationId, options);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.getMessagesAround, (event, conversationId, messageId, options) => {
+    assertTrusted(event);
+    return ensureDb().getMessagesAround(conversationId, messageId, options);
   });
 
   ipcMain.handle(IPC_CHANNELS.saveMessage, (event, message, options) => {

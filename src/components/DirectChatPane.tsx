@@ -20,11 +20,20 @@ import { Icon } from './Icons';
 import { MediaLightbox, type MediaLightboxItem } from './MediaLightbox';
 import {
   loadLocalMediaObjectUrl,
+  searchMessages,
   type LocalMediaAttachment,
   type LocalMessage,
   type LocalMessageDelivery,
-  type LocalReplyPreview
+  type LocalReplyPreview,
+  type MessageCursor
 } from '../localMessageStore';
+import {
+  createAsyncRequestGuard,
+  createDraftRegistry,
+  makeDmScopeKey,
+  type DmLoadStatus
+} from '../dmStateGuards';
+import { acquireVoiceRecordingStream } from '../voiceMicPreference';
 import {
   formatMediaDuration,
   formatMediaSize,
@@ -656,6 +665,21 @@ export interface DirectChatPaneProps {
   peerActivity?: 'typing' | 'recording' | null;
   selfUserId: string;
   messages: LocalMessage[];
+  historyStatus?: DmLoadStatus;
+  historyError?: string;
+  hasOlder?: boolean;
+  loadingOlder?: boolean;
+  hasNewer?: boolean;
+  onLoadOlder?: () => Promise<void> | void;
+  onJumpToLatest?: () => Promise<void> | void;
+  onJumpToMessage?: (messageId: string) => Promise<boolean>;
+  preferredMicDeviceId?: string;
+  audioDevices?: MediaDeviceInfo[];
+  searchTrigger?: number;
+  composerFocusTrigger?: number;
+  onRetryLoadHistory?: () => void;
+  clearingHistory?: boolean;
+  clearingMedia?: boolean;
   transferProgress?: Record<string, number>;
   externalNotice?: { id: number; text: string } | null;
   inRoom: boolean;
@@ -693,6 +717,21 @@ export const DirectChatPane = memo(function DirectChatPane({
   peerActivity = null,
   selfUserId,
   messages,
+  historyStatus = 'ready',
+  historyError = '',
+  hasOlder = false,
+  loadingOlder = false,
+  hasNewer = false,
+  onLoadOlder,
+  onJumpToLatest,
+  onJumpToMessage,
+  preferredMicDeviceId = '',
+  audioDevices = [],
+  searchTrigger = 0,
+  composerFocusTrigger = 0,
+  onRetryLoadHistory,
+  clearingHistory = false,
+  clearingMedia = false,
   transferProgress,
   externalNotice,
   inRoom,
@@ -711,8 +750,10 @@ export const DirectChatPane = memo(function DirectChatPane({
   onRequestMedia,
   onActivityChange
 }: DirectChatPaneProps) {
+  const scopeKey = makeDmScopeKey(selfUserId, conversationId);
   const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
+  const [sendingScopeKeys, setSendingScopeKeys] = useState<Set<string>>(() => new Set());
+  const sending = sendingScopeKeys.has(scopeKey);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -722,6 +763,11 @@ export const DirectChatPane = memo(function DirectChatPane({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchIndex, setSearchIndex] = useState(0);
+  const [searchResultIds, setSearchResultIds] = useState<string[]>([]);
+  const [searchTotalMatches, setSearchTotalMatches] = useState(0);
+  const [searchHasMore, setSearchHasMore] = useState(false);
+  const [searchNextCursor, setSearchNextCursor] = useState<MessageCursor | null>(null);
+  const [searchLoading, setSearchLoading] = useState(false);
   const [jumpHighlightId, setJumpHighlightId] = useState<string | null>(null);
   const [replyTarget, setReplyTarget] = useState<LocalReplyPreview | null>(null);
   const [pendingMedia, setPendingMedia] = useState<PendingMediaDraft | null>(null);
@@ -731,6 +777,7 @@ export const DirectChatPane = memo(function DirectChatPane({
   const [lightboxItem, setLightboxItem] = useState<MediaLightboxItem | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
+  const [activeMicLabel, setActiveMicLabel] = useState('');
   const [recordElapsedMs, setRecordElapsedMs] = useState(0);
   const [recordLevels, setRecordLevels] = useState<number[]>(INITIAL_RECORD_LEVELS);
 
@@ -739,6 +786,12 @@ export const DirectChatPane = memo(function DirectChatPane({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const menuAnchorRef = useRef<HTMLDivElement>(null);
   const jumpHighlightTimerRef = useRef<number | null>(null);
+  const pendingJumpHighlightIdRef = useRef<string | null>(null);
+  const scrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const searchGuardRef = useRef(createAsyncRequestGuard());
+  const searchDebounceRef = useRef<number | null>(null);
+  const lastSearchTriggerRef = useRef(searchTrigger);
+  const lastComposerFocusTriggerRef = useRef(composerFocusTrigger);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const emojiAnchorRef = useRef<HTMLDivElement>(null);
   const emojiPanelRef = useRef<HTMLElement>(null);
@@ -760,7 +813,80 @@ export const DirectChatPane = memo(function DirectChatPane({
   const recordMimeRef = useRef('audio/webm');
   const recordReplyRef = useRef<LocalReplyPreview | undefined>(undefined);
   const recordPeerRef = useRef(peerUserId);
+  const recordScopeRef = useRef(scopeKey);
   const isRecordingRef = useRef(false);
+  const scopeKeyRef = useRef(scopeKey);
+  const prevScopeKeyRef = useRef(scopeKey);
+  const prevAccountRef = useRef(selfUserId);
+  const draftRegistryRef = useRef(createDraftRegistry());
+  const draftRef = useRef(draft);
+  const replyTargetRef = useRef(replyTarget);
+  const sendingScopeKeysRef = useRef<Set<string>>(sendingScopeKeys);
+  const noticeByScopeRef = useRef<Map<string, string>>(new Map());
+  const seenExternalNoticeIdsRef = useRef<Set<number>>(new Set());
+  const micRequestGuardRef = useRef(createAsyncRequestGuard());
+  const micRequestPendingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  scopeKeyRef.current = scopeKey;
+  draftRef.current = draft;
+  replyTargetRef.current = replyTarget;
+  sendingScopeKeysRef.current = sendingScopeKeys;
+
+  const setSendingForScope = useCallback((targetScope: string, active: boolean) => {
+    setSendingScopeKeys(prev => {
+      const has = prev.has(targetScope);
+      if (active === has) return prev;
+      const next = new Set(prev);
+      if (active) next.add(targetScope);
+      else next.delete(targetScope);
+      sendingScopeKeysRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const setNoticeForScope = useCallback((targetScope: string, text: string) => {
+    if (!targetScope) return;
+    if (text) noticeByScopeRef.current.set(targetScope, text);
+    else noticeByScopeRef.current.delete(targetScope);
+    if (mountedRef.current && scopeKeyRef.current === targetScope) {
+      setMediaNotice(text);
+    }
+  }, []);
+
+  const commitDraft = useCallback((nextDraft: string, targetScope = scopeKeyRef.current) => {
+    draftRegistryRef.current.set(targetScope, {
+      draft: nextDraft,
+      replyTarget: targetScope === scopeKeyRef.current
+        ? replyTargetRef.current
+        : draftRegistryRef.current.get(targetScope).replyTarget
+    });
+    if (mountedRef.current && scopeKeyRef.current === targetScope) {
+      draftRef.current = nextDraft;
+      setDraft(nextDraft);
+    }
+  }, []);
+
+  const commitReplyTarget = useCallback((nextReply: LocalReplyPreview | null, targetScope = scopeKeyRef.current) => {
+    draftRegistryRef.current.set(targetScope, {
+      draft: targetScope === scopeKeyRef.current
+        ? draftRef.current
+        : draftRegistryRef.current.get(targetScope).draft,
+      replyTarget: nextReply
+    });
+    if (mountedRef.current && scopeKeyRef.current === targetScope) {
+      replyTargetRef.current = nextReply;
+      setReplyTarget(nextReply);
+    }
+  }, []);
+
+  const resizeTextarea = useCallback((el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    el.style.height = '0px';
+    const next = Math.min(120, Math.max(22, el.scrollHeight));
+    el.style.height = `${next}px`;
+    el.style.overflowY = el.scrollHeight > 120 ? 'auto' : 'hidden';
+  }, []);
 
   const cleanupRecordingResources = useCallback(() => {
     if (recordRafRef.current !== null) {
@@ -823,6 +949,8 @@ export const DirectChatPane = memo(function DirectChatPane({
   }, [onActivityChange, peerUserId]);
 
   const cancelRecording = useCallback(() => {
+    micRequestGuardRef.current.invalidate();
+    micRequestPendingRef.current = false;
     recordCancelRef.current = true;
     const wasRecording = isRecordingRef.current;
     const targetPeer = recordPeerRef.current;
@@ -840,6 +968,7 @@ export const DirectChatPane = memo(function DirectChatPane({
     cleanupRecordingResources();
     isRecordingRef.current = false;
     setIsRecording(false);
+    setActiveMicLabel('');
     setRecordElapsedMs(0);
     setRecordLevels(INITIAL_RECORD_LEVELS);
     if (wasRecording) {
@@ -862,24 +991,48 @@ export const DirectChatPane = memo(function DirectChatPane({
   }, [cancelRecording]);
 
   const startRecording = useCallback(async () => {
-    if (isRecordingRef.current || sending) return;
+    const originScope = scopeKeyRef.current;
+    const originPeer = peerUserId;
+    if (isRecordingRef.current || micRequestPendingRef.current || sendingScopeKeysRef.current.has(originScope)) return;
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setMediaNotice('Gravação de áudio indisponível neste dispositivo.');
+      setNoticeForScope(originScope, 'Gravação de áudio indisponível neste dispositivo.');
       return;
     }
     if (activeAudioPauseFn) {
       activeAudioPauseFn();
     }
     setEmojiOpen(false);
-    setMediaNotice('');
-    emitActivity(null);
+    setNoticeForScope(originScope, '');
+    emitActivity(null, originPeer);
 
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      setMediaNotice('Permita o acesso ao microfone para gravar áudio.');
+    const { token } = micRequestGuardRef.current.begin(originScope);
+    micRequestPendingRef.current = true;
+
+    const micResult = await acquireVoiceRecordingStream({
+      preferredDeviceId: preferredMicDeviceId,
+      availableDevices: audioDevices,
+      getUserMedia: constraints => navigator.mediaDevices.getUserMedia(constraints)
+    });
+
+    if (micRequestGuardRef.current.isCurrent(token, originScope)) {
+      micRequestPendingRef.current = false;
+    }
+
+    if (!micResult.ok) {
+      if (mountedRef.current && scopeKeyRef.current === originScope && micRequestGuardRef.current.isCurrent(token, originScope)) {
+        setNoticeForScope(originScope, micResult.message);
+      }
       return;
+    }
+
+    const stream = micResult.stream;
+    if (!mountedRef.current || !micRequestGuardRef.current.isCurrent(token, scopeKeyRef.current)) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
+
+    if (micResult.notice) {
+      setNoticeForScope(originScope, micResult.notice);
     }
 
     const { recorderMime, normalizedMime } = pickSupportedAudioRecorderMime();
@@ -893,7 +1046,7 @@ export const DirectChatPane = memo(function DirectChatPane({
         recorder = new MediaRecorder(stream);
       } catch {
         for (const track of stream.getTracks()) track.stop();
-        setMediaNotice('Não foi possível iniciar o gravador de áudio.');
+        setNoticeForScope(originScope, 'Não foi possível iniciar o gravador de áudio.');
         return;
       }
     }
@@ -903,11 +1056,13 @@ export const DirectChatPane = memo(function DirectChatPane({
     recordChunksRef.current = [];
     recordCancelRef.current = false;
     recordMimeRef.current = normalizedMime;
-    recordReplyRef.current = replyTarget ?? undefined;
-    recordPeerRef.current = peerUserId;
+    recordReplyRef.current = replyTargetRef.current ?? undefined;
+    recordPeerRef.current = originPeer;
+    recordScopeRef.current = originScope;
     recordStartedAtRef.current = Date.now();
     isRecordingRef.current = true;
     setIsRecording(true);
+    setActiveMicLabel(micResult.deviceLabel);
     setRecordElapsedMs(0);
 
     try {
@@ -948,7 +1103,7 @@ export const DirectChatPane = memo(function DirectChatPane({
       }
     }, 200);
 
-    emitActivity('recording', peerUserId);
+    emitActivity('recording', originPeer);
     recordActivityTimerRef.current = window.setInterval(() => {
       if (isRecordingRef.current) {
         emitActivity('recording', recordPeerRef.current);
@@ -967,6 +1122,7 @@ export const DirectChatPane = memo(function DirectChatPane({
       const elapsed = Math.max(0, Date.now() - recordStartedAtRef.current);
       const mime = recordMimeRef.current || 'audio/webm';
       const targetPeer = recordPeerRef.current;
+      const targetScope = recordScopeRef.current || originScope;
       const replySnapshot = recordReplyRef.current;
 
       mediaRecorderRef.current = null;
@@ -974,28 +1130,33 @@ export const DirectChatPane = memo(function DirectChatPane({
       recordReplyRef.current = undefined;
       cleanupRecordingResources();
       isRecordingRef.current = false;
-      setIsRecording(false);
-      setRecordElapsedMs(0);
-      setRecordLevels(INITIAL_RECORD_LEVELS);
+      if (mountedRef.current) {
+        setIsRecording(false);
+        setActiveMicLabel('');
+        setRecordElapsedMs(0);
+        setRecordLevels(INITIAL_RECORD_LEVELS);
+      }
       emitActivity(null, targetPeer);
 
       if (cancelled || chunks.length === 0) return;
       const blob = new Blob(chunks, { type: mime });
       if (blob.size === 0) return;
       if (blob.size > MAX_AUDIO_BYTES) {
-        setMediaNotice(MAX_AUDIO_SIZE_ERROR);
+        setNoticeForScope(targetScope, MAX_AUDIO_SIZE_ERROR);
         return;
       }
 
-      setReplyTarget(null);
-      stickToBottomRef.current = true;
-      setSending(true);
+      if (scopeKeyRef.current === targetScope) {
+        commitReplyTarget(null, targetScope);
+        stickToBottomRef.current = true;
+      }
+      setSendingForScope(targetScope, true);
       void onSendAudio(targetPeer, blob, Math.min(MAX_AUDIO_DURATION_MS, Math.max(300, elapsed)), replySnapshot)
         .catch(err => {
-          setMediaNotice(err instanceof Error ? err.message : 'Não foi possível enviar o áudio.');
+          setNoticeForScope(targetScope, err instanceof Error ? err.message : 'Não foi possível enviar o áudio.');
         })
         .finally(() => {
-          setSending(false);
+          setSendingForScope(targetScope, false);
         });
     };
 
@@ -1003,16 +1164,18 @@ export const DirectChatPane = memo(function DirectChatPane({
       recorder.start(250);
     } catch {
       cancelRecording();
-      setMediaNotice('Não foi possível iniciar a gravação.');
+      setNoticeForScope(originScope, 'Não foi possível iniciar a gravação.');
     }
-  }, [cancelRecording, cleanupRecordingResources, emitActivity, finishRecording, onSendAudio, peerUserId, replyTarget, sending]);
+  }, [audioDevices, cancelRecording, cleanupRecordingResources, commitReplyTarget, emitActivity, finishRecording, onSendAudio, peerUserId, preferredMicDeviceId, setNoticeForScope, setSendingForScope]);
 
   useEffect(() => {
     pendingMediaRef.current = pendingMedia;
   }, [pendingMedia]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       cancelRecording();
       if (pendingMediaRef.current) {
         URL.revokeObjectURL(pendingMediaRef.current.previewUrl);
@@ -1025,6 +1188,43 @@ export const DirectChatPane = memo(function DirectChatPane({
 
   useEffect(() => {
     cancelRecording();
+    if (prevAccountRef.current !== selfUserId) {
+      draftRegistryRef.current.clearAll();
+      noticeByScopeRef.current.clear();
+      seenExternalNoticeIdsRef.current.clear();
+      prevAccountRef.current = selfUserId;
+    } else if (prevScopeKeyRef.current !== scopeKey) {
+      draftRegistryRef.current.set(prevScopeKeyRef.current, {
+        draft: draftRef.current,
+        replyTarget: replyTargetRef.current
+      });
+    }
+    prevScopeKeyRef.current = scopeKey;
+    scopeKeyRef.current = scopeKey;
+
+    const restored = draftRegistryRef.current.get(scopeKey);
+    draftRef.current = restored.draft;
+    replyTargetRef.current = restored.replyTarget;
+    setDraft(restored.draft);
+    setReplyTarget(restored.replyTarget);
+    setMediaNotice(noticeByScopeRef.current.get(scopeKey) ?? '');
+
+    if (inputRef.current) {
+      if (!restored.draft) {
+        inputRef.current.style.height = '';
+        inputRef.current.style.overflowY = 'hidden';
+      } else {
+        window.requestAnimationFrame(() => resizeTextarea(inputRef.current));
+      }
+    }
+
+    searchGuardRef.current.invalidate();
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    pendingJumpHighlightIdRef.current = null;
+    scrollAnchorRef.current = null;
     setMenuOpen(false);
     setConfirmClear(false);
     setConfirmClearMedia(false);
@@ -1033,10 +1233,13 @@ export const DirectChatPane = memo(function DirectChatPane({
     setSearchOpen(false);
     setSearchQuery('');
     setSearchIndex(0);
+    setSearchResultIds([]);
+    setSearchTotalMatches(0);
+    setSearchHasMore(false);
+    setSearchNextCursor(null);
+    setSearchLoading(false);
     setJumpHighlightId(null);
     setEmojiOpen(false);
-    setReplyTarget(null);
-    setMediaNotice('');
     setDragActive(false);
     setShowScrollBottom(false);
     setPendingMedia(prev => {
@@ -1050,7 +1253,7 @@ export const DirectChatPane = memo(function DirectChatPane({
       window.clearTimeout(typingIdleTimerRef.current);
       typingIdleTimerRef.current = null;
     }
-  }, [conversationId, cancelRecording]);
+  }, [scopeKey, selfUserId, cancelRecording, resizeTextarea]);
 
   useEffect(() => {
     return () => {
@@ -1086,6 +1289,22 @@ export const DirectChatPane = memo(function DirectChatPane({
   }, [menuOpen]);
 
   useEffect(() => {
+    if (searchTrigger === lastSearchTriggerRef.current) return;
+    lastSearchTriggerRef.current = searchTrigger;
+    setSearchOpen(true);
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, [searchTrigger]);
+
+  useEffect(() => {
+    if (composerFocusTrigger === lastComposerFocusTriggerRef.current) return;
+    lastComposerFocusTriggerRef.current = composerFocusTrigger;
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  }, [composerFocusTrigger]);
+
+  useEffect(() => {
     if (!searchOpen) return undefined;
     const frame = window.requestAnimationFrame(() => searchInputRef.current?.focus());
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1094,6 +1313,12 @@ export const DirectChatPane = memo(function DirectChatPane({
         setSearchOpen(false);
         setSearchQuery('');
         setSearchIndex(0);
+        setSearchResultIds([]);
+        setSearchTotalMatches(0);
+        setSearchHasMore(false);
+        setSearchNextCursor(null);
+        setSearchLoading(false);
+        searchGuardRef.current.invalidate();
       }
     };
     document.addEventListener('keydown', onKeyDown);
@@ -1105,20 +1330,32 @@ export const DirectChatPane = memo(function DirectChatPane({
 
   useEffect(() => {
     if (!mediaNotice) return undefined;
-    const timer = window.setTimeout(() => setMediaNotice(''), 3600);
+    const targetScope = scopeKeyRef.current;
+    const timer = window.setTimeout(() => {
+      setNoticeForScope(targetScope, '');
+    }, 3600);
     return () => window.clearTimeout(timer);
-  }, [mediaNotice]);
+  }, [mediaNotice, setNoticeForScope]);
 
   useEffect(() => {
     if (!externalNotice?.text) return;
-    setMediaNotice(externalNotice.text);
-  }, [externalNotice]);
+    if (seenExternalNoticeIdsRef.current.has(externalNotice.id)) return;
+    seenExternalNoticeIdsRef.current.add(externalNotice.id);
+    setNoticeForScope(scopeKeyRef.current, externalNotice.text);
+  }, [externalNotice, setNoticeForScope]);
 
   useLayoutEffect(() => {
     const el = threadRef.current;
-    if (!el || !stickToBottomRef.current) return;
+    if (!el) return;
+    const anchor = scrollAnchorRef.current;
+    if (anchor) {
+      el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
+      scrollAnchorRef.current = null;
+      return;
+    }
+    if (!stickToBottomRef.current || hasNewer) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages.length, conversationId]);
+  }, [messages, conversationId, hasNewer]);
 
   useEffect(() => {
     if (!emojiOpen) return undefined;
@@ -1132,29 +1369,21 @@ export const DirectChatPane = memo(function DirectChatPane({
     return () => document.removeEventListener('pointerdown', dismiss);
   }, [emojiOpen]);
 
-  const resizeTextarea = useCallback((el: HTMLTextAreaElement | null) => {
-    if (!el) return;
-    el.style.height = '0px';
-    const next = Math.min(120, Math.max(22, el.scrollHeight));
-    el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight > 120 ? 'auto' : 'hidden';
-  }, []);
-
   const stageMediaFile = useCallback((file: File | null | undefined) => {
     if (!file) return;
     const isImage = file.type.startsWith('image/');
     const isVideo = file.type.startsWith('video/');
     const isAudio = file.type.startsWith('audio/');
     if (!isImage && !isVideo && !isAudio) {
-      setMediaNotice('Selecione uma foto, vídeo ou áudio.');
+      setNoticeForScope(scopeKeyRef.current, 'Selecione uma foto, vídeo ou áudio.');
       return;
     }
     if (isVideo && file.size > MAX_VIDEO_BYTES) {
-      setMediaNotice(MAX_VIDEO_SIZE_ERROR);
+      setNoticeForScope(scopeKeyRef.current, MAX_VIDEO_SIZE_ERROR);
       return;
     }
     if (isAudio && file.size > MAX_AUDIO_BYTES) {
-      setMediaNotice(MAX_AUDIO_SIZE_ERROR);
+      setNoticeForScope(scopeKeyRef.current, MAX_AUDIO_SIZE_ERROR);
       return;
     }
     const kind: 'image' | 'video' | 'audio' = isVideo ? 'video' : isAudio ? 'audio' : 'image';
@@ -1169,9 +1398,9 @@ export const DirectChatPane = memo(function DirectChatPane({
         sizeLabel: formatMediaSize(file.size)
       };
     });
-    setMediaNotice('');
+    setNoticeForScope(scopeKeyRef.current, '');
     window.requestAnimationFrame(() => inputRef.current?.focus());
-  }, []);
+  }, [setNoticeForScope]);
 
   const clearPendingMedia = useCallback(() => {
     setPendingMedia(prev => {
@@ -1252,16 +1481,21 @@ export const DirectChatPane = memo(function DirectChatPane({
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    const text = draft.replace(/\r\n?/g, '\n').trim();
+    const originScope = scopeKeyRef.current;
+    const originPeer = peerUserId;
+    const text = draftRef.current.replace(/\r\n?/g, '\n').trim();
     const mediaDraft = pendingMedia;
-    if ((!text && !mediaDraft) || sending) return;
+    if ((!text && !mediaDraft) || sendingScopeKeysRef.current.has(originScope)) return;
 
-    const replySnapshot = replyTarget ?? undefined;
-    setSending(true);
+    const replySnapshot = replyTargetRef.current ?? undefined;
+    setSendingForScope(originScope, true);
+    draftRegistryRef.current.set(originScope, { draft: '', replyTarget: null });
+    draftRef.current = '';
+    replyTargetRef.current = null;
     setDraft('');
     setEmojiOpen(false);
     setReplyTarget(null);
-    emitActivity(null);
+    emitActivity(null, originPeer);
     if (inputRef.current) {
       inputRef.current.style.height = '';
       inputRef.current.style.overflowY = 'hidden';
@@ -1272,7 +1506,7 @@ export const DirectChatPane = memo(function DirectChatPane({
     stickToBottomRef.current = true;
 
     try {
-      const ok = await onSendMessage(peerUserId, text, {
+      const ok = await onSendMessage(originPeer, text, {
         replyTo: replySnapshot,
         mediaFile: mediaDraft?.file
       });
@@ -1280,29 +1514,43 @@ export const DirectChatPane = memo(function DirectChatPane({
         URL.revokeObjectURL(mediaDraft.previewUrl);
       }
       if (!ok && text) {
-        setDraft(current => current || text);
+        const restored = draftRegistryRef.current.restoreFailedDraft(originScope, text);
+        if (restored.restored && mountedRef.current && scopeKeyRef.current === originScope) {
+          draftRef.current = restored.entry.draft;
+          setDraft(restored.entry.draft);
+          window.requestAnimationFrame(() => resizeTextarea(inputRef.current));
+        }
       }
     } catch (err) {
       if (mediaDraft) {
         URL.revokeObjectURL(mediaDraft.previewUrl);
       }
+      if (text) {
+        const restored = draftRegistryRef.current.restoreFailedDraft(originScope, text);
+        if (restored.restored && mountedRef.current && scopeKeyRef.current === originScope) {
+          draftRef.current = restored.entry.draft;
+          setDraft(restored.entry.draft);
+          window.requestAnimationFrame(() => resizeTextarea(inputRef.current));
+        }
+      }
       const message = err instanceof Error ? err.message : 'Não foi possível enviar.';
-      setMediaNotice(message);
+      setNoticeForScope(originScope, message);
     } finally {
-      setSending(false);
-      window.requestAnimationFrame(() => inputRef.current?.focus());
+      setSendingForScope(originScope, false);
+      if (mountedRef.current && scopeKeyRef.current === originScope) {
+        window.requestAnimationFrame(() => inputRef.current?.focus());
+      }
     }
   };
 
   const handleInsertEmoji = useCallback((emoji: string) => {
     const el = inputRef.current;
-    let caret = 0;
-    setDraft(current => {
-      const start = Math.min(el?.selectionStart ?? current.length, current.length);
-      const end = Math.min(el?.selectionEnd ?? current.length, current.length);
-      caret = start + emoji.length;
-      return `${current.slice(0, start)}${emoji}${current.slice(end)}`.slice(0, 4_000);
-    });
+    const current = draftRef.current;
+    const start = Math.min(el?.selectionStart ?? current.length, current.length);
+    const end = Math.min(el?.selectionEnd ?? current.length, current.length);
+    const caret = start + emoji.length;
+    const next = `${current.slice(0, start)}${emoji}${current.slice(end)}`.slice(0, 4_000);
+    commitDraft(next);
     if (!phone) setEmojiOpen(false);
     window.requestAnimationFrame(() => {
       const target = inputRef.current;
@@ -1311,29 +1559,53 @@ export const DirectChatPane = memo(function DirectChatPane({
       target.setSelectionRange(caret, caret);
       resizeTextarea(target);
     });
-  }, [phone, resizeTextarea]);
+  }, [commitDraft, phone, resizeTextarea]);
 
   const handleConfirmClear = async () => {
+    if (clearingHistory) return;
     setConfirmClear(false);
     setMenuOpen(false);
     await onClearHistory(conversationId);
   };
 
   const handleConfirmClearMedia = async () => {
-    if (!onClearConversationMedia) return;
+    if (!onClearConversationMedia || clearingMedia) return;
     setConfirmClearMedia(false);
     setMenuOpen(false);
     await onClearConversationMedia(conversationId);
   };
 
-  const scrollToMessageById = useCallback((messageId: string, withHighlight = true) => {
+  const handleLoadOlderClick = useCallback(() => {
+    if (!onLoadOlder || loadingOlder || !hasOlder) return;
+    const el = threadRef.current;
+    if (el) {
+      scrollAnchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop
+      };
+    }
+    stickToBottomRef.current = false;
+    void onLoadOlder();
+  }, [hasOlder, loadingOlder, onLoadOlder]);
+
+  const handleJumpToLatestClick = useCallback(() => {
+    stickToBottomRef.current = true;
+    scrollAnchorRef.current = null;
+    if (onJumpToLatest) {
+      void onJumpToLatest();
+    } else {
+      scrollToBottom();
+    }
+  }, [onJumpToLatest]);
+
+  const scrollToMessageById = useCallback((messageId: string, withHighlight = true): boolean => {
     const container = threadRef.current;
-    if (!container) return;
+    if (!container) return false;
     const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
       ? CSS.escape(messageId)
       : messageId.replace(/"/g, '\\"');
     const target = container.querySelector<HTMLElement>(`[data-msg-id="${safeId}"]`);
-    if (!target) return;
+    if (!target) return false;
     stickToBottomRef.current = false;
     target.scrollIntoView({ behavior: 'smooth', block: 'center' });
     if (withHighlight) {
@@ -1346,50 +1618,145 @@ export const DirectChatPane = memo(function DirectChatPane({
         jumpHighlightTimerRef.current = null;
       }, 1700);
     }
+    return true;
   }, []);
+
+  const navigateToMessage = useCallback(async (messageId: string, withHighlight = true) => {
+    if (scrollToMessageById(messageId, withHighlight)) {
+      pendingJumpHighlightIdRef.current = null;
+      return;
+    }
+    if (!onJumpToMessage) return;
+    pendingJumpHighlightIdRef.current = messageId;
+    scrollAnchorRef.current = null;
+    stickToBottomRef.current = false;
+    const found = await onJumpToMessage(messageId);
+    if (!found && pendingJumpHighlightIdRef.current === messageId) {
+      pendingJumpHighlightIdRef.current = null;
+      setNoticeForScope(scopeKeyRef.current, 'Mensagem não encontrada no histórico local.');
+    }
+  }, [onJumpToMessage, scrollToMessageById, setNoticeForScope]);
+
+  useEffect(() => {
+    const pendingId = pendingJumpHighlightIdRef.current;
+    if (!pendingId) return;
+    if (messages.some(msg => msg.id === pendingId)) {
+      const frame = window.requestAnimationFrame(() => {
+        if (scrollToMessageById(pendingId, true)) {
+          pendingJumpHighlightIdRef.current = null;
+        }
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+    return undefined;
+  }, [messages, scrollToMessageById]);
 
   const hasReadyLocalMedia = useMemo(
     () => messages.some(msg => msg.media?.status === 'ready'),
     [messages]
   );
 
-  const searchMatches = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return [] as string[];
-    const ids: string[] = [];
-    for (const msg of messages) {
-      if (msg.system) continue;
-      if (msg.text && msg.text.toLowerCase().includes(q)) {
-        ids.push(msg.id);
-      } else if (msg.media?.name && msg.media.name.toLowerCase().includes(q)) {
-        ids.push(msg.id);
-      }
+  // Real debounced full-DB search (results ordered newest-first).
+  useEffect(() => {
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
     }
-    return ids;
-  }, [messages, searchQuery]);
+    const q = searchQuery.trim();
+    if (!searchOpen || !q) {
+      searchGuardRef.current.invalidate();
+      setSearchResultIds([]);
+      setSearchTotalMatches(0);
+      setSearchHasMore(false);
+      setSearchNextCursor(null);
+      setSearchIndex(0);
+      setSearchLoading(false);
+      return undefined;
+    }
+    const targetScope = scopeKey;
+    const requestScope = `${targetScope}::${q}`;
+    const { token } = searchGuardRef.current.begin(requestScope);
+    setSearchLoading(true);
+    searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = null;
+      void searchMessages(conversationId, q, { limit: 200 })
+        .then(res => {
+          if (!searchGuardRef.current.isCurrent(token, requestScope) || scopeKeyRef.current !== targetScope) return;
+          setSearchResultIds(res.messages.map(m => m.id));
+          setSearchTotalMatches(res.totalMatches);
+          setSearchHasMore(res.hasMore);
+          setSearchNextCursor(res.nextCursor);
+          setSearchIndex(0);
+        })
+        .catch(() => {
+          if (!searchGuardRef.current.isCurrent(token, requestScope) || scopeKeyRef.current !== targetScope) return;
+          setSearchResultIds([]);
+          setSearchTotalMatches(0);
+          setSearchHasMore(false);
+          setSearchNextCursor(null);
+        })
+        .finally(() => {
+          if (searchGuardRef.current.isCurrent(token, requestScope) && scopeKeyRef.current === targetScope) {
+            setSearchLoading(false);
+          }
+        });
+    }, 180);
+    return () => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+    };
+  }, [conversationId, scopeKey, searchOpen, searchQuery]);
 
-  const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
-  const activeSearchMsgId = searchMatches.length > 0
-    ? searchMatches[Math.min(searchIndex, searchMatches.length - 1)] ?? null
+  const searchMatchSet = useMemo(() => new Set(searchResultIds), [searchResultIds]);
+  const activeSearchMsgId = searchResultIds.length > 0
+    ? searchResultIds[Math.min(searchIndex, searchResultIds.length - 1)] ?? null
     : null;
 
   useEffect(() => {
-    if (!searchQuery.trim()) {
-      setSearchIndex(0);
+    if (!searchOpen || !activeSearchMsgId) return;
+    void navigateToMessage(activeSearchMsgId, true);
+  }, [activeSearchMsgId, navigateToMessage, searchOpen]);
+
+  const handleStepSearch = useCallback(async (direction: -1 | 1) => {
+    // Results are newest-first: -1 ("Anterior" / older) advances index; +1 ("Próximo" / newer) decrements index.
+    const total = searchTotalMatches || searchResultIds.length;
+    if (total === 0) return;
+    const nextIdx = direction === -1 ? searchIndex + 1 : searchIndex - 1;
+    if (nextIdx >= searchResultIds.length && searchHasMore && searchNextCursor) {
+      const q = searchQuery.trim();
+      const targetScope = scopeKey;
+      const requestScope = `${targetScope}::${q}`;
+      const { token } = searchGuardRef.current.begin(requestScope);
+      setSearchLoading(true);
+      try {
+        const more = await searchMessages(conversationId, q, {
+          limit: 200,
+          beforeSentAt: searchNextCursor.sentAt,
+          beforeId: searchNextCursor.id
+        });
+        if (!searchGuardRef.current.isCurrent(token, requestScope) || scopeKeyRef.current !== targetScope) return;
+        const moreIds = more.messages.map(m => m.id);
+        setSearchResultIds(prev => {
+          const seen = new Set(prev);
+          return [...prev, ...moreIds.filter(id => !seen.has(id))];
+        });
+        setSearchTotalMatches(more.totalMatches);
+        setSearchHasMore(more.hasMore);
+        setSearchNextCursor(more.nextCursor);
+        setSearchIndex(nextIdx);
+      } finally {
+        if (searchGuardRef.current.isCurrent(token, requestScope) && scopeKeyRef.current === targetScope) {
+          setSearchLoading(false);
+        }
+      }
       return;
     }
-    setSearchIndex(searchMatches.length > 0 ? searchMatches.length - 1 : 0);
-  }, [searchQuery, searchMatches.length]);
-
-  useEffect(() => {
-    if (!searchOpen || !activeSearchMsgId) return;
-    scrollToMessageById(activeSearchMsgId, false);
-  }, [activeSearchMsgId, scrollToMessageById, searchOpen]);
-
-  const handleStepSearch = (direction: -1 | 1) => {
-    if (searchMatches.length === 0) return;
-    setSearchIndex(prev => (prev + direction + searchMatches.length) % searchMatches.length);
-  };
+    if (searchResultIds.length === 0) return;
+    const wrapped = (nextIdx + searchResultIds.length) % searchResultIds.length;
+    setSearchIndex(wrapped);
+  }, [conversationId, scopeKey, searchHasMore, searchIndex, searchNextCursor, searchQuery, searchResultIds.length, searchTotalMatches]);
 
   const handleStartReply = useCallback((msg: LocalMessage) => {
     const previewText = msg.text.trim()
@@ -1401,13 +1768,13 @@ export const DirectChatPane = memo(function DirectChatPane({
           : msg.media?.kind === 'image'
             ? '📷 Foto'
             : '';
-    setReplyTarget({
+    commitReplyTarget({
       id: msg.id,
       senderName: msg.senderId === selfUserId ? 'Você' : peerName,
       text: previewText
     });
     window.requestAnimationFrame(() => inputRef.current?.focus());
-  }, [peerName, selfUserId]);
+  }, [commitReplyTarget, peerName, selfUserId]);
 
   const handleCopyMessage = useCallback((msg: LocalMessage) => {
     if (!msg.text) return;
@@ -1602,8 +1969,10 @@ export const DirectChatPane = memo(function DirectChatPane({
                   <button
                     type="button"
                     role="menuitem"
+                    disabled={clearingMedia}
                     className={`sl-dm-menu-item ${confirmClearMedia ? 'is-confirming' : ''}`}
                     onClick={() => {
+                      if (clearingMedia) return;
                       if (!confirmClearMedia) {
                         setConfirmClearMedia(true);
                         setConfirmClear(false);
@@ -1613,7 +1982,13 @@ export const DirectChatPane = memo(function DirectChatPane({
                     }}
                   >
                     <Icon name="hardDrive" />
-                    <span>{confirmClearMedia ? 'Confirmar exclusão?' : 'Apagar mídias locais'}</span>
+                    <span>
+                      {clearingMedia
+                        ? 'Apagando mídias...'
+                        : confirmClearMedia
+                          ? 'Confirmar exclusão?'
+                          : 'Apagar mídias locais'}
+                    </span>
                   </button>
                 )}
 
@@ -1621,8 +1996,10 @@ export const DirectChatPane = memo(function DirectChatPane({
                   <button
                     type="button"
                     role="menuitem"
+                    disabled={clearingHistory}
                     className={`sl-dm-menu-item is-danger ${confirmClear ? 'is-confirming' : ''}`}
                     onClick={() => {
+                      if (clearingHistory) return;
                       if (!confirmClear) {
                         setConfirmClear(true);
                         setConfirmClearMedia(false);
@@ -1632,7 +2009,13 @@ export const DirectChatPane = memo(function DirectChatPane({
                     }}
                   >
                     <Icon name="trash" />
-                    <span>{confirmClear ? 'Confirmar limpeza?' : 'Limpar conversa'}</span>
+                    <span>
+                      {clearingHistory
+                        ? 'Limpando conversa...'
+                        : confirmClear
+                          ? 'Confirmar limpeza?'
+                          : 'Limpar conversa'}
+                    </span>
                   </button>
                 )}
               </div>
@@ -1653,38 +2036,40 @@ export const DirectChatPane = memo(function DirectChatPane({
               onKeyDown={event => {
                 if (event.key === 'Enter') {
                   event.preventDefault();
-                  handleStepSearch(event.shiftKey ? 1 : -1);
+                  void handleStepSearch(event.shiftKey ? 1 : -1);
                 }
               }}
-              placeholder="Buscar mensagens…"
+              placeholder="Buscar em todo o histórico…"
               aria-label="Buscar mensagens"
               autoComplete="off"
               spellCheck={false}
             />
             {searchQuery.trim() && (
               <span className="sl-dm-search-count" aria-live="polite">
-                {searchMatches.length > 0
-                  ? `${Math.min(searchIndex, searchMatches.length - 1) + 1} / ${searchMatches.length}`
-                  : '0'}
+                {searchLoading
+                  ? '…'
+                  : searchTotalMatches > 0
+                    ? `${Math.min(searchIndex, Math.max(0, searchResultIds.length - 1)) + 1} / ${searchTotalMatches}`
+                    : '0'}
               </span>
             )}
             <button
               type="button"
               className="sl-dm-search-nav"
-              disabled={searchMatches.length === 0}
-              onClick={() => handleStepSearch(-1)}
+              disabled={searchTotalMatches === 0 || searchLoading}
+              onClick={() => void handleStepSearch(-1)}
               aria-label="Resultado anterior"
-              title="Anterior"
+              title="Mais antigo"
             >
               <Icon name="chevronUp" />
             </button>
             <button
               type="button"
               className="sl-dm-search-nav"
-              disabled={searchMatches.length === 0}
-              onClick={() => handleStepSearch(1)}
+              disabled={searchTotalMatches === 0 || searchLoading}
+              onClick={() => void handleStepSearch(1)}
               aria-label="Próximo resultado"
-              title="Próximo"
+              title="Mais recente"
             >
               <Icon name="chevronDown" />
             </button>
@@ -1695,6 +2080,12 @@ export const DirectChatPane = memo(function DirectChatPane({
                 setSearchOpen(false);
                 setSearchQuery('');
                 setSearchIndex(0);
+                setSearchResultIds([]);
+                setSearchTotalMatches(0);
+                setSearchHasMore(false);
+                setSearchNextCursor(null);
+                setSearchLoading(false);
+                searchGuardRef.current.invalidate();
               }}
               aria-label="Fechar busca"
               title="Fechar (Esc)"
@@ -1712,11 +2103,40 @@ export const DirectChatPane = memo(function DirectChatPane({
           aria-relevant="additions"
         >
           {groupedMessages.length === 0 ? (
-            <div className="sl-dm-empty">
-              <p>Nenhuma mensagem ainda · Salvo apenas neste dispositivo</p>
-            </div>
+            historyStatus === 'loading' ? (
+              <div className="sl-dm-empty" role="status" aria-live="polite">
+                <p>Carregando histórico local...</p>
+              </div>
+            ) : historyStatus === 'error' ? (
+              <div className="sl-dm-empty sl-dm-empty-error" role="alert">
+                <p>{historyError || 'Não foi possível carregar o histórico local.'}</p>
+                {onRetryLoadHistory && (
+                  <button type="button" className="sl-dm-retry-btn" onClick={onRetryLoadHistory}>
+                    <Icon name="refresh" />
+                    <span>Tentar novamente</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="sl-dm-empty">
+                <p>Nenhuma mensagem ainda · Salvo apenas neste dispositivo</p>
+              </div>
+            )
           ) : (
-            groupedMessages.map(({ msg, own, firstInGroup, lastInGroup, showDateSeparator, dateLabel }) => {
+            <>
+              {hasOlder && onLoadOlder && (
+                <div className="sl-dm-load-older-wrap">
+                  <button
+                    type="button"
+                    className="sl-dm-load-older-btn"
+                    disabled={loadingOlder}
+                    onClick={handleLoadOlderClick}
+                  >
+                    {loadingOlder ? 'Carregando mensagens anteriores…' : 'Carregar mensagens anteriores'}
+                  </button>
+                </div>
+              )}
+              {groupedMessages.map(({ msg, own, firstInGroup, lastInGroup, showDateSeparator, dateLabel }) => {
               const hasMedia = Boolean(msg.media);
               const isAudioMedia = msg.media?.kind === 'audio';
               const hasText = Boolean(msg.text.trim());
@@ -1873,20 +2293,32 @@ export const DirectChatPane = memo(function DirectChatPane({
                   )}
                 </div>
               );
-            })
+            })}
+            </>
           )}
         </div>
 
-        <button
-          type="button"
-          className={`sl-dm-scroll-bottom ${showScrollBottom ? 'is-visible' : ''}`}
-          onClick={scrollToBottom}
-          aria-label="Ir para o fim da conversa"
-          title="Últimas mensagens"
-          tabIndex={showScrollBottom ? 0 : -1}
-        >
-          <Icon name="arrowDown" />
-        </button>
+        {hasNewer ? (
+          <button
+            type="button"
+            className="sl-dm-latest-pill"
+            onClick={handleJumpToLatestClick}
+          >
+            <Icon name="arrowDown" />
+            <span>Voltar às mais recentes</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className={`sl-dm-scroll-bottom ${showScrollBottom ? 'is-visible' : ''}`}
+            onClick={scrollToBottom}
+            aria-label="Ir para o fim da conversa"
+            title="Últimas mensagens"
+            tabIndex={showScrollBottom ? 0 : -1}
+          >
+            <Icon name="arrowDown" />
+          </button>
+        )}
 
         {dragActive && (
           <div className="sl-dm-drop-overlay" aria-hidden="true">
@@ -1903,7 +2335,7 @@ export const DirectChatPane = memo(function DirectChatPane({
         {mediaNotice && (
           <div className="sl-dm-notice" role="alert">
             <span>{mediaNotice}</span>
-            <button type="button" onClick={() => setMediaNotice('')} aria-label="Fechar aviso">
+            <button type="button" onClick={() => setNoticeForScope(scopeKeyRef.current, '')} aria-label="Fechar aviso">
               <Icon name="x" />
             </button>
           </div>
@@ -1918,7 +2350,7 @@ export const DirectChatPane = memo(function DirectChatPane({
             <button
               type="button"
               className="sl-dm-bar-close"
-              onClick={() => setReplyTarget(null)}
+              onClick={() => commitReplyTarget(null)}
               aria-label="Cancelar resposta"
             >
               <Icon name="x" />
@@ -1984,6 +2416,11 @@ export const DirectChatPane = memo(function DirectChatPane({
                   <span key={idx} style={{ transform: `scaleY(${lvl.toFixed(2)})` }} />
                 ))}
               </div>
+              {activeMicLabel && (
+                <span className="sl-dm-rec-mic" title={activeMicLabel}>
+                  {activeMicLabel}
+                </span>
+              )}
             </div>
 
             <button
@@ -2050,7 +2487,7 @@ export const DirectChatPane = memo(function DirectChatPane({
               onPaste={handlePaste}
               onChange={event => {
                 const val = event.target.value;
-                setDraft(val);
+                commitDraft(val);
                 resizeTextarea(event.currentTarget);
                 emitActivity(val.trim() ? 'typing' : null);
               }}
@@ -2111,11 +2548,12 @@ export const DirectChatPane = memo(function DirectChatPane({
 
       <SharedMediaModal
         open={sharedMediaOpen}
+        conversationId={conversationId}
         messages={messages}
         onClose={() => setSharedMediaOpen(false)}
         onOpenLightbox={setLightboxItem}
         onRequestMedia={onRequestMedia}
-        onJumpToMessage={id => scrollToMessageById(id, true)}
+        onJumpToMessage={id => void navigateToMessage(id, true)}
       />
 
       <MediaLightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
