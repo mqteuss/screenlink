@@ -96,6 +96,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -109,6 +110,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -222,6 +224,13 @@ fun LandingScreen(
     val isJoining = state.mode == RoomMode.CONNECTING
     val effectiveJoinError = joinLocalError.ifBlank { state.errorMessage }
     val tabState = rememberSaveableStateHolder()
+    val reducedMotion = rememberReducedMotionEnabled()
+    val targetTabIndex = if (state.homeTab == HomeTab.CHATS) 0f else 1f
+    val activeFraction = animateFloatAsState(
+        targetValue = targetTabIndex,
+        animationSpec = if (reducedMotion) snap() else tween(220, easing = FastOutSlowInEasing),
+        label = "homeNavActivePill"
+    )
     // A predictive-back underlay can render Home without owning any separate modal windows.
     val homeInteractive = LocalScreenBackEnabled.current
     val inbox = rememberHomeInbox(
@@ -350,66 +359,74 @@ fun LandingScreen(
             )
         }
 
-        // Only the active pane is measured and drawn; scroll/controls survive tab switches.
+        // Slide only the incoming page, in sync with the pill. No blank frame,
+        // second inbox tree, lost list position, or invisible tap/focus targets.
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .clipToBounds()
         ) {
-            tabState.SaveableStateProvider(state.homeTab.name) {
-                when (state.homeTab) {
-                    HomeTab.CHATS -> ChatsTabContent(
-                        signedIn = state.friendsState.signedIn,
-                        incomingRequests = state.friendsState.incomingRequests,
-                        peerActivities = state.peerActivities,
-                        mutedConversationIds = state.mutedConversationIds,
-                        inbox = inbox,
-                        filteredItems = filteredInbox,
-                        hasInboxSource = state.conversations.isNotEmpty() || state.friendsState.friends.isNotEmpty(),
-                        searchQuery = searchQuery,
-                        onSearchQueryChange = { searchQuery = it },
-                        joinInput = joinInput,
-                        joinErrorMessage = effectiveJoinError,
-                        isJoining = isJoining,
-                        onJoinInputChange = {
-                            joinInput = it
-                            joinLocalError = ""
-                            if (state.errorMessage.isNotBlank()) onDismissError()
-                        },
-                        onOpenAuth = {
-                            onClearAuthMessages()
-                            authSheetOpen = true
-                        },
-                        onOpenFriendsSheet = { friendsSheetOpen = true },
-                        onOpenDirectChat = onOpenDirectChat,
-                        onAcceptFriendRequest = onAcceptFriendRequest,
-                        onRemoveFriendship = onRemoveFriendship,
-                        onCreateRoom = onCreateRoom,
-                        onSubmitJoin = { submitJoinCode() }
-                    )
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                val remaining = targetTabIndex - activeFraction.value
+                val sign = if (layoutDirection == LayoutDirection.Ltr) 1f else -1f
+                translationX = sign * remaining * 36.dp.toPx()
+            }) {
+                tabState.SaveableStateProvider(state.homeTab.name) {
+                    when (state.homeTab) {
+                        HomeTab.CHATS -> ChatsTabContent(
+                            signedIn = state.friendsState.signedIn,
+                            incomingRequests = state.friendsState.incomingRequests,
+                            peerActivities = state.peerActivities,
+                            mutedConversationIds = state.mutedConversationIds,
+                            inbox = inbox,
+                            filteredItems = filteredInbox,
+                            hasInboxSource = state.conversations.isNotEmpty() || state.friendsState.friends.isNotEmpty(),
+                            searchQuery = searchQuery,
+                            onSearchQueryChange = { searchQuery = it },
+                            joinInput = joinInput,
+                            joinErrorMessage = effectiveJoinError,
+                            isJoining = isJoining,
+                            onJoinInputChange = {
+                                joinInput = it
+                                joinLocalError = ""
+                                if (state.errorMessage.isNotBlank()) onDismissError()
+                            },
+                            onOpenAuth = {
+                                onClearAuthMessages()
+                                authSheetOpen = true
+                            },
+                            onOpenFriendsSheet = { friendsSheetOpen = true },
+                            onOpenDirectChat = onOpenDirectChat,
+                            onAcceptFriendRequest = onAcceptFriendRequest,
+                            onRemoveFriendship = onRemoveFriendship,
+                            onCreateRoom = onCreateRoom,
+                            onSubmitJoin = { submitJoinCode() }
+                        )
 
-                    HomeTab.CALLS -> CallsTabContent(
-                        friendsState = state.friendsState,
-                        hasSavedRoom = state.savedOwnerSession != null,
-                        speedDialExpanded = speedDialExpanded,
-                        onToggleSpeedDial = { speedDialExpanded = !speedDialExpanded },
-                        onDismissSpeedDial = { speedDialExpanded = false },
-                        onCreateRoom = {
-                            speedDialExpanded = false
-                            onCreateRoom()
-                        },
-                        onOpenJoinCodeSheet = {
-                            speedDialExpanded = false
-                            onDismissError()
-                            joinCodeSheetOpen = true
-                        },
-                        onResumeRoom = onResumeRoom,
-                        onInviteFriend = onInviteFriend,
-                        onOpenAuth = {
-                            onClearAuthMessages()
-                            authSheetOpen = true
-                        }
-                    )
+                        HomeTab.CALLS -> CallsTabContent(
+                            friendsState = state.friendsState,
+                            hasSavedRoom = state.savedOwnerSession != null,
+                            speedDialExpanded = speedDialExpanded,
+                            onToggleSpeedDial = { speedDialExpanded = !speedDialExpanded },
+                            onDismissSpeedDial = { speedDialExpanded = false },
+                            onCreateRoom = {
+                                speedDialExpanded = false
+                                onCreateRoom()
+                            },
+                            onOpenJoinCodeSheet = {
+                                speedDialExpanded = false
+                                onDismissError()
+                                joinCodeSheetOpen = true
+                            },
+                            onResumeRoom = onResumeRoom,
+                            onInviteFriend = onInviteFriend,
+                            onOpenAuth = {
+                                onClearAuthMessages()
+                                authSheetOpen = true
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -417,6 +434,7 @@ fun LandingScreen(
         // Minimal Bottom Navigation Bar
         BottomHomeNavBar(
             selectedTab = state.homeTab,
+            activeFraction = activeFraction,
             totalUnreadDms = state.totalUnreadDms,
             onSelectTab = onSelectHomeTab
         )
@@ -1874,15 +1892,10 @@ private fun JoinCodeField(
 @Composable
 private fun BottomHomeNavBar(
     selectedTab: HomeTab,
+    activeFraction: State<Float>,
     totalUnreadDms: Int,
     onSelectTab: (HomeTab) -> Unit
 ) {
-    val reducedMotion = rememberReducedMotionEnabled()
-    val activeFraction = animateFloatAsState(
-        targetValue = if (selectedTab == HomeTab.CHATS) 0f else 1f,
-        animationSpec = if (reducedMotion) snap() else tween(220, easing = FastOutSlowInEasing),
-        label = "homeNavActivePill"
-    )
     val tabGap = 8.dp
 
     Layout(
