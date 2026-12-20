@@ -79,8 +79,14 @@ async function run() {
     ipcMain.handle('screenlink:profile:save', () => true);
     ipcMain.handle('screenlink:update:get-state', () => ({ status: 'development', currentVersion: 'qa', canAutoUpdate: false, notice: false }));
     await window.loadURL(origin);
-    await evaluate("localStorage.setItem('screenlink-onboarding-v1','complete')");
-    await window.loadURL(origin);
+    await wait("document.querySelector('.onboarding-dialog')?.classList.contains('is-open') && document.querySelector('.onboarding-counter')?.textContent.trim().startsWith('01')", 'First-run tutorial missing');
+    await wait("Boolean(document.activeElement?.closest('.onboarding-dialog'))", 'First-run dialog failed to focus');
+    key('Right');
+    await wait("document.querySelector('.onboarding-counter')?.textContent.trim().startsWith('02')", 'Tutorial did not advance through key');
+    key('Left');
+    await wait("document.querySelector('.onboarding-counter')?.textContent.trim().startsWith('01')", 'Tutorial could not go back');
+    key('Escape');
+    await wait("!document.querySelector('.onboarding-dialog')", 'First-run dialog did not exit');
     await wait("Boolean(document.querySelector('.sl-home-nav-button'))", 'App did not load');
     wc.debugger.attach('1.3');
     for (const mode of ['no-preference', 'reduce']) {
@@ -145,7 +151,7 @@ async function run() {
     assert.equal(cancels, 2);
     assert.equal(selections, 0);
     wc.debugger.detach();
-    console.log('PASS: source selection, keyboard shortcuts and QR focus/return with isolated synthetic data; no media access.');
+    console.log('PASS: first-run tutorial, source selection, keyboard shortcuts and QR focus/return with isolated synthetic data; no media access.');
     result = 0;
   } catch (error) {
     console.error(error);
