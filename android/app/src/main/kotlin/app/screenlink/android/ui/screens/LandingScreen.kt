@@ -48,8 +48,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -66,6 +69,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Link
@@ -104,6 +108,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -111,11 +120,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.screenlink.android.data.AccountScopePolicy
 import app.screenlink.android.data.LocalMessageDatabase
 import app.screenlink.android.model.AVATAR_PRESETS
+import app.screenlink.android.model.AppUpdateUiState
 import app.screenlink.android.model.FriendsUiState
 import app.screenlink.android.model.HomeTab
 import app.screenlink.android.model.PeerActivity
+import app.screenlink.android.model.RoomMode
 import app.screenlink.android.model.RoomProfile
 import app.screenlink.android.model.RoomUiState
 import app.screenlink.android.protocol.ScreenLinkProtocol
@@ -123,9 +135,11 @@ import app.screenlink.android.ui.components.AvatarBadge
 import app.screenlink.android.ui.components.ScreenLinkBrandMark
 import app.screenlink.android.ui.theme.ScreenLinkColors
 import java.text.SimpleDateFormat
+import java.io.File
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private data class ChatInboxItem(
     val conversationId: String,
@@ -162,7 +176,9 @@ fun LandingScreen(
     onRemoveFriendship: (String) -> Unit,
     onInviteFriend: (String) -> Unit,
     onDismissError: () -> Unit,
-    onOpenSettings: () -> Unit = {}
+    onOpenSettings: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onDismissUpdateBanner: () -> Unit = {}
 ) {
     var profileSheetOpen by rememberSaveable { mutableStateOf(false) }
     var authSheetOpen by rememberSaveable { mutableStateOf(false) }
@@ -172,6 +188,24 @@ fun LandingScreen(
     var speedDialExpanded by remember { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var joinInput by rememberSaveable { mutableStateOf("") }
+    var joinLocalError by rememberSaveable { mutableStateOf("") }
+    val isJoining = state.mode == RoomMode.CONNECTING
+    val effectiveJoinError = joinLocalError.ifBlank { state.errorMessage }
+
+    fun submitJoinCode() {
+        if (isJoining) return
+        val trimmed = joinInput.trim()
+        if (trimmed.isEmpty()) {
+            joinLocalError = "Digite um código ou link de sala."
+            return
+        }
+        if (ScreenLinkProtocol.parseRoomEntry(trimmed) == null) {
+            joinLocalError = "Cole um código (ex.: ABC123) ou link de sala válido."
+            return
+        }
+        joinLocalError = ""
+        onJoinRoom(trimmed)
+    }
 
     if (authSheetOpen && state.friendsState.signedIn) {
         authSheetOpen = false
@@ -217,20 +251,22 @@ fun LandingScreen(
                     )
                 }
 
-                IconButton(
-                    onClick = { quickSheetOpen = true },
-                    modifier = Modifier.size(40.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = "Nova ação",
-                        tint = ScreenLinkColors.TextPrimary
-                    )
+                if (state.homeTab != HomeTab.CALLS) {
+                    IconButton(
+                        onClick = { quickSheetOpen = true },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Nova ação",
+                            tint = ScreenLinkColors.TextPrimary
+                        )
+                    }
                 }
 
                 IconButton(
                     onClick = onOpenSettings,
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Settings,
@@ -242,7 +278,7 @@ fun LandingScreen(
 
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable { profileSheetOpen = true },
                     contentAlignment = Alignment.Center
@@ -254,6 +290,21 @@ fun LandingScreen(
                     )
                 }
             }
+        }
+
+        // Compact update banner pill on Conversas tab
+        AnimatedVisibility(
+            visible = state.homeTab == HomeTab.CHATS &&
+                state.appUpdateState.available != null &&
+                !state.appUpdateState.dismissed,
+            enter = fadeIn(tween(180)) + expandVertically(tween(200, easing = FastOutSlowInEasing)),
+            exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing))
+        ) {
+            AppUpdateBanner(
+                updateState = state.appUpdateState,
+                onAction = onDownloadUpdate,
+                onDismiss = onDismissUpdateBanner
+            )
         }
 
         // Active Tab Body with smooth directional slide + fade
@@ -285,8 +336,11 @@ fun LandingScreen(
                         searchQuery = searchQuery,
                         onSearchQueryChange = { searchQuery = it },
                         joinInput = joinInput,
+                        joinErrorMessage = effectiveJoinError,
+                        isJoining = isJoining,
                         onJoinInputChange = {
                             joinInput = it
+                            joinLocalError = ""
                             if (state.errorMessage.isNotBlank()) onDismissError()
                         },
                         onOpenAuth = {
@@ -298,7 +352,7 @@ fun LandingScreen(
                         onAcceptFriendRequest = onAcceptFriendRequest,
                         onRemoveFriendship = onRemoveFriendship,
                         onCreateRoom = onCreateRoom,
-                        onJoinRoom = onJoinRoom
+                        onSubmitJoin = { submitJoinCode() }
                     )
 
                     HomeTab.CALLS -> CallsTabContent(
@@ -394,17 +448,18 @@ fun LandingScreen(
     if (joinCodeSheetOpen) {
         JoinCodeBottomSheet(
             value = joinInput,
-            errorMessage = state.errorMessage,
+            errorMessage = effectiveJoinError,
+            isJoining = isJoining,
             onValueChange = {
                 joinInput = it
+                joinLocalError = ""
                 if (state.errorMessage.isNotBlank()) onDismissError()
             },
-            onSubmit = {
-                if (joinInput.isNotBlank()) {
-                    onJoinRoom(joinInput)
-                }
-            },
-            onDismiss = { joinCodeSheetOpen = false }
+            onSubmit = { submitJoinCode() },
+            onDismiss = {
+                joinLocalError = ""
+                joinCodeSheetOpen = false
+            }
         )
     }
 
@@ -451,11 +506,144 @@ fun LandingScreen(
 }
 
 @Composable
+private fun AppUpdateBanner(
+    updateState: AppUpdateUiState,
+    onAction: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val available = updateState.available ?: return
+    val hasDownloadedFile = remember(updateState.downloadedFilePath) {
+        val path = updateState.downloadedFilePath
+        !path.isNullOrBlank() && File(path).let { it.isFile && it.length() > 0L }
+    }
+    val percent = (updateState.progress * 100f).roundToInt().coerceIn(0, 100)
+    val actionLabel = when {
+        updateState.downloading -> "$percent%"
+        hasDownloadedFile -> "Instalar"
+        else -> "Atualizar"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 2.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(ScreenLinkColors.SurfaceSecondary)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Download,
+                contentDescription = null,
+                tint = ScreenLinkColors.TextPrimary,
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Nova versão v${available.version}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ScreenLinkColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (updateState.downloading) {
+                    Text(
+                        text = "Baixando atualização…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ScreenLinkColors.TextTertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else if (hasDownloadedFile) {
+                    Text(
+                        text = "Pronta para instalar",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ScreenLinkColors.AccentGreen,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else if (updateState.updateOfferUnverified) {
+                    Text(
+                        text = "Sem nova confirmação",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ScreenLinkColors.TextTertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 34.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        if (updateState.downloading) ScreenLinkColors.SurfaceFloatingHigh
+                        else ScreenLinkColors.PrimarySolid
+                    )
+                    .clickable(enabled = !updateState.downloading, onClick = onAction)
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (updateState.downloading) ScreenLinkColors.TextPrimary else ScreenLinkColors.PrimarySolidText,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+            if (!updateState.downloading) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(ScreenLinkColors.SurfaceFloatingHigh)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dispensar",
+                        tint = ScreenLinkColors.TextSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
+        if (updateState.downloading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ScreenLinkColors.SurfaceFloatingHigh)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(updateState.progress.coerceIn(0.02f, 1f))
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(ScreenLinkColors.PrimarySolid)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ChatsTabContent(
     state: RoomUiState,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     joinInput: String,
+    joinErrorMessage: String,
+    isJoining: Boolean,
     onJoinInputChange: (String) -> Unit,
     onOpenAuth: () -> Unit,
     onOpenFriendsSheet: () -> Unit,
@@ -463,7 +651,7 @@ private fun ChatsTabContent(
     onAcceptFriendRequest: (String) -> Unit,
     onRemoveFriendship: (String) -> Unit,
     onCreateRoom: () -> Unit,
-    onJoinRoom: (String) -> Unit
+    onSubmitJoin: () -> Unit
 ) {
     if (!state.friendsState.signedIn) {
         Column(
@@ -531,21 +719,45 @@ private fun ChatsTabContent(
 
             JoinCodeField(
                 value = joinInput,
-                errorMessage = state.errorMessage,
+                errorMessage = joinErrorMessage,
+                enabled = !isJoining,
                 onValueChange = onJoinInputChange,
-                onSubmit = { onJoinRoom(joinInput) }
+                onSubmit = onSubmitJoin
             )
+            Button(
+                onClick = onSubmitJoin,
+                enabled = joinInput.isNotBlank() && !isJoining,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ScreenLinkColors.PrimarySolid,
+                    contentColor = ScreenLinkColors.PrimarySolidText,
+                    disabledContainerColor = ScreenLinkColors.SoftSurface,
+                    disabledContentColor = ScreenLinkColors.TextDisabled
+                )
+            ) {
+                Text(
+                    text = if (isJoining) "Entrando…" else "Entrar",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         return
     }
 
-    val inboxItems = remember(state.conversations, state.friendsState.friends) {
+    val inboxItems = remember(state.conversations, state.friendsState.friends, state.friendsState.ownProfile?.id) {
+        val ownAccountId = state.friendsState.ownProfile?.id?.trim()?.takeIf { it.isNotEmpty() }
         val friendsById = state.friendsState.friends.associateBy { it.profile.id }
         val map = LinkedHashMap<String, ChatInboxItem>()
 
         for (conv in state.conversations) {
             if (conv.kind != "dm") continue
-            val peerId = conv.peerUserId ?: conv.id.removePrefix("dm:").takeIf { it.isNotBlank() } ?: continue
+            val peerId = conv.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(conv.id) ?: continue
             val friend = friendsById[peerId]
             map[peerId] = ChatInboxItem(
                 conversationId = conv.id,
@@ -562,8 +774,13 @@ private fun ChatsTabContent(
 
         for (friend in state.friendsState.friends) {
             if (!map.containsKey(friend.profile.id)) {
+                val convId = if (ownAccountId != null) {
+                    AccountScopePolicy.scopedConversationId(ownAccountId, friend.profile.id)
+                } else {
+                    LocalMessageDatabase.dmConversationId(friend.profile.id)
+                }
                 map[friend.profile.id] = ChatInboxItem(
-                    conversationId = LocalMessageDatabase.dmConversationId(friend.profile.id),
+                    conversationId = convId,
                     peerUserId = friend.profile.id,
                     displayName = friend.profile.displayName,
                     handle = friend.profile.username,
@@ -594,6 +811,14 @@ private fun ChatsTabContent(
     }
 
     val incomingRequests = state.friendsState.incomingRequests
+    var requestsExpanded by rememberSaveable {
+        mutableStateOf(incomingRequests.size == 1)
+    }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (requestsExpanded) 180f else 0f,
+        animationSpec = tween(180, easing = FastOutSlowInEasing),
+        label = "requestsChevronRotation"
+    )
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Compact search bar + Add Friend icon button
@@ -683,86 +908,7 @@ private fun ChatsTabContent(
             }
         }
 
-        // Compact incoming friend requests card (borderless obsidian)
-        if (incomingRequests.isNotEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(ScreenLinkColors.SurfaceSecondary)
-                    .padding(vertical = 8.dp)
-            ) {
-                Text(
-                    text = "Pedidos (${incomingRequests.size})",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ScreenLinkColors.TextTertiary,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
-                )
-                for (req in incomingRequests) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        AvatarBadge(req.profile.avatar, req.profile.displayName, size = 38.dp)
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = req.profile.displayName,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = ScreenLinkColors.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "@${req.profile.username}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = ScreenLinkColors.TextTertiary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = 38.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(ScreenLinkColors.PrimarySolid)
-                                .clickable { onAcceptFriendRequest(req.friendshipId) }
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Aceitar",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = ScreenLinkColors.PrimarySolidText,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(ScreenLinkColors.SurfaceFloatingHigh)
-                                .clickable { onRemoveFriendship(req.friendshipId) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Recusar",
-                                tint = ScreenLinkColors.TextSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        if (filteredItems.isEmpty()) {
+        if (incomingRequests.isEmpty() && filteredItems.isEmpty()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -783,7 +929,7 @@ private fun ChatsTabContent(
                     if (searchQuery.isBlank()) {
                         Button(
                             onClick = onOpenFriendsSheet,
-                            modifier = Modifier.heightIn(min = 44.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = ScreenLinkColors.Surface,
@@ -805,20 +951,160 @@ private fun ChatsTabContent(
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                itemsIndexed(filteredItems, key = { _, item -> item.conversationId }) { _, item ->
-                    ChatInboxRow(
-                        item = item,
-                        peerActivity = state.peerActivities[item.peerUserId],
-                        isMuted = item.conversationId in state.mutedConversationIds,
-                        onClick = {
-                            onOpenDirectChat(
-                                item.peerUserId,
-                                item.displayName,
-                                item.handle,
-                                item.avatar
+                // Collapsible incoming friend requests inside the SAME LazyColumn
+                if (incomingRequests.isNotEmpty()) {
+                    item(key = "friend_requests_header") {
+                        val headerShape = if (requestsExpanded) {
+                            RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                        } else {
+                            RoundedCornerShape(18.dp)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 4.dp)
+                                .heightIn(min = 48.dp)
+                                .clip(headerShape)
+                                .background(ScreenLinkColors.SurfaceSecondary)
+                                .clickable { requestsExpanded = !requestsExpanded }
+                                .semantics(mergeDescendants = true) {
+                                    stateDescription = if (requestsExpanded) "Expandido" else "Recolhido"
+                                }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Pedidos (${incomingRequests.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ScreenLinkColors.TextPrimary,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = ScreenLinkColors.TextSecondary,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer { rotationZ = chevronRotation }
                             )
                         }
-                    )
+                    }
+
+                    if (requestsExpanded) {
+                        items(
+                            items = incomingRequests,
+                            key = { "req_${it.friendshipId}" }
+                        ) { req ->
+                            val isLastRequest = req.friendshipId == incomingRequests.last().friendshipId
+                            val rowShape = if (isLastRequest) {
+                                RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+                            } else {
+                                RoundedCornerShape(6.dp)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp)
+                                    .clip(rowShape)
+                                    .background(ScreenLinkColors.SurfaceSecondary)
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                AvatarBadge(req.profile.avatar, req.profile.displayName, size = 38.dp)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = req.profile.displayName,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = ScreenLinkColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "@${req.profile.username}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ScreenLinkColors.TextTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .heightIn(min = 40.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(ScreenLinkColors.PrimarySolid)
+                                        .clickable { onAcceptFriendRequest(req.friendshipId) }
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Aceitar",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = ScreenLinkColors.PrimarySolidText,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(ScreenLinkColors.SurfaceFloatingHigh)
+                                        .clickable { onRemoveFriendship(req.friendshipId) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Recusar pedido de ${req.profile.displayName}",
+                                        tint = ScreenLinkColors.TextSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                        item(key = "friend_requests_spacer") {
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+                    }
+                }
+
+                if (filteredItems.isEmpty()) {
+                    item(key = "empty_conversations_inline") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 32.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (searchQuery.isNotBlank()) "Nenhuma conversa encontrada" else "Nenhuma conversa ainda",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = ScreenLinkColors.TextTertiary,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                } else {
+                    itemsIndexed(filteredItems, key = { _, item -> item.conversationId }) { _, item ->
+                        ChatInboxRow(
+                            item = item,
+                            peerActivity = state.peerActivities[item.peerUserId],
+                            isMuted = item.conversationId in state.mutedConversationIds,
+                            onClick = {
+                                onOpenDirectChat(
+                                    item.peerUserId,
+                                    item.displayName,
+                                    item.handle,
+                                    item.avatar
+                                )
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -1295,6 +1581,7 @@ private fun SpeedDialActionPill(
 private fun JoinCodeBottomSheet(
     value: String,
     errorMessage: String,
+    isJoining: Boolean = false,
     onValueChange: (String) -> Unit,
     onSubmit: () -> Unit,
     onDismiss: () -> Unit
@@ -1322,12 +1609,13 @@ private fun JoinCodeBottomSheet(
             JoinCodeField(
                 value = value,
                 errorMessage = errorMessage,
+                enabled = !isJoining,
                 onValueChange = onValueChange,
                 onSubmit = onSubmit
             )
             Button(
                 onClick = onSubmit,
-                enabled = value.isNotBlank(),
+                enabled = value.isNotBlank() && !isJoining,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp),
@@ -1340,7 +1628,7 @@ private fun JoinCodeBottomSheet(
                 )
             ) {
                 Text(
-                    text = "Entrar",
+                    text = if (isJoining) "Entrando…" else "Entrar",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -1354,6 +1642,7 @@ private fun JoinCodeBottomSheet(
 private fun JoinCodeField(
     value: String,
     errorMessage: String,
+    enabled: Boolean = true,
     onValueChange: (String) -> Unit,
     onSubmit: () -> Unit
 ) {
@@ -1361,6 +1650,7 @@ private fun JoinCodeField(
         TextField(
             value = value,
             onValueChange = onValueChange,
+            enabled = enabled,
             modifier = Modifier.fillMaxWidth(),
             placeholder = {
                 Text(
@@ -1377,30 +1667,23 @@ private fun JoinCodeField(
                     tint = ScreenLinkColors.TextSecondary
                 )
             },
-            trailingIcon = {
-                IconButton(
-                    onClick = { if (value.isNotBlank()) onSubmit() },
-                    enabled = value.isNotBlank()
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = "Entrar",
-                        tint = if (value.isNotBlank()) ScreenLinkColors.PrimarySolid else ScreenLinkColors.TextDisabled
-                    )
-                }
-            },
+            isError = errorMessage.isNotBlank(),
             singleLine = true,
             shape = RoundedCornerShape(16.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-            keyboardActions = KeyboardActions(onGo = { if (value.isNotBlank()) onSubmit() }),
+            keyboardActions = KeyboardActions(onGo = { if (enabled) onSubmit() }),
             colors = TextFieldDefaults.colors(
                 focusedIndicatorColor = Color.Transparent,
                 unfocusedIndicatorColor = Color.Transparent,
                 disabledIndicatorColor = Color.Transparent,
+                errorIndicatorColor = Color.Transparent,
                 focusedContainerColor = ScreenLinkColors.Surface,
                 unfocusedContainerColor = ScreenLinkColors.Surface,
+                disabledContainerColor = ScreenLinkColors.Surface.copy(alpha = 0.6f),
+                errorContainerColor = ScreenLinkColors.Surface,
                 focusedTextColor = ScreenLinkColors.TextPrimary,
                 unfocusedTextColor = ScreenLinkColors.TextPrimary,
+                disabledTextColor = ScreenLinkColors.TextDisabled,
                 cursorColor = ScreenLinkColors.PrimarySolid
             )
         )
@@ -1434,6 +1717,7 @@ private fun BottomHomeNavBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .selectableGroup()
                 .heightIn(min = 58.dp)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1474,13 +1758,25 @@ private fun BottomNavItem(
         label = "navPillBg"
     )
     val contentColor = if (selected) ScreenLinkColors.TextPrimary else ScreenLinkColors.TextTertiary
+    val tabDescription = when {
+        badgeCount == 1 -> "$label, 1 não lida"
+        badgeCount > 1 -> "$label, $badgeCount não lidas"
+        else -> label
+    }
 
     Column(
         modifier = modifier
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(pillColor)
-            .clickable(onClick = onClick)
+            .selectable(
+                selected = selected,
+                role = Role.Tab,
+                onClick = onClick
+            )
+            .semantics(mergeDescendants = true) {
+                contentDescription = tabDescription
+            }
             .padding(vertical = 6.dp, horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -1488,7 +1784,7 @@ private fun BottomNavItem(
         Box {
             Icon(
                 imageVector = icon,
-                contentDescription = label,
+                contentDescription = null,
                 tint = contentColor,
                 modifier = Modifier.size(21.dp)
             )
@@ -1500,9 +1796,9 @@ private fun BottomNavItem(
                         .defaultMinSize(minWidth = 17.dp, minHeight = 17.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .background(ScreenLinkColors.PrimarySolid)
-                // Match ring cutout color to SurfaceBar
                         .border(1.5.dp, ScreenLinkColors.SurfaceBar, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 4.dp),
+                        .padding(horizontal = 4.dp)
+                        .clearAndSetSemantics {},
                     contentAlignment = Alignment.Center
                 ) {
                     Text(

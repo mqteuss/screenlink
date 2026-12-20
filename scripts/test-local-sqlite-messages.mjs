@@ -319,7 +319,10 @@ try {
   assert.throws(() => db.readMedia('..\\secret.txt'));
   assert.throws(() => db.updateMessageMedia('m1', { path: secretPath }));
 
-  // 11. Media-only messages (image & video previews) + updateMessageMedia + replyTo
+  // 11. Media-only messages (image & video previews) + updateMessageMedia + replyTo + relay pointer
+  const sampleRelayPath = 'recipient-user-1111/sender-user-2222/img_001-abc.bin';
+  const sampleRelayKey = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='; // 32 bytes base64 (44 chars)
+  const sampleRelayIv = 'BBBBBBBBBBBBBBBB'; // 12 bytes base64 (16 chars)
   const thumb = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
   const imgMsg = db.saveMessage(
     {
@@ -343,6 +346,9 @@ try {
         name: 'foto.jpg',
         size: sampleImageBytes.byteLength,
         thumbBase64: thumb,
+        relayPath: sampleRelayPath,
+        relayKeyB64: sampleRelayKey,
+        relayIvB64: sampleRelayIv,
         status: 'transferring'
       }
     },
@@ -352,20 +358,53 @@ try {
   assert.equal(imgMsg.conversation.lastMessageText, '📷 Foto');
   assert.equal(imgMsg.message.media?.status, 'transferring');
   assert.equal(imgMsg.message.media?.path, undefined);
+  assert.equal(imgMsg.message.media?.relayPath, sampleRelayPath);
+  assert.equal(imgMsg.message.media?.relayKeyB64, sampleRelayKey);
+  assert.equal(imgMsg.message.media?.relayIvB64, sampleRelayIv);
   assert.deepEqual(imgMsg.message.replyTo, {
     id: 'm2',
     senderName: 'Você',
     text: 'Tudo ótimo!'
   });
 
-  // Update transferring -> ready
+  // Invalid relay path (traversal) is stripped cleanly on saveMessage
+  const badRelayMsg = db.saveMessage({
+    id: 'media-bad-relay',
+    conversationId: 'dm:media-test',
+    senderId: 'alice',
+    senderName: 'Alice',
+    text: '',
+    sentAt: 10_100,
+    system: false,
+    delivery: 'delivered',
+    media: {
+      id: 'img_bad_relay',
+      kind: 'image',
+      mime: 'image/jpeg',
+      name: 'bad.jpg',
+      size: 10,
+      relayPath: '../escape/file.bin',
+      relayKeyB64: 'short',
+      relayIvB64: 'bad',
+      status: 'missing'
+    }
+  });
+  assert.equal(badRelayMsg.message.media?.relayPath, undefined);
+  assert.equal(badRelayMsg.message.media?.relayKeyB64, undefined);
+  assert.equal(badRelayMsg.message.media?.relayIvB64, undefined);
+  assert.deepEqual(db.deleteMessage('media-bad-relay'), { deleted: true, conversationId: 'dm:media-test' });
+
+  // Update transferring -> ready and clear relay pointer columns to NULL
   assert.equal(
     db.updateMessageMedia('media-img-1', {
       path: savedMedia.mediaPath,
       status: 'ready',
       width: 1280,
       height: 720,
-      size: sampleImageBytes.byteLength
+      size: sampleImageBytes.byteLength,
+      relayPath: '',
+      relayKeyB64: '',
+      relayIvB64: ''
     }),
     true
   );
@@ -375,6 +414,9 @@ try {
   assert.equal(updatedImgMsg?.media?.width, 1280);
   assert.equal(updatedImgMsg?.media?.height, 720);
   assert.equal(updatedImgMsg?.media?.thumbBase64, thumb);
+  assert.equal(updatedImgMsg?.media?.relayPath, undefined);
+  assert.equal(updatedImgMsg?.media?.relayKeyB64, undefined);
+  assert.equal(updatedImgMsg?.media?.relayIvB64, undefined);
 
   // Video-only message preview
   const sampleVideoBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
@@ -715,8 +757,12 @@ try {
       shownItems.push(p);
     }
   });
-  assert.equal(handlers.size, 17);
+  assert.equal(handlers.size, 21);
   assert.throws(() => handlers.get('screenlink:messages:list-conversations')({}));
+  assert.throws(() => handlers.get('screenlink:messages:get-messages-page')({}, 'dm:carol', { limit: 10 }));
+  assert.throws(() => handlers.get('screenlink:messages:search-messages')({}, 'dm:carol', 'Via'));
+  assert.throws(() => handlers.get('screenlink:messages:list-media-and-links')({}, 'dm:carol', { kind: 'all' }));
+  assert.throws(() => handlers.get('screenlink:messages:get-messages-around')({}, 'dm:carol', 'ipc-m1'));
   assert.throws(() => handlers.get('screenlink:messages:save-media')({}, 'ipc_img', sampleImageBytes, 'image/jpeg'));
   assert.throws(() => handlers.get('screenlink:messages:read-media')({}, 'ipc_img.jpg'));
   assert.throws(() => handlers.get('screenlink:messages:update-message-media')({}, 'ipc-m1', { status: 'ready' }));

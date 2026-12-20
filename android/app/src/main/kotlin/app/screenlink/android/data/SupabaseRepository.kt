@@ -22,6 +22,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
 import java.time.Instant
 import java.util.concurrent.TimeUnit
@@ -78,6 +79,12 @@ class SupabaseRepository(context: Context) {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    private val mediaClient = client.newBuilder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -515,6 +522,97 @@ class SupabaseRepository(context: Context) {
         )
     }
 
+    suspend fun uploadEncryptedMediaRelay(
+        recipientId: String,
+        mediaId: String,
+        encryptedBytes: ByteArray
+    ): String? = withContext(Dispatchers.IO) {
+        val active = validSession() ?: return@withContext null
+        val relayPath = "$recipientId/${active.userId}/$mediaId.bin"
+        if (!RealtimeDmClient.MEDIA_RELAY_PATH_REGEX.matches(relayPath)) {
+            Log.w(TAG, "Invalid media relay path rejected: $relayPath")
+            return@withContext null
+        }
+        runCatching {
+            val req = Request.Builder()
+                .url("$SUPABASE_URL/storage/v1/object/$MEDIA_RELAY_BUCKET/$relayPath")
+                .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer ${active.accessToken}")
+                .header("x-upsert", "true")
+                .post(encryptedBytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
+                .build()
+            mediaClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    relayPath
+                } else {
+                    Log.w(TAG, "Media relay upload failed HTTP ${resp.code}")
+                    null
+                }
+            }
+        }.getOrElse { err ->
+            Log.w(TAG, "Media relay upload error: ${err.message}")
+            null
+        }
+    }
+
+    suspend fun downloadEncryptedMediaRelay(
+        relayPath: String,
+        onProgress: (Float) -> Unit = {}
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        if (!RealtimeDmClient.MEDIA_RELAY_PATH_REGEX.matches(relayPath)) return@withContext null
+        val active = validSession() ?: return@withContext null
+        runCatching {
+            val req = Request.Builder()
+                .url("$SUPABASE_URL/storage/v1/object/authenticated/$MEDIA_RELAY_BUCKET/$relayPath")
+                .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer ${active.accessToken}")
+                .get()
+                .build()
+            mediaClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "Media relay download failed HTTP ${resp.code}")
+                    return@use null
+                }
+                val body = resp.body ?: return@use null
+                val contentLength = body.contentLength()
+                val out = ByteArrayOutputStream(if (contentLength > 0) contentLength.toInt().coerceAtMost(16 * 1024 * 1024) else 32 * 1024)
+                val buf = ByteArray(16 * 1024)
+                var downloaded = 0L
+                body.byteStream().use { input ->
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                        downloaded += read
+                        if (contentLength > 0L) {
+                            onProgress((downloaded.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f))
+                        }
+                    }
+                }
+                out.toByteArray()
+            }
+        }.getOrElse { err ->
+            Log.w(TAG, "Media relay download error: ${err.message}")
+            null
+        }
+    }
+
+    suspend fun deleteEncryptedMediaRelay(relayPath: String) = withContext(Dispatchers.IO) {
+        if (!RealtimeDmClient.MEDIA_RELAY_PATH_REGEX.matches(relayPath)) return@withContext
+        val active = validSession() ?: return@withContext
+        runCatching {
+            val req = Request.Builder()
+                .url("$SUPABASE_URL/storage/v1/object/$MEDIA_RELAY_BUCKET/$relayPath")
+                .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer ${active.accessToken}")
+                .delete()
+                .build()
+            mediaClient.newCall(req).execute().close()
+        }.onFailure { err ->
+            Log.w(TAG, "Media relay delete error: ${err.message}")
+        }
+    }
+
     private fun validSession(): StoredSession? {
         val current = session ?: return null
         val nowSec = System.currentTimeMillis() / 1000L
@@ -672,6 +770,8 @@ class SupabaseRepository(context: Context) {
         const val KEY_UID = "user_id"
         const val KEY_EMAIL = "user_email"
         const val ONLINE_WINDOW_MS = 95_000L
+        const val MEDIA_RELAY_BUCKET = "e2ee-media-relay"
+        val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
         val USERNAME_REGEX = Regex("^[a-z0-9._]{3,24}$")
     }
 }

@@ -49,7 +49,10 @@ data class DirectMediaMetadata(
     val height: Int,
     val durationMs: Long,
     val totalChunks: Int,
-    val thumbBase64: String? = null
+    val thumbBase64: String? = null,
+    val relayPath: String? = null,
+    val relayKeyB64: String? = null,
+    val relayIvB64: String? = null
 )
 
 data class IncomingDirectMessage(
@@ -458,6 +461,7 @@ class RealtimeDmClient(
         const val EVENT_DM_AVATAR_REQ = "dm-avatar-req"
         const val MEDIA_CHUNK_BYTES = 48 * 1024
         const val MEDIA_CHUNK_DELAY_MS = 35L
+        val MEDIA_RELAY_PATH_REGEX = Regex("^[A-Za-z0-9_-]{8,64}/[A-Za-z0-9_-]{8,64}/[A-Za-z0-9_-]{1,128}\\.bin$")
         private const val HEARTBEAT_INTERVAL_MS = 25_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -517,6 +521,12 @@ class RealtimeDmClient(
                         put("totalChunks", media.totalChunks)
                         if (!media.thumbBase64.isNullOrBlank()) {
                             put("thumbBase64", media.thumbBase64)
+                        }
+                        val validRelayPath = media.relayPath?.takeIf { MEDIA_RELAY_PATH_REGEX.matches(it) }
+                        if (validRelayPath != null && !media.relayKeyB64.isNullOrBlank() && !media.relayIvB64.isNullOrBlank()) {
+                            put("relayPath", validRelayPath)
+                            put("relayKeyB64", media.relayKeyB64)
+                            put("relayIvB64", media.relayIvB64)
                         }
                     })
                 }
@@ -585,6 +595,9 @@ class RealtimeDmClient(
                             "audio" -> "audio/mp4"
                             else -> "image/jpeg"
                         }
+                        val relayPath = m.str("relayPath")?.trim()?.takeIf { MEDIA_RELAY_PATH_REGEX.matches(it) }
+                        val relayKeyB64 = if (relayPath != null) m.str("relayKeyB64")?.takeIf { it.isNotBlank() } else null
+                        val relayIvB64 = if (relayPath != null) m.str("relayIvB64")?.takeIf { it.isNotBlank() } else null
                         DirectMediaMetadata(
                             id = mediaId,
                             kind = kind,
@@ -595,7 +608,10 @@ class RealtimeDmClient(
                             height = m.intFlexible("height") ?: 0,
                             durationMs = m.longFlexible("durationMs") ?: 0L,
                             totalChunks = m.intFlexible("totalChunks") ?: 0,
-                            thumbBase64 = m.str("thumbBase64")?.takeIf { it.isNotBlank() }
+                            thumbBase64 = m.str("thumbBase64")?.takeIf { it.isNotBlank() },
+                            relayPath = if (relayPath != null && relayKeyB64 != null && relayIvB64 != null) relayPath else null,
+                            relayKeyB64 = if (relayPath != null && relayKeyB64 != null && relayIvB64 != null) relayKeyB64 else null,
+                            relayIvB64 = if (relayPath != null && relayKeyB64 != null && relayIvB64 != null) relayIvB64 else null
                         )
                     }
                     val text = data.str("text").orEmpty()

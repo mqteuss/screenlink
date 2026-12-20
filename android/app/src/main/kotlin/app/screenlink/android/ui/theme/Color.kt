@@ -20,7 +20,6 @@ object ScreenLinkColors {
     val TextPrimary = Color(0xFFFFFFFF)
     val TextSecondary = Color(0xFFB4B4B4)
     val TextTertiary = Color(0xFF8E8E8E)
-    val TextInverse = Color(0xFF0D0D0D)
     val TextDisabled = Color(0xFF5E5E5E)
 
     val BorderSubtle = Color(0x0DFFFFFF)            // 5% hairline
@@ -35,6 +34,5 @@ object ScreenLinkColors {
     val AccentGreen = Color(0xFF04B84C)
     val AccentOrange = Color(0xFFFB6A22)
     val AccentRed = Color(0xFFFA423E)
-    val AccentRedPressed = Color(0xFFE02E2A)
     val DangerContainer = Color(0x33EF4444)
 }

@@ -477,6 +477,9 @@ export type EphemeralMediaMeta = {
   durationMs?: number;
   totalChunks: number;
   thumbBase64?: string;
+  relayPath?: string;
+  relayKeyB64?: string;
+  relayIvB64?: string;
 };
 
 export type EphemeralDmPayload = {
@@ -564,6 +567,9 @@ type EphemeralDmEventPayload =
   | EphemeralDmAvatarReqPayload;
 
 const SAFE_MEDIA_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_MEDIA_RELAY_PATH_REGEX = /^[A-Za-z0-9_-]{8,64}\/[A-Za-z0-9_-]{8,64}\/[A-Za-z0-9_-]{1,128}\.bin$/;
+const SAFE_RELAY_ID_SEGMENT_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
+const E2EE_MEDIA_RELAY_BUCKET = 'e2ee-media-relay';
 const MEDIA_THUMB_REGEX = /^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+$/i;
 const MAX_MEDIA_SIZE_BYTES = 20 * 1024 * 1024;
 const MAX_MEDIA_CHUNKS = 1024;
@@ -609,6 +615,21 @@ function sanitizeMediaMeta(raw: unknown): EphemeralMediaMeta | undefined {
   }
   if (typeof m.thumbBase64 === 'string' && m.thumbBase64.length <= MAX_THUMB_LENGTH && MEDIA_THUMB_REGEX.test(m.thumbBase64)) {
     out.thumbBase64 = m.thumbBase64;
+  }
+  if (typeof m.relayPath === 'string' && SAFE_MEDIA_RELAY_PATH_REGEX.test(m.relayPath.trim())) {
+    out.relayPath = m.relayPath.trim();
+  }
+  if (typeof m.relayKeyB64 === 'string') {
+    const key = m.relayKeyB64.trim();
+    if (key.length >= 40 && key.length <= 64) {
+      out.relayKeyB64 = key;
+    }
+  }
+  if (typeof m.relayIvB64 === 'string') {
+    const iv = m.relayIvB64.trim();
+    if (iv.length >= 12 && iv.length <= 32) {
+      out.relayIvB64 = iv;
+    }
   }
   return out;
 }
@@ -1105,4 +1126,78 @@ export function subscribeRelayQueueInserts(
   return () => {
     void supabase.removeChannel(channel);
   };
+}
+
+/* ==========================================================================
+   Signal-Style E2EE Temporary Media Relay (Private Supabase Storage Bucket)
+   ZERO plaintext media ever enters cloud storage — only random-key AES-256-GCM
+   ciphertext blobs, immediately hard-deleted after recipient download.
+   ========================================================================== */
+
+export async function uploadEncryptedMediaRelay(
+  recipientId: string,
+  senderId: string,
+  mediaId: string,
+  encryptedBytes: Uint8Array
+): Promise<string | null> {
+  const cleanRecipient = typeof recipientId === 'string' ? recipientId.trim() : '';
+  const cleanSender = typeof senderId === 'string' ? senderId.trim() : '';
+  const cleanMediaId = typeof mediaId === 'string' ? mediaId.trim() : '';
+  if (
+    !SAFE_RELAY_ID_SEGMENT_REGEX.test(cleanRecipient) ||
+    !SAFE_RELAY_ID_SEGMENT_REGEX.test(cleanSender) ||
+    !SAFE_MEDIA_ID_REGEX.test(cleanMediaId) ||
+    !(encryptedBytes instanceof Uint8Array) ||
+    encryptedBytes.byteLength <= 16
+  ) {
+    return null;
+  }
+
+  const relayPath = `${cleanRecipient}/${cleanSender}/${cleanMediaId}.bin`;
+  if (!SAFE_MEDIA_RELAY_PATH_REGEX.test(relayPath)) return null;
+
+  try {
+    const copy = new Uint8Array(encryptedBytes.byteLength);
+    copy.set(encryptedBytes);
+    const blob = new Blob([copy.buffer], { type: 'application/octet-stream' });
+    const { error } = await supabase.storage
+      .from(E2EE_MEDIA_RELAY_BUCKET)
+      .upload(relayPath, blob, {
+        contentType: 'application/octet-stream',
+        upsert: true
+      });
+    if (error) return null;
+    return relayPath;
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadEncryptedMediaRelay(relayPath: string): Promise<Uint8Array | null> {
+  const cleanPath = typeof relayPath === 'string' ? relayPath.trim() : '';
+  if (!SAFE_MEDIA_RELAY_PATH_REGEX.test(cleanPath)) return null;
+
+  try {
+    const { data, error } = await supabase.storage
+      .from(E2EE_MEDIA_RELAY_BUCKET)
+      .download(cleanPath);
+    if (error || !data) return null;
+    const bytes = new Uint8Array(await data.arrayBuffer());
+    return bytes.byteLength > 16 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteEncryptedMediaRelay(relayPath: string): Promise<void> {
+  const cleanPath = typeof relayPath === 'string' ? relayPath.trim() : '';
+  if (!SAFE_MEDIA_RELAY_PATH_REGEX.test(cleanPath)) return;
+
+  try {
+    await supabase.storage
+      .from(E2EE_MEDIA_RELAY_BUCKET)
+      .remove([cleanPath]);
+  } catch {
+    // Melhor esforço; política de expiração limpa blobs remanescentes.
+  }
 }

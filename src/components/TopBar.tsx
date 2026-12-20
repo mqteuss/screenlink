@@ -1,7 +1,29 @@
-import { memo } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Avatar } from './Avatar';
 import { BrandMark, Icon, MotionIcon } from './Icons';
 import { MotionText } from './UiControls';
+
+function useCompactDesktop() {
+  const [compact, setCompact] = useState(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    return window.matchMedia('(max-width: 1120px)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const mq = window.matchMedia('(max-width: 1120px)');
+    const handleChange = () => setCompact(mq.matches);
+    handleChange();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handleChange);
+      return () => mq.removeEventListener('change', handleChange);
+    }
+    mq.addListener(handleChange);
+    return () => mq.removeListener(handleChange);
+  }, []);
+
+  return compact;
+}
 
 export type DrawerTab = 'chat' | 'room' | 'friends';
 
@@ -78,6 +100,94 @@ export const TopBar = memo(function TopBar({
   onToggleDrawer,
   onOpenSettings
 }: TopBarProps) {
+  const compactDesktop = useCompactDesktop();
+  const useCompactInvite = !phone && compactDesktop;
+  const [connectionOpen, setConnectionOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
+
+  const connectionWrapRef = useRef<HTMLDivElement>(null);
+  const connectionBtnRef = useRef<HTMLButtonElement>(null);
+  const inviteWrapRef = useRef<HTMLDivElement>(null);
+  const inviteBtnRef = useRef<HTMLButtonElement>(null);
+  const inviteItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    if (!inCall) {
+      setConnectionOpen(false);
+      setInviteOpen(false);
+    }
+  }, [inCall]);
+
+  useEffect(() => {
+    if (!useCompactInvite) setInviteOpen(false);
+  }, [useCompactInvite]);
+
+  useEffect(() => {
+    if (!connectionOpen && !inviteOpen) return undefined;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (connectionOpen && connectionWrapRef.current && !connectionWrapRef.current.contains(target)) {
+        setConnectionOpen(false);
+      }
+      if (inviteOpen && inviteWrapRef.current && !inviteWrapRef.current.contains(target)) {
+        setInviteOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (inviteOpen) {
+          event.preventDefault();
+          setInviteOpen(false);
+          inviteBtnRef.current?.focus();
+          return;
+        }
+        if (connectionOpen) {
+          event.preventDefault();
+          setConnectionOpen(false);
+          connectionBtnRef.current?.focus();
+          return;
+        }
+      }
+      if (inviteOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+        const items = inviteItemRefs.current.filter(
+          (item): item is HTMLButtonElement => Boolean(item && !item.disabled)
+        );
+        if (!items.length) return;
+        event.preventDefault();
+        const active = document.activeElement as HTMLElement | null;
+        const currentIndex = items.findIndex(item => item === active);
+        if (event.key === 'ArrowDown') {
+          items[currentIndex === -1 ? 0 : (currentIndex + 1) % items.length].focus();
+        } else {
+          items[currentIndex === -1 ? items.length - 1 : (currentIndex - 1 + items.length) % items.length].focus();
+        }
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [connectionOpen, inviteOpen]);
+
+  const connectionHeaderStatus = !signalingConnected
+    ? 'Reconectando sinalização'
+    : connectedPeerCount === 0
+      ? 'Sala pronta'
+      : mediaLatency === null
+        ? 'Medindo conexão'
+        : 'Conexão ativa';
+
+  const connectionNote = !signalingConnected
+    ? 'Mídia P2P preservada enquanto a sinalização reconecta.'
+    : connectedPeerCount === 0
+      ? 'Compartilhe o código ou link para conectar alguém.'
+      : '';
+
+  const inviteCopied = copied === 'code' || copied === 'link';
+
   return (
     <header className={`app-topbar ${desktopApp ? 'is-electron' : ''} ${inCall ? 'is-in-call' : ''}`}>
       <div className="topbar-left">
@@ -104,84 +214,178 @@ export const TopBar = memo(function TopBar({
       <div className="topbar-center">
         {inCall && (
           <div className="topbar-call-cluster">
-            <div className="topbar-room-group">
+            {useCompactInvite ? (
+              <div ref={inviteWrapRef} className="topbar-invite-wrap">
+                <button
+                  ref={inviteBtnRef}
+                  type="button"
+                  className={`topbar-invite-btn ${inviteOpen ? 'is-open' : ''} ${inviteCopied ? 'is-copied' : ''}`}
+                  onClick={() => {
+                    setInviteOpen(open => {
+                      const next = !open;
+                      if (next) setConnectionOpen(false);
+                      return next;
+                    });
+                  }}
+                  aria-expanded={inviteOpen}
+                  aria-haspopup="menu"
+                  aria-controls="topbar-invite-menu"
+                >
+                  <MotionIcon active={inviteCopied} activeIcon="check" inactiveIcon="link" />
+                  <span>{inviteCopied ? 'Copiado' : 'Convidar'}</span>
+                </button>
+                {inviteOpen && (
+                  <div
+                    id="topbar-invite-menu"
+                    className="topbar-invite-menu"
+                    role="menu"
+                    aria-label="Opções de convite"
+                  >
+                    <button
+                      ref={el => { inviteItemRefs.current[0] = el; }}
+                      type="button"
+                      role="menuitem"
+                      className={`topbar-menu-item ${copied === 'code' ? 'is-copied' : ''}`}
+                      disabled={!hasJoinCode}
+                      onClick={() => onCopy('code')}
+                    >
+                      <MotionIcon active={copied === 'code'} activeIcon="check" inactiveIcon="copy" />
+                      <span>{copied === 'code' ? 'Código copiado' : 'Copiar código'}</span>
+                      <strong className="topbar-menu-code">{roomLabel}</strong>
+                    </button>
+                    <button
+                      ref={el => { inviteItemRefs.current[1] = el; }}
+                      type="button"
+                      role="menuitem"
+                      className={`topbar-menu-item ${copied === 'link' ? 'is-copied' : ''}`}
+                      onClick={() => onCopy('link')}
+                    >
+                      <MotionIcon active={copied === 'link'} activeIcon="check" inactiveIcon="link" />
+                      <span>{copied === 'link' ? 'Link copiado' : 'Copiar link'}</span>
+                    </button>
+                    <button
+                      ref={el => { inviteItemRefs.current[2] = el; }}
+                      type="button"
+                      role="menuitem"
+                      className="topbar-menu-item"
+                      disabled={!hasInviteToken}
+                      onClick={() => {
+                        setInviteOpen(false);
+                        onOpenQr();
+                      }}
+                    >
+                      <Icon name="qr" />
+                      <span>QR Code</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="topbar-room-group">
+                <button
+                  className={`topbar-room-pill ${copied === 'code' ? 'is-copied' : ''}`}
+                  type="button"
+                  onClick={() => onCopy('code')}
+                  disabled={!hasJoinCode}
+                  aria-label={copied === 'code' ? `Código ${roomLabel} copiado` : `Copiar código da sala ${roomLabel}`}
+                  title="Copiar código da sala"
+                >
+                  <MotionIcon active={copied === 'code'} activeIcon="check" inactiveIcon="copy" />
+                  <span className="topbar-room-pill-label">
+                    {copied === 'code' ? (
+                      <span className="is-copied-copy">Copiado</span>
+                    ) : (
+                      <>
+                        <span>Sala</span>
+                        <strong>{roomLabel}</strong>
+                      </>
+                    )}
+                  </span>
+                </button>
+                {!phone && (
+                  <>
+                    <button
+                      className={`topbar-micro-btn ${copied === 'link' ? 'is-copied' : ''}`}
+                      type="button"
+                      onClick={() => onCopy('link')}
+                      aria-label={copied === 'link' ? 'Link copiado' : 'Copiar link da chamada'}
+                      title={copied === 'link' ? 'Link copiado!' : 'Copiar link completo'}
+                    >
+                      <MotionIcon active={copied === 'link'} activeIcon="check" inactiveIcon="link" />
+                    </button>
+                    <button
+                      className="topbar-micro-btn"
+                      type="button"
+                      onClick={onOpenQr}
+                      disabled={!hasInviteToken}
+                      aria-label="Abrir QR Code da chamada"
+                      title="QR Code da sala"
+                    >
+                      <Icon name="qr" />
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
+            <div ref={connectionWrapRef} className="topbar-connection-wrap">
               <button
-                className={`topbar-room-pill ${copied === 'code' ? 'is-copied' : ''}`}
+                ref={connectionBtnRef}
+                className={`topbar-connection-pill room-status-${connectionQuality} ${connectionOpen ? 'is-open' : ''}`}
                 type="button"
-                onClick={() => onCopy('code')}
-                disabled={!hasJoinCode}
-                aria-label={copied === 'code' ? `Código ${roomLabel} copiado` : `Copiar código da sala ${roomLabel}`}
-                title="Copiar código da sala"
+                aria-expanded={connectionOpen}
+                aria-controls="topbar-connection-popover"
+                onClick={() => {
+                  setConnectionOpen(open => {
+                    const next = !open;
+                    if (next) setInviteOpen(false);
+                    return next;
+                  });
+                }}
+                aria-label={
+                  !signalingConnected
+                    ? 'Reconectando sinalização; mídia P2P preservada'
+                    : mediaLatency === null
+                      ? 'Conexão P2P aguardando medição'
+                      : `Conexão P2P com ${mediaLatency} ms de latência e ${packetLossLabel} de perda`
+                }
               >
-                <MotionIcon active={copied === 'code'} activeIcon="check" inactiveIcon="copy" />
-                <span className="topbar-room-pill-label">
-                  {copied === 'code' ? (
-                    <span className="is-copied-copy">Copiado</span>
-                  ) : (
-                    <>
-                      <span>Sala</span>
-                      <strong>{roomLabel}</strong>
-                    </>
-                  )}
-                </span>
+                <i aria-hidden="true" />
+                <MotionText value={connectionStatusLabel} enabled={animationsEnabled} />
               </button>
-              {!phone && (
-                <>
-                  <button
-                    className={`topbar-micro-btn ${copied === 'link' ? 'is-copied' : ''}`}
-                    type="button"
-                    onClick={() => onCopy('link')}
-                    aria-label={copied === 'link' ? 'Link copiado' : 'Copiar link da chamada'}
-                    title={copied === 'link' ? 'Link copiado!' : 'Copiar link completo'}
-                  >
-                    <MotionIcon active={copied === 'link'} activeIcon="check" inactiveIcon="link" />
-                  </button>
-                  <button
-                    className="topbar-micro-btn"
-                    type="button"
-                    onClick={onOpenQr}
-                    disabled={!hasInviteToken}
-                    aria-label="Abrir QR Code da chamada"
-                    title="QR Code da sala"
-                  >
-                    <Icon name="qr" />
-                  </button>
-                </>
+              {connectionOpen && (
+                <div
+                  id="topbar-connection-popover"
+                  className="topbar-connection-popover"
+                  role="region"
+                  aria-label="Detalhes da conexão"
+                >
+                  <div className="topbar-connection-popover-head">
+                    <i className={`room-status-dot room-status-${connectionQuality}`} aria-hidden="true" />
+                    <strong>{connectionHeaderStatus}</strong>
+                  </div>
+                  <dl className="topbar-connection-rows">
+                    <div>
+                      <dt>Latência</dt>
+                      <dd>{mediaLatency === null ? 'Aguardando' : `${latencyLabel} ms`}</dd>
+                    </div>
+                    <div>
+                      <dt>Perda</dt>
+                      <dd>{mediaLatency === null ? '—' : packetLossLabel}</dd>
+                    </div>
+                    <div>
+                      <dt>Pares P2P</dt>
+                      <dd>{connectedPeerCount}</dd>
+                    </div>
+                    <div>
+                      <dt>Rota</dt>
+                      <dd>{turnAvailable ? 'Relay disponível' : 'P2P direto'}</dd>
+                    </div>
+                  </dl>
+                  {connectionNote && <p className="topbar-connection-note">{connectionNote}</p>}
+                </div>
               )}
             </div>
-
-            <button
-              className={`topbar-connection-pill room-status-${connectionQuality}`}
-              type="button"
-              aria-label={
-                !signalingConnected
-                  ? 'Reconectando sinalização; mídia P2P preservada'
-                  : mediaLatency === null
-                    ? 'Conexão P2P aguardando medição'
-                    : `Conexão P2P com ${mediaLatency} ms de latência e ${packetLossLabel} de perda`
-              }
-            >
-              <i aria-hidden="true" />
-              <MotionText value={connectionStatusLabel} enabled={animationsEnabled} />
-              <span className="topbar-connection-tooltip" role="tooltip">
-                <strong>
-                  {!signalingConnected
-                    ? 'Reconectando sinalização'
-                    : connectedPeerCount === 0
-                      ? 'Sala pronta'
-                      : mediaLatency === null
-                        ? 'Medindo conexão'
-                        : `${latencyLabel} ms · ${packetLossLabel} perda`}
-                </strong>
-                <small>
-                  {!signalingConnected
-                    ? `${connectedPeerCount} par${connectedPeerCount === 1 ? '' : 'es'} P2P preservado${connectedPeerCount === 1 ? '' : 's'}`
-                    : connectedPeerCount === 0
-                      ? `Aguardando participantes · ${turnAvailable ? 'relay disponível' : 'P2P direto'}`
-                      : `${connectedPeerCount} par${connectedPeerCount === 1 ? '' : 'es'} WebRTC · ${turnAvailable ? 'relay disponível' : 'conexão direta'}`}
-                </small>
-              </span>
-            </button>
           </div>
         )}
       </div>

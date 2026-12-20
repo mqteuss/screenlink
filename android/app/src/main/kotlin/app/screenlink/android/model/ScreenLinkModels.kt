@@ -1,6 +1,7 @@
 package app.screenlink.android.model
 
 import androidx.compose.runtime.Immutable
+import app.screenlink.android.data.AvailableAppUpdate
 
 enum class HomeTab {
     CHATS,
@@ -16,6 +17,7 @@ enum class RoomMode {
 
 enum class ChatDelivery {
     PENDING,
+    RECOVERING,
     SENT,
     DELIVERED,
     FAILED
@@ -51,7 +53,10 @@ data class MediaAttachment(
     val durationMs: Long = 0L,
     val thumbBase64: String? = null,
     val status: MediaStatus = MediaStatus.READY,
-    val totalChunks: Int = 0
+    val totalChunks: Int = 0,
+    val relayPath: String = "",
+    val relayKeyB64: String = "",
+    val relayIvB64: String = ""
 )
 
 @Immutable
@@ -326,6 +331,19 @@ fun formatStorageBytes(bytes: Long): String {
 }
 
 @Immutable
+data class AppUpdateUiState(
+    val checking: Boolean = false,
+    val available: AvailableAppUpdate? = null,
+    val downloading: Boolean = false,
+    val progress: Float = 0f,
+    val downloadedFilePath: String? = null,
+    val statusMessage: String = "",
+    val dismissed: Boolean = false,
+    val updateCheckError: String? = null,
+    val updateOfferUnverified: Boolean = false
+)
+
+@Immutable
 data class RoomUiState(
     val mode: RoomMode = RoomMode.LANDING,
     val homeTab: HomeTab = HomeTab.CHATS,
@@ -356,6 +374,13 @@ data class RoomUiState(
     val mutedConversationIds: Set<String> = emptySet(),
     val activeDmConversationId: String? = null,
     val activeDmMessages: List<ChatMessage> = emptyList(),
+    val directHasOlderMessages: Boolean = false,
+    val directLoadingOlderMessages: Boolean = false,
+    val directHasNewerMessages: Boolean = false,
+    val directSearchResults: List<ChatMessage> = emptyList(),
+    val directSearchTotalMatches: Int = 0,
+    val directSearchHasMore: Boolean = false,
+    val directSearchLoading: Boolean = false,
     val peerActivities: Map<String, PeerActivity> = emptyMap(),
     val mediaTransferProgress: Map<String, Float> = emptyMap(),
     val focusedScreenPeerId: String? = null,
@@ -364,6 +389,7 @@ data class RoomUiState(
     val friendsState: FriendsUiState = FriendsUiState(),
     val settingsOpen: Boolean = false,
     val storageStats: LocalStorageStats? = null,
+    val appUpdateState: AppUpdateUiState = AppUpdateUiState(),
     val errorMessage: String = "",
     val statusNotice: String = ""
 ) {

@@ -1,5 +1,7 @@
 package app.screenlink.android
 
+import app.screenlink.android.data.DirectMediaMetadata
+import app.screenlink.android.data.IncomingDirectMessage
 import app.screenlink.android.data.LocalMessageDatabase
 import app.screenlink.android.data.ParsedBroadcastEvent
 import app.screenlink.android.data.RealtimeDmClient
@@ -462,5 +464,73 @@ class RealtimeDmClientTest {
         val serialized = LocalMessageDatabase.serializeReactionsJson(original)
         val parsed = LocalMessageDatabase.parseReactionsJson(serialized)
         assertEquals(original, parsed)
+    }
+
+    @Test
+    fun mediaRelayFieldsSerializeParseAndRejectUnsafePaths() {
+        val validPath = "recipient_123456/sender_654321/m-123456-abc.bin"
+        val msg = IncomingDirectMessage(
+            id = "msg-relay-1",
+            senderId = "sender_654321",
+            senderName = "Ana",
+            senderHandle = "ana",
+            senderAvatar = "orbit",
+            recipientId = "recipient_123456",
+            text = "",
+            sentAt = 1734640005000L,
+            media = DirectMediaMetadata(
+                id = "m-123456-abc",
+                kind = "image",
+                mime = "image/jpeg",
+                name = "foto.jpg",
+                size = 2048L,
+                width = 800,
+                height = 600,
+                durationMs = 0L,
+                totalChunks = 1,
+                relayPath = validPath,
+                relayKeyB64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                relayIvB64 = "BBBBBBBBBBBBBBBB"
+            )
+        )
+
+        val payload = RealtimeDmClient.buildDmPayload("recipient_123456", msg)
+        val parsed = RealtimeDmClient.parseEventPayload(RealtimeDmClient.EVENT_DM, payload)
+        assertTrue(parsed is ParsedBroadcastEvent.Dm)
+        val parsedMedia = (parsed as ParsedBroadcastEvent.Dm).message.media
+        assertNotNull(parsedMedia)
+        assertEquals(validPath, parsedMedia?.relayPath)
+        assertEquals("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", parsedMedia?.relayKeyB64)
+        assertEquals("BBBBBBBBBBBBBBBB", parsedMedia?.relayIvB64)
+
+        val traversalFrame = """
+            {
+              "event": "broadcast",
+              "payload": {
+                "event": "dm",
+                "payload": {
+                  "id": "msg-bad-path",
+                  "senderId": "sender_654321",
+                  "recipientId": "recipient_123456",
+                  "text": "",
+                  "media": {
+                    "id": "m-bad",
+                    "kind": "image",
+                    "mime": "image/jpeg",
+                    "relayPath": "../../secret/file.bin",
+                    "relayKeyB64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "relayIvB64": "BBBBBBBBBBBBBBBB"
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val parsedBad = RealtimeDmClient.parseIncomingBroadcastFrame(traversalFrame)
+        assertTrue(parsedBad is ParsedBroadcastEvent.Dm)
+        val badMedia = (parsedBad as ParsedBroadcastEvent.Dm).message.media
+        assertNotNull(badMedia)
+        assertNull(badMedia?.relayPath)
+        assertNull(badMedia?.relayKeyB64)
+        assertNull(badMedia?.relayIvB64)
     }
 }

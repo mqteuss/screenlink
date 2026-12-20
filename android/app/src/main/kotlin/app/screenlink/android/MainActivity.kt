@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
@@ -38,6 +39,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.screenlink.android.data.AccountScopePolicy
 import app.screenlink.android.model.PeerActivity
 import app.screenlink.android.model.RoomMode
 import app.screenlink.android.ui.screens.DirectChatScreen
@@ -52,6 +54,7 @@ import app.screenlink.android.viewmodel.RoomViewModel
 class MainActivity : ComponentActivity() {
 
     private val viewModel: RoomViewModel by viewModels()
+    private var pendingScreenShareToken: Long? = null
 
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -66,17 +69,25 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
-        launchMediaProjectionPrompt()
+        val token = pendingScreenShareToken
+        if (!viewModel.validateScreenShareConsent(token)) {
+            pendingScreenShareToken = null
+            viewModel.cancelScreenSharePreparation(token)
+            return@registerForActivityResult
+        }
+        launchMediaProjectionPrompt(token!!)
     }
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val token = pendingScreenShareToken
+        pendingScreenShareToken = null
         val data = result.data
-        if (result.resultCode == Activity.RESULT_OK && data != null) {
-            viewModel.startScreenShareWithProjection(data)
+        if (result.resultCode == Activity.RESULT_OK && data != null && viewModel.validateScreenShareConsent(token)) {
+            viewModel.startScreenShareWithProjection(data, token)
         } else {
-            viewModel.markScreenSharePending(false)
+            viewModel.cancelScreenSharePreparation(token)
         }
     }
 
@@ -86,6 +97,10 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null && savedInstanceState.containsKey(KEY_PENDING_SCREEN_SHARE_TOKEN)) {
+            val savedToken = savedInstanceState.getLong(KEY_PENDING_SCREEN_SHARE_TOKEN, -1L)
+            pendingScreenShareToken = savedToken.takeIf { it > 0L }
+        }
 
         viewModel.handleIncomingDeepLink(intent?.dataString)
 
@@ -152,8 +167,9 @@ class MainActivity : ComponentActivity() {
                             ScreenDestination.DIRECT_CHAT -> {
                                 val activeConvId = state.activeDmConversationId
                                 if (activeConvId != null) {
+                                    key(activeConvId) {
                                     val conv = state.conversations.firstOrNull { it.id == activeConvId }
-                                    val peerId = conv?.peerUserId ?: activeConvId.removePrefix("dm:")
+                                    val peerId = conv?.peerUserId ?: AccountScopePolicy.extractPeerUserIdFromConversationId(activeConvId).orEmpty()
                                     val friend = state.friendsState.friends.firstOrNull { it.profile.id == peerId }
                                     DirectChatScreen(
                                         peerName = friend?.profile?.displayName ?: conv?.title ?: "Conversa",
@@ -164,6 +180,13 @@ class MainActivity : ComponentActivity() {
                                         isMuted = activeConvId in state.mutedConversationIds,
                                         selfUserId = state.friendsState.ownProfile?.id ?: viewModel.currentAccountUserId.orEmpty(),
                                         messages = state.activeDmMessages,
+                                        hasOlderMessages = state.directHasOlderMessages,
+                                        loadingOlderMessages = state.directLoadingOlderMessages,
+                                        hasNewerMessages = state.directHasNewerMessages,
+                                        searchResults = state.directSearchResults,
+                                        searchTotalMatches = state.directSearchTotalMatches,
+                                        searchHasMore = state.directSearchHasMore,
+                                        searchLoading = state.directSearchLoading,
                                         mediaTransferProgress = state.mediaTransferProgress,
                                         errorMessage = state.errorMessage,
                                         statusNotice = state.statusNotice,
@@ -182,6 +205,11 @@ class MainActivity : ComponentActivity() {
                                         onDeleteMessage = { messageId ->
                                             viewModel.deleteDirectMessage(messageId)
                                         },
+                                        onLoadOlderMessages = { viewModel.loadOlderDirectMessages() },
+                                        onJumpToLatestMessages = { viewModel.jumpToLatestDirectMessages() },
+                                        onSearchMessages = { query -> viewModel.searchDirectMessages(query) },
+                                        onLoadMoreSearchResults = { viewModel.loadMoreDirectSearchResults() },
+                                        onJumpToMessage = { messageId -> viewModel.jumpToDirectMessage(messageId) },
                                         onActivityChanged = { activity ->
                                             if (activity != null) {
                                                 viewModel.notifyDirectTyping(typing = true, activity = activity)
@@ -193,6 +221,7 @@ class MainActivity : ComponentActivity() {
                                         onClearMedia = { viewModel.clearConversationMedia(activeConvId) },
                                         onClearConversation = { viewModel.clearDirectConversation(activeConvId) }
                                     )
+                                    }
                                 }
                             }
 
@@ -242,7 +271,9 @@ class MainActivity : ComponentActivity() {
                                             includeSystemAudio = sysAudio
                                         )
                                     },
-                                    onUpdateServerOrigin = { origin -> viewModel.updateServerOrigin(origin) }
+                                    onUpdateServerOrigin = { origin -> viewModel.updateServerOrigin(origin) },
+                                    onCheckForUpdate = { viewModel.checkForAppUpdate(manual = true) },
+                                    onDownloadUpdate = { viewModel.downloadAndInstallUpdate(this@MainActivity) }
                                 )
                             }
 
@@ -281,7 +312,9 @@ class MainActivity : ComponentActivity() {
                                     onRemoveFriendship = { id -> viewModel.removeFriendship(id) },
                                     onInviteFriend = { id -> viewModel.inviteFriendToRoom(id) },
                                     onDismissError = { viewModel.clearError() },
-                                    onOpenSettings = { viewModel.openSettings() }
+                                    onOpenSettings = { viewModel.openSettings() },
+                                    onDownloadUpdate = { viewModel.downloadAndInstallUpdate(this@MainActivity) },
+                                    onDismissUpdateBanner = { viewModel.dismissUpdateBanner() }
                                 )
                             }
 
@@ -331,6 +364,7 @@ class MainActivity : ComponentActivity() {
                                     onFocusScreen = { peerId -> viewModel.setFocusedScreen(peerId) },
                                     onToggleFullscreen = { viewModel.setFullscreen(!state.isFullscreen) },
                                     onSendChat = { text -> viewModel.sendChatMessage(text) },
+                                    onRetryChat = { messageId -> viewModel.retryRoomChatMessage(messageId) },
                                     onChatSheetVisibilityChanged = { open -> viewModel.setChatSheetOpen(open) },
                                     onUpdateQuality = { auto, res, fps, adaptive, manualMbps ->
                                         viewModel.updateScreenSettings(
@@ -361,6 +395,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingScreenShareToken?.let { outState.putLong(KEY_PENDING_SCREEN_SHARE_TOKEN, it) }
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.onAppForeground()
@@ -383,10 +422,12 @@ class MainActivity : ComponentActivity() {
 
     private fun handleToggleScreenShare(currentlySharing: Boolean) {
         if (currentlySharing) {
+            pendingScreenShareToken = null
             viewModel.stopScreenShare()
             return
         }
-        viewModel.markScreenSharePending(true)
+        val token = viewModel.beginScreenSharePreparation() ?: return
+        pendingScreenShareToken = token
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val hasNotif = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             if (!hasNotif) {
@@ -394,17 +435,24 @@ class MainActivity : ComponentActivity() {
                 return
             }
         }
-        launchMediaProjectionPrompt()
+        launchMediaProjectionPrompt(token)
     }
 
-    private fun launchMediaProjectionPrompt() {
+    private fun launchMediaProjectionPrompt(token: Long) {
         val manager = getSystemService(MediaProjectionManager::class.java)
         if (manager == null) {
-            viewModel.markScreenSharePending(false)
+            pendingScreenShareToken = null
+            viewModel.cancelScreenSharePreparation(token)
             Toast.makeText(this, "MediaProjection indisponível neste dispositivo.", Toast.LENGTH_SHORT).show()
             return
         }
-        screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+        runCatching {
+            screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
+        }.onFailure {
+            pendingScreenShareToken = null
+            viewModel.cancelScreenSharePreparation(token)
+            Toast.makeText(this, "Não foi possível abrir o seletor de tela.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun copyToClipboard(label: String, text: String) {
@@ -435,6 +483,10 @@ class MainActivity : ComponentActivity() {
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
+    }
+
+    companion object {
+        private const val KEY_PENDING_SCREEN_SHARE_TOKEN = "pending_screen_share_token"
     }
 }
 

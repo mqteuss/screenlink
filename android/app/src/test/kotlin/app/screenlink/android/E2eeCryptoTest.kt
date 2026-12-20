@@ -1,6 +1,7 @@
 package app.screenlink.android
 
 import app.screenlink.android.data.E2eeCrypto
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
@@ -176,5 +177,69 @@ class E2eeCryptoTest {
         assertEquals(32, trimmed.size)
         assertEquals(1.toByte(), trimmed[0])
         assertEquals(32.toByte(), trimmed[31])
+    }
+
+    @Test
+    fun encryptDecryptMediaBytesRoundTrip() {
+        val mediaId = "m-1734640000-abcDEF"
+        val raw = ByteArray(4096) { i -> ((i * 31 + 17) and 0xFF).toByte() }
+
+        val blob = E2eeCrypto.encryptMediaBytes(mediaId, raw)
+        assertEquals(32, Base64.getDecoder().decode(blob.relayKeyB64).size)
+        assertEquals(12, Base64.getDecoder().decode(blob.relayIvB64).size)
+        assertEquals(raw.size + 16, blob.encryptedBytes.size)
+
+        val decrypted = E2eeCrypto.decryptMediaBytes(
+            mediaId = mediaId,
+            encryptedBytes = blob.encryptedBytes,
+            relayKeyB64 = blob.relayKeyB64,
+            relayIvB64 = blob.relayIvB64
+        )
+        assertNotNull(decrypted)
+        assertArrayEquals(raw, decrypted)
+    }
+
+    @Test
+    fun decryptMediaBytesRejectsWrongMediaIdAad() {
+        val raw = "audio-frame-bytes-0123456789".toByteArray()
+        val blob = E2eeCrypto.encryptMediaBytes("m-valid-1", raw)
+
+        assertNull(
+            E2eeCrypto.decryptMediaBytes(
+                mediaId = "m-other-2",
+                encryptedBytes = blob.encryptedBytes,
+                relayKeyB64 = blob.relayKeyB64,
+                relayIvB64 = blob.relayIvB64
+            )
+        )
+    }
+
+    @Test
+    fun decryptMediaBytesRejectsTamperedCiphertextAndInvalidParams() {
+        val mediaId = "a-1734640001-xyz"
+        val raw = ByteArray(256) { it.toByte() }
+        val blob = E2eeCrypto.encryptMediaBytes(mediaId, raw)
+
+        val tampered = blob.encryptedBytes.copyOf()
+        tampered[0] = (tampered[0].toInt() xor 0xFF).toByte()
+        assertNull(
+            E2eeCrypto.decryptMediaBytes(mediaId, tampered, blob.relayKeyB64, blob.relayIvB64)
+        )
+
+        val tamperedTag = blob.encryptedBytes.copyOf()
+        tamperedTag[tamperedTag.lastIndex] = (tamperedTag[tamperedTag.lastIndex].toInt() xor 0x01).toByte()
+        assertNull(
+            E2eeCrypto.decryptMediaBytes(mediaId, tamperedTag, blob.relayKeyB64, blob.relayIvB64)
+        )
+
+        val shortKey = Base64.getEncoder().encodeToString(ByteArray(16))
+        assertNull(
+            E2eeCrypto.decryptMediaBytes(mediaId, blob.encryptedBytes, shortKey, blob.relayIvB64)
+        )
+
+        val shortIv = Base64.getEncoder().encodeToString(ByteArray(8))
+        assertNull(
+            E2eeCrypto.decryptMediaBytes(mediaId, blob.encryptedBytes, blob.relayKeyB64, shortIv)
+        )
     }
 }
