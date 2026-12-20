@@ -60,6 +60,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -71,6 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.screenlink.android.model.FriendsUiState
 import app.screenlink.android.model.IncomingRoomInvite
+import app.screenlink.android.model.RoomInviteSendStatus
 import app.screenlink.android.ui.components.AvatarBadge
 import app.screenlink.android.ui.theme.ScreenLinkColors
 
@@ -360,7 +365,8 @@ fun FriendsSectionCard(
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (friend in friendsState.friends) {
-                    val invited = friend.profile.id in friendsState.invitedFriendIds
+                    val inviteStatus = friendsState.roomInviteSendStatus[friend.profile.id]
+                    val inviteBusy = inviteStatus == RoomInviteSendStatus.SENDING || inviteStatus == RoomInviteSendStatus.SENT
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -398,7 +404,7 @@ fun FriendsSectionCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        val primaryCta = friend.online && !invited
+                        val primaryCta = friend.online && !inviteBusy
                         val btnBg by animateColorAsState(
                             targetValue = if (primaryCta) ScreenLinkColors.PrimarySolid else ScreenLinkColors.SurfaceElevated,
                             animationSpec = tween(180),
@@ -415,12 +421,17 @@ fun FriendsSectionCard(
                                     color = if (primaryCta) Color.Transparent else ScreenLinkColors.Border,
                                     shape = RoundedCornerShape(999.dp)
                                 )
-                                .clickable(enabled = !invited) { onInviteFriend(friend.profile.id) }
+                                .clickable(enabled = !inviteBusy) { onInviteFriend(friend.profile.id) }
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = if (invited) "Enviado" else if (inRoom) "Convidar" else "Chamar",
+                                text = when (inviteStatus) {
+                                    RoomInviteSendStatus.SENDING -> "Enviando"
+                                    RoomInviteSendStatus.SENT -> "Enviado"
+                                    RoomInviteSendStatus.RETRY -> "Tentar de novo"
+                                    null -> if (inRoom) "Convidar" else "Chamar"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = btnFg,
@@ -679,7 +690,10 @@ fun IncomingInviteOverlay(
     invite: IncomingRoomInvite?,
     onAccept: (IncomingRoomInvite) -> Unit,
     onDecline: (IncomingRoomInvite) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    busy: Boolean = false,
+    joined: Boolean = false,
+    error: String? = null
 ) {
     AnimatedVisibility(
         visible = invite != null,
@@ -730,44 +744,54 @@ fun IncomingInviteOverlay(
                         )
                     }
                 }
+                if (!error.isNullOrBlank()) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ScreenLinkColors.AccentRed,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = 40.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                            .clickable { onDecline(invite) }
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Recusar",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ScreenLinkColors.TextSecondary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                    if (!joined) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                                .clickable(enabled = !busy, role = Role.Button) { onDecline(invite) }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Recusar",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ScreenLinkColors.TextSecondary
+                            )
+                        }
                     }
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 40.dp)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(ScreenLinkColors.PrimarySolid)
-                            .clickable { onAccept(invite) }
+                            .background(if (busy) ScreenLinkColors.Surface else ScreenLinkColors.PrimarySolid)
+                            .clickable(enabled = !busy, role = Role.Button) { onAccept(invite) }
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Entrar",
+                            text = when {
+                                busy -> "Aguarde"
+                                joined -> "Confirmar convite"
+                                else -> "Entrar"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = ScreenLinkColors.PrimarySolidText,
-                            maxLines = 1,
-                            softWrap = false
+                            color = if (busy) ScreenLinkColors.TextSecondary else ScreenLinkColors.PrimarySolidText
                         )
                     }
                 }

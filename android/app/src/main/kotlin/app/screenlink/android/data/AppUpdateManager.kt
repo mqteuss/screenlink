@@ -2,6 +2,7 @@ package app.screenlink.android.data
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -29,13 +30,21 @@ data class AvailableAppUpdate(
     val version: String,
     val downloadUrl: String,
     val sizeBytes: Long,
-    val releaseUrl: String
+    val releaseUrl: String,
+    val releaseAssetId: Long? = null,
+    val requiresVersionCodeCheck: Boolean = false
+)
+
+internal data class ApkSigningIdentity(
+    val currentSigners: Set<String>,
+    val signingHistory: Set<String> = currentSigners
 )
 
 enum class UpdateInstallResult {
     LAUNCHED,
     NEEDS_UNKNOWN_SOURCES_PERMISSION,
     INCOMPATIBLE_PACKAGE,
+    INCOMPATIBLE_SIGNATURE,
     VERSION_NOT_NEWER,
     INVALID_APK,
     FAILED
@@ -145,36 +154,66 @@ class AppUpdateManager(context: Context) {
         }
     }
 
-    fun launchInstaller(context: Context, apkFile: File): UpdateInstallResult {
+    @Suppress("DEPRECATION")
+    suspend fun checkDownloadedApk(apkFile: File): UpdateInstallResult? = withContext(Dispatchers.IO) {
         if (!apkFile.isFile || apkFile.length() <= 0L) {
-            return UpdateInstallResult.INVALID_APK
+            return@withContext UpdateInstallResult.INVALID_APK
+        }
+        runCatching {
+            val pm = appContext.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                PackageManager.GET_SIGNATURES
+            }
+            val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            }
+            val currentInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                pm.getPackageInfo(appContext.packageName, flags)
+            }
+            evaluateApkCompatibility(
+                archivePackageName = archiveInfo?.packageName,
+                currentPackageName = appContext.packageName,
+                archiveVersionCode = archiveInfo?.let { PackageInfoCompat.getLongVersionCode(it) },
+                currentVersionCode = PackageInfoCompat.getLongVersionCode(currentInfo),
+                archiveSigning = archiveInfo?.signingIdentity(),
+                currentSigning = currentInfo.signingIdentity()
+            )
+        }.getOrElse { err ->
+            Log.w(TAG, "APK metadata could not be read", err)
+            UpdateInstallResult.FAILED
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun PackageInfo.signingIdentity(): ApkSigningIdentity? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            val signers = signatures.orEmpty().map { it.toCharsString() }.toSet()
+            return signers.takeIf { it.isNotEmpty() }?.let { ApkSigningIdentity(it) }
+        }
+        val info = signingInfo ?: return null
+        if (info.hasMultipleSigners()) {
+            val signers = info.apkContentsSigners.orEmpty().map { it.toCharsString() }.toSet()
+            return signers.takeIf { it.isNotEmpty() }?.let { ApkSigningIdentity(it) }
+        }
+        val history = info.signingCertificateHistory.orEmpty().map { it.toCharsString() }
+        // SigningInfo reports the oldest certificate first and its current signer last.
+        val signer = history.lastOrNull() ?: return null
+        return ApkSigningIdentity(setOf(signer), history.toSet())
+    }
+
+    suspend fun launchInstaller(context: Context, apkFile: File): UpdateInstallResult {
+        checkDownloadedApk(apkFile)?.let { issue ->
+            Log.w(TAG, "APK compatibility rejected: $issue")
+            return issue
         }
         return runCatching {
             val pm = context.packageManager
-            val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getPackageArchiveInfo(apkFile.absolutePath, 0)
-            }
-            val currentInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getPackageInfo(context.packageName, 0)
-            }
-            val archiveVersionCode = archiveInfo?.let { PackageInfoCompat.getLongVersionCode(it) }
-            val currentVersionCode = PackageInfoCompat.getLongVersionCode(currentInfo)
-            val compatibilityIssue = evaluateApkCompatibility(
-                archivePackageName = archiveInfo?.packageName,
-                currentPackageName = context.packageName,
-                archiveVersionCode = archiveVersionCode,
-                currentVersionCode = currentVersionCode
-            )
-            if (compatibilityIssue != null) {
-                Log.w(TAG, "APK compatibility rejected: $compatibilityIssue")
-                return@runCatching compatibilityIssue
-            }
             if (!pm.canRequestPackageInstalls()) {
                 val permIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -237,17 +276,21 @@ class AppUpdateManager(context: Context) {
                 return UpdateCheckResult.InvalidRelease("Formato de versão inválido na publicação.")
             }
             val cleanVersion = normalizeVersionTag(tagName).ifBlank { tagName.removePrefix("v").removePrefix("V") }
-            if (!isNewerVersion(tagName, currentVersion)) {
+            val tagIsNewer = isNewerVersion(tagName, currentVersion)
+            if (!tagIsNewer && isNewerVersion(currentVersion, tagName)) {
                 return UpdateCheckResult.UpToDate(cleanVersion)
             }
             val releaseUrl = obj.str("html_url").orEmpty()
             val assets = obj["assets"]?.let { runCatching { it.jsonArray }.getOrNull() }
-                ?: return UpdateCheckResult.InvalidRelease("Publicação sem anexos de instalação.")
-            val apkAsset = assets.mapNotNull { elem ->
+            val apkAsset = assets?.mapNotNull { elem ->
                 runCatching { elem.jsonObject }.getOrNull()
-            }.firstOrNull { asset ->
+            }?.firstOrNull { asset ->
                 asset.str("name").equals(APK_ASSET_NAME, ignoreCase = true)
-            } ?: return UpdateCheckResult.InvalidRelease("Publicação sem o instalador $APK_ASSET_NAME.")
+            } ?: return if (tagIsNewer) {
+                UpdateCheckResult.InvalidRelease("Publicação sem o instalador $APK_ASSET_NAME.")
+            } else {
+                UpdateCheckResult.UpToDate(cleanVersion)
+            }
 
             val downloadUrl = apkAsset.str("browser_download_url")?.takeIf {
                 it.startsWith("https://", ignoreCase = true)
@@ -259,20 +302,25 @@ class AppUpdateManager(context: Context) {
                     version = cleanVersion,
                     downloadUrl = downloadUrl,
                     sizeBytes = sizeBytes,
-                    releaseUrl = releaseUrl
+                    releaseUrl = releaseUrl,
+                    releaseAssetId = apkAsset.long("id"),
+                    // Releases expose tag_name, not the Android build number. Check the APK itself.
+                    requiresVersionCodeCheck = !tagIsNewer
                 )
             )
         }
 
         /**
-         * Returns null when the APK metadata is compatible with the installed app,
-         * or a specific [UpdateInstallResult] error when installation should be blocked.
+         * Returns a known incompatibility, or null to defer to Android's installer.
+         * This preflight is not an installation decision or signature verification.
          */
-        fun evaluateApkCompatibility(
+        internal fun evaluateApkCompatibility(
             archivePackageName: String?,
             currentPackageName: String,
             archiveVersionCode: Long?,
-            currentVersionCode: Long
+            currentVersionCode: Long,
+            archiveSigning: ApkSigningIdentity? = null,
+            currentSigning: ApkSigningIdentity? = null
         ): UpdateInstallResult? {
             if (archivePackageName.isNullOrBlank() || archiveVersionCode == null) {
                 return UpdateInstallResult.INVALID_APK
@@ -283,7 +331,23 @@ class AppUpdateManager(context: Context) {
             if (archiveVersionCode <= currentVersionCode) {
                 return UpdateInstallResult.VERSION_NOT_NEWER
             }
+            if (archiveSigning != null && currentSigning != null &&
+                signingIdentitiesClearlyDiffer(archiveSigning, currentSigning)
+            ) {
+                return UpdateInstallResult.INCOMPATIBLE_SIGNATURE
+            }
             return null
+        }
+
+        private fun signingIdentitiesClearlyDiffer(
+            archive: ApkSigningIdentity,
+            installed: ApkSigningIdentity
+        ): Boolean {
+            if (archive.currentSigners.isEmpty() || installed.currentSigners.isEmpty()) return false
+            if (archive.currentSigners == installed.currentSigners) return false
+            if (archive.currentSigners.size > 1 || installed.currentSigners.size > 1) return true
+            // An overlapping lineage may be valid; only Android decides whether it permits the update.
+            return archive.signingHistory.intersect(installed.signingHistory).isEmpty()
         }
 
         private fun JsonObject.str(key: String): String? =

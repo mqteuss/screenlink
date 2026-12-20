@@ -18,15 +18,19 @@ import app.screenlink.android.model.NetworkTelemetry
 import app.screenlink.android.model.ScreenShareSettings
 import app.screenlink.android.model.SessionDescriptionData
 import app.screenlink.android.protocol.ScreenLinkProtocol
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.CandidatePairChangeEvent
@@ -59,6 +63,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.min
@@ -116,6 +121,9 @@ class WebRtcManager(
         Thread(runnable, "ScreenLinkRtcThread").apply { isDaemon = true }
     }
 
+    private val captureDispatcher = rtcExecutor.asCoroutineDispatcher()
+    @Volatile private var activeScreenCaptureRequestId: Long? = null
+
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val displayManager = context.getSystemService(DisplayManager::class.java)
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -127,6 +135,7 @@ class WebRtcManager(
     private val audioDeviceModule: JavaAudioDeviceModule
     private val peerConnectionFactory: PeerConnectionFactory
     private val peers = ConcurrentHashMap<String, PeerSession>()
+    private val peerCallbacks = CurrentPeerCallbacks<PeerSession>(::runRtc) { peers[it.peerId] }
     private val peerStatsSnapshots = ConcurrentHashMap<String, PeerStatsSnapshot>()
 
     @Volatile
@@ -185,12 +194,15 @@ class WebRtcManager(
     }
 
     private fun runRtc(block: () -> Unit) {
-        if (!rtcExecutor.isShutdown) {
+        try {
             rtcExecutor.execute {
                 runCatching(block).onFailure { err ->
                     Log.e(TAG, "RTC task failed: ${err.message}", err)
                 }
             }
+        } catch (err: java.util.concurrent.RejectedExecutionException) {
+            // release() may shut down the executor while a final native callback arrives.
+            if (!rtcExecutor.isShutdown) throw err
         }
     }
 
@@ -411,53 +423,94 @@ class WebRtcManager(
         runCatching { session.remoteScreenAudioTrack?.setVolume(if (playbackMuted) 0.0 else master * screen) }
     }
 
-    fun startScreenShare(mediaProjectionResultData: Intent): Boolean {
-        runRtcBlocking { stopScreenShareSync() }
-        return runCatching {
-            val callback = object : MediaProjection.Callback() {
-                override fun onStop() {
-                    Log.i(TAG, "MediaProjection stopped by OS")
-                    scope.launch(Dispatchers.Main) {
-                        stopScreenShare()
-                        onScreenShareStoppedExternally()
+    suspend fun startScreenShare(mediaProjectionResultData: Intent, requestId: Long): Boolean =
+        withContext(captureDispatcher) {
+            ensureActive()
+            stopScreenShareSync()
+            val acquisition = ScreenCaptureAcquisitionScope<ScreenCapturerAndroid, SurfaceTextureHelper, VideoSource, VideoTrack>()
+            val projectionStopped = AtomicBoolean(false)
+            var committed = false
+            try {
+                val callback = object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        projectionStopped.set(true)
+                        scope.launch(Dispatchers.Main) {
+                            if (activeScreenCaptureRequestId == requestId) {
+                                Log.i(TAG, "Active MediaProjection stopped by OS")
+                                onScreenShareStoppedExternally()
+                            }
+                        }
+                    }
+                }
+                val capturer = acquisition.trackCapturer(ScreenCapturerAndroid(mediaProjectionResultData, callback))
+                val surfaceHelper = acquisition.trackSurfaceHelper(
+                    SurfaceTextureHelper.create("ScreenLinkCaptureThread", eglBase.eglBaseContext)
+                )
+                // Keep existing non-screencast cadence instead of slideshow-like throttling.
+                val videoSource = acquisition.trackVideoSource(peerConnectionFactory.createVideoSource(false))
+                capturer.initialize(surfaceHelper, context.applicationContext, videoSource.capturerObserver)
+
+                val res = screenSettings.effectiveResolution
+                val fps = screenSettings.effectiveFps
+                val (captureWidth, captureHeight) = computeScreenDimensions(res.width, res.height)
+                videoSource.adaptOutputFormat(captureWidth, captureHeight, fps.value)
+                // startCapture may throw after partial acquisition; still attempt stop on rollback.
+                acquisition.markCaptureStarted()
+                capturer.startCapture(captureWidth, captureHeight, fps.value)
+
+                ensureActive()
+                check(!projectionStopped.get()) { "Projection ended during startup." }
+                val videoTrack = acquisition.trackVideoTrack(
+                    peerConnectionFactory.createVideoTrack("screenlink-screen-video", videoSource)
+                )
+                check(videoTrack.setEnabled(true)) { "Failed to enable capture video track." }
+
+                // This self-contained transaction runs on the same executor as stop/release.
+                // Never return success merely because an executor accepted the task.
+                val bundle = acquisition.transferOwnership()
+                screenCapturer = bundle.capturer
+                screenSurfaceHelper = bundle.surfaceHelper
+                screenVideoSource = bundle.videoSource
+                localScreenVideoTrack = bundle.videoTrack
+                lastCaptureDims = captureWidth to captureHeight
+                activeScreenCaptureRequestId = requestId
+                registerDisplayRotationListener()
+                peers.values.forEach { session ->
+                    runCatching { session.screenVideoSender?.setTrack(bundle.videoTrack, false) }
+                }
+                reconfigureAllScreenSenders()
+                ensureActive()
+                check(!projectionStopped.get()) { "Projection ended before capture committed." }
+                _localScreenTrack.value = bundle.videoTrack
+                committed = true
+                Log.i(TAG, "Screen capture active ${captureWidth}x${captureHeight}@${fps.value}")
+                true
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: RuntimeException) {
+                Log.e(TAG, "Screen capture startup failed", err)
+                false
+            } finally {
+                if (!committed) {
+                    if (acquisition.isOwnershipTransferred()) {
+                        stopScreenShareSync()
+                    } else {
+                        acquisition.rollbackIfNotTransferred(
+                            stopCapture = { it.stopCapture() },
+                            disposeCapturer = { it.dispose() },
+                            disableTrack = { it.setEnabled(false) },
+                            disposeTrack = { it.dispose() },
+                            disposeVideoSource = { it.dispose() },
+                            disposeSurfaceHelper = { it.dispose() }
+                        )
                     }
                 }
             }
-            val capturer = ScreenCapturerAndroid(mediaProjectionResultData, callback)
-            val surfaceHelper = SurfaceTextureHelper.create("ScreenLinkCaptureThread", eglBase.eglBaseContext)
-            // Use isScreencast = false so libwebrtc keeps smooth motion pacing (30-60 FPS)
-            // instead of kScreen slideshow throttling that drops frames during scrolling/video/games.
-            val videoSource = peerConnectionFactory.createVideoSource(false)
-            capturer.initialize(surfaceHelper, context.applicationContext, videoSource.capturerObserver)
+        }
 
-            val res = screenSettings.effectiveResolution
-            val fps = screenSettings.effectiveFps
-            val (captureWidth, captureHeight) = computeScreenDimensions(res.width, res.height)
-            lastCaptureDims = captureWidth to captureHeight
-            videoSource.adaptOutputFormat(captureWidth, captureHeight, fps.value)
-            capturer.startCapture(captureWidth, captureHeight, fps.value)
-            Log.i(TAG, "ScreenCapturer started ${captureWidth}x${captureHeight}@${fps.value}")
-
-            val videoTrack = peerConnectionFactory.createVideoTrack("screenlink-screen-video", videoSource)
-            videoTrack.setEnabled(true)
-
-            runRtcBlocking {
-                screenCapturer = capturer
-                screenSurfaceHelper = surfaceHelper
-                screenVideoSource = videoSource
-                localScreenVideoTrack = videoTrack
-                _localScreenTrack.value = videoTrack
-                registerDisplayRotationListener()
-                peers.values.forEach { session ->
-                    runCatching { session.screenVideoSender?.setTrack(videoTrack, false) }
-                }
-                reconfigureAllScreenSenders()
-            }
-            true
-        }.getOrElse { err ->
-            Log.e(TAG, "startScreenShare failed: ${err.message}", err)
-            runRtc { stopScreenShareSync() }
-            false
+    fun stopScreenShareIfStartedBy(requestId: Long) {
+        runRtc {
+            if (activeScreenCaptureRequestId == requestId) stopScreenShareSync()
         }
     }
 
@@ -466,11 +519,22 @@ class WebRtcManager(
     }
 
     private fun stopScreenShareSync() {
-        unregisterDisplayRotationListener()
+        activeScreenCaptureRequestId = null
+        runCatching { unregisterDisplayRotationListener() }.onFailure { Log.w(TAG, "Display listener removal failed", it) }
         lastCaptureDims = null
+
         val track = localScreenVideoTrack
         localScreenVideoTrack = null
         _localScreenTrack.value = null
+
+        val capturer = screenCapturer
+        screenCapturer = null
+
+        val videoSource = screenVideoSource
+        screenVideoSource = null
+
+        val surfaceHelper = screenSurfaceHelper
+        screenSurfaceHelper = null
 
         peers.values.forEach { session ->
             session.networkLevel = 0
@@ -479,18 +543,14 @@ class WebRtcManager(
             runCatching { session.screenVideoSender?.setTrack(null, false) }
         }
 
-        runCatching { screenCapturer?.stopCapture() }
-        runCatching { screenCapturer?.dispose() }
-        screenCapturer = null
+        runCatching { capturer?.stopCapture() }
+        runCatching { capturer?.dispose() }
 
         runCatching { track?.setEnabled(false) }
         runCatching { track?.dispose() }
 
-        runCatching { screenVideoSource?.dispose() }
-        screenVideoSource = null
-
-        runCatching { screenSurfaceHelper?.dispose() }
-        screenSurfaceHelper = null
+        runCatching { videoSource?.dispose() }
+        runCatching { surfaceHelper?.dispose() }
     }
 
     fun createPeer(peerId: String, initiator: Boolean) {
@@ -537,6 +597,7 @@ class WebRtcManager(
         }
 
         val sessionRef = AtomicReference<PeerSession?>(null)
+        fun forThisPeer(action: (PeerSession) -> Unit) = peerCallbacks.postFromObserver(sessionRef::get, action)
         val observer = object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState) {
                 Log.d(TAG, "[$peerId] signalingState=$state")
@@ -564,14 +625,16 @@ class WebRtcManager(
 
             override fun onIceCandidate(candidate: IceCandidate) {
                 Log.d(TAG, "[$peerId] local ICE mid=${candidate.sdpMid} idx=${candidate.sdpMLineIndex} ${candidate.sdp.take(72)}")
-                onLocalIceCandidate(
-                    peerId,
-                    IceCandidateData(
-                        candidate = candidate.sdp,
-                        sdpMid = candidate.sdpMid,
-                        sdpMLineIndex = candidate.sdpMLineIndex
+                forThisPeer {
+                    onLocalIceCandidate(
+                        peerId,
+                        IceCandidateData(
+                            candidate = candidate.sdp,
+                            sdpMid = candidate.sdpMid,
+                            sdpMLineIndex = candidate.sdpMLineIndex
+                        )
                     )
-                )
+                }
             }
 
             override fun onIceCandidateError(event: IceCandidateErrorEvent) {
@@ -585,31 +648,22 @@ class WebRtcManager(
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) = Unit
 
             override fun onTrack(transceiver: RtpTransceiver) {
-                Log.d(TAG, "[$peerId] onTrack kind=${transceiver.mediaType} mid=${transceiver.mid}")
-                runRtc {
-                    sessionRef.get()?.let { syncPeerMedia(it, updateDirection = false, configureSenders = false) }
-                }
+                forThisPeer { syncPeerMedia(it, updateDirection = false, configureSenders = false) }
             }
 
             override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {
-                runRtc {
-                    sessionRef.get()?.let { syncPeerMedia(it, updateDirection = false, configureSenders = false) }
-                }
+                forThisPeer { syncPeerMedia(it, updateDirection = false, configureSenders = false) }
             }
 
             override fun onDataChannel(channel: DataChannel) {
-                Log.i(TAG, "[$peerId] onDataChannel label=${channel.label()}")
-                if (channel.label() == "room-chat") {
-                    runRtc {
-                        sessionRef.get()?.let { attachChatChannel(it, channel) }
-                    }
+                forThisPeer { session ->
+                    if (channel.label() == "room-chat") attachChatChannel(session, channel)
                 }
             }
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
                 Log.i(TAG, "[$peerId] connectionState=$newState")
-                runRtc {
-                    val session = sessionRef.get() ?: return@runRtc
+                forThisPeer { session ->
                     when (newState) {
                         PeerConnection.PeerConnectionState.CONNECTED -> {
                             session.recoveryJob?.cancel()
@@ -701,7 +755,7 @@ class WebRtcManager(
                 session.pc.setRemoteDescription(simpleSdpObserver(
                     tag = "[$fromId] setRemoteOffer",
                     onSuccess = {
-                        runRtc {
+                        peerCallbacks.post(session) {
                             session.ignoreOffer = false
                             syncPeerMedia(session, updateDirection = true, configureSenders = false)
                             flushQueuedCandidates(session)
@@ -709,13 +763,15 @@ class WebRtcManager(
                             session.pc.createAnswer(simpleSdpObserver(
                                 tag = "[$fromId] createAnswer",
                                 onCreateSuccess = { rawAnswer ->
-                                    runRtc {
+                                    peerCallbacks.post(session) {
                                         session.pc.setLocalDescription(simpleSdpObserver(
                                             tag = "[$fromId] setLocalAnswer",
                                             onSuccess = {
-                                                Log.i(TAG, "[$fromId] sending local answer (${rawAnswer.description.length} chars)")
-                                                onLocalAnswer(fromId, SessionDescriptionData("answer", rawAnswer.description))
-                                                runRtc { reconfigureSender(session) }
+                                                peerCallbacks.post(session) {
+                                                    Log.i(TAG, "[$fromId] sending local answer (${rawAnswer.description.length} chars)")
+                                                    onLocalAnswer(fromId, SessionDescriptionData("answer", rawAnswer.description))
+                                                    reconfigureSender(session)
+                                                }
                                             }
                                         ), rawAnswer)
                                     }
@@ -730,7 +786,7 @@ class WebRtcManager(
                 val rollback = SessionDescription(SessionDescription.Type.ROLLBACK, "")
                 session.pc.setLocalDescription(simpleSdpObserver(
                     tag = "[$fromId] rollback",
-                    onSuccess = { runRtc { applyOffer() } }
+                    onSuccess = { peerCallbacks.post(session) { applyOffer() } }
                 ), rollback)
             } else {
                 applyOffer()
@@ -749,7 +805,7 @@ class WebRtcManager(
             session.pc.setRemoteDescription(simpleSdpObserver(
                 tag = "[$fromId] setRemoteAnswer",
                 onSuccess = {
-                    runRtc {
+                    peerCallbacks.post(session) {
                         syncPeerMedia(session, updateDirection = false, configureSenders = true)
                         flushQueuedCandidates(session)
                     }
@@ -882,19 +938,21 @@ class WebRtcManager(
         session.pc.createOffer(simpleSdpObserver(
             tag = "[${session.peerId}] createOffer",
             onCreateSuccess = { rawOffer ->
-                runRtc {
+                peerCallbacks.post(session) {
                     session.pc.setLocalDescription(simpleSdpObserver(
                         tag = "[${session.peerId}] setLocalOffer",
                         onSuccess = {
-                            session.makingOffer = false
-                            Log.i(TAG, "[${session.peerId}] sending local offer (${rawOffer.description.length} chars)")
-                            onLocalOffer(session.peerId, SessionDescriptionData("offer", rawOffer.description))
+                            peerCallbacks.post(session) {
+                                session.makingOffer = false
+                                Log.i(TAG, "[${session.peerId}] sending local offer (${rawOffer.description.length} chars)")
+                                onLocalOffer(session.peerId, SessionDescriptionData("offer", rawOffer.description))
+                            }
                         },
-                        onFailure = { session.makingOffer = false }
+                        onFailure = { peerCallbacks.post(session) { session.makingOffer = false } }
                     ), rawOffer)
                 }
             },
-            onFailure = { session.makingOffer = false }
+            onFailure = { peerCallbacks.post(session) { session.makingOffer = false } }
         ), constraints)
     }
 
@@ -1219,7 +1277,7 @@ class WebRtcManager(
                         session.healthySamples = 0
                     }
 
-                    if (changed) runRtc { reconfigureSender(session) }
+                    if (changed) peerCallbacks.post(session) { reconfigureSender(session) }
                 }
 
                 val activeCodec = (codecId?.let { codecs[it] }) ?: (inboundCodecId?.let { codecs[it] })

@@ -1,23 +1,29 @@
 package app.screenlink.android.ui.screens
 
-import androidx.compose.animation.AnimatedContent
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.Context
+import android.os.Build
+import android.view.accessibility.AccessibilityManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +34,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -37,12 +45,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
@@ -67,8 +78,10 @@ import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -98,8 +111,10 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -107,9 +122,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -142,6 +162,8 @@ import app.screenlink.android.ui.components.ScreenLinkSlider
 import app.screenlink.android.ui.components.ScreenLinkSwitch
 import app.screenlink.android.ui.components.SegmentedOptionRow
 import app.screenlink.android.ui.components.WebRtcVideoView
+import app.screenlink.android.ui.motion.isCoroutineMotionReduced
+import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
 import app.screenlink.android.viewmodel.CallDiagnosticAction
 import app.screenlink.android.viewmodel.CallDiagnosticSummary
@@ -154,6 +176,64 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+@Composable
+private fun RoomVideoHudButton(
+    icon: ImageVector,
+    label: String,
+    text: String? = null,
+    currentMode: String? = null,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val shape = if (text == null) CircleShape else RoundedCornerShape(999.dp)
+
+    Box(
+        modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(shape)
+            .background(ScreenLinkColors.ControlVideoScrim)
+            .border(
+                if (focused) 2.dp else 1.dp,
+                if (focused) ScreenLinkColors.FocusRing else ScreenLinkColors.ControlBorder,
+                shape
+            )
+            .clickable(
+                role = Role.Button,
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
+            .semantics {
+                contentDescription = label
+                if (currentMode != null) stateDescription = currentMode
+            }
+            .then(if (text != null) Modifier.padding(horizontal = 10.dp) else Modifier),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = ScreenLinkColors.IconPrimary,
+                modifier = Modifier.size(19.dp)
+            )
+            if (text != null) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ScreenLinkColors.TextPrimary,
+                    maxLines = 1,
+                    modifier = Modifier.clearAndSetSemantics {}
+                )
+            }
+        }
+    }
+}
 
 private data class ScreenTileItem(
     val participant: RoomParticipant,
@@ -222,12 +302,75 @@ fun RoomScreen(
     if (authOpen && state.friendsState.signedIn) {
         authOpen = false
     }
+    val reduceMotion = rememberReducedMotionEnabled()
     var fullscreenHudVisible by remember { mutableStateOf(true) }
+    var topHudHasFocus by remember { mutableStateOf(false) }
+    var dockHudHasFocus by remember { mutableStateOf(false) }
+    var hudInteractionTick by remember { mutableIntStateOf(0) }
     var videoFillMode by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(state.isFullscreen, fullscreenHudVisible) {
-        if (state.isFullscreen && fullscreenHudVisible) {
-            delay(3_200L)
+    val context = LocalContext.current
+    var assistiveNavigationActive by remember { mutableStateOf(false) }
+    var recommendedHudTimeoutMs by remember { mutableStateOf(FullscreenHudPolicy.DEFAULT_HUD_TIMEOUT_MS) }
+
+    DisposableEffect(context) {
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        fun refreshAccessibilityState() {
+            if (am == null) {
+                assistiveNavigationActive = false
+                recommendedHudTimeoutMs = FullscreenHudPolicy.DEFAULT_HUD_TIMEOUT_MS
+                return
+            }
+            val spokenServices = runCatching {
+                am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_SPOKEN).isNotEmpty()
+            }.getOrDefault(false)
+            assistiveNavigationActive = am.isTouchExplorationEnabled || spokenServices
+            recommendedHudTimeoutMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    am.getRecommendedTimeoutMillis(
+                        FullscreenHudPolicy.DEFAULT_HUD_TIMEOUT_MS.toInt(),
+                        AccessibilityManager.FLAG_CONTENT_CONTROLS or
+                            AccessibilityManager.FLAG_CONTENT_TEXT or
+                            AccessibilityManager.FLAG_CONTENT_ICONS
+                    ).toLong()
+                }.getOrDefault(FullscreenHudPolicy.DEFAULT_HUD_TIMEOUT_MS)
+            } else {
+                FullscreenHudPolicy.DEFAULT_HUD_TIMEOUT_MS
+            }
+        }
+        refreshAccessibilityState()
+        val stateListener = AccessibilityManager.AccessibilityStateChangeListener { refreshAccessibilityState() }
+        val touchListener = AccessibilityManager.TouchExplorationStateChangeListener { refreshAccessibilityState() }
+        am?.addAccessibilityStateChangeListener(stateListener)
+        am?.addTouchExplorationStateChangeListener(touchListener)
+        onDispose {
+            am?.removeAccessibilityStateChangeListener(stateListener)
+            am?.removeTouchExplorationStateChangeListener(touchListener)
+        }
+    }
+
+    val anyModalOpen = chatOpen || moreOpen || audioOpen || controlsOpen || diagnosticOpen || profileOpen || authOpen || leaveDialogOpen
+    val hudHasFocus = topHudHasFocus || dockHudHasFocus
+
+    LaunchedEffect(
+        state.isFullscreen,
+        fullscreenHudVisible,
+        assistiveNavigationActive,
+        hudHasFocus,
+        anyModalOpen,
+        recommendedHudTimeoutMs,
+        hudInteractionTick
+    ) {
+        val autoHideMs = FullscreenHudPolicy.autoHideDelayMs(
+            isFullscreen = state.isFullscreen,
+            hudVisible = fullscreenHudVisible,
+            assistiveNavigationActive = assistiveNavigationActive,
+            hudHasFocus = hudHasFocus,
+            modalOpen = anyModalOpen,
+            recommendedTimeoutMs = recommendedHudTimeoutMs
+        )
+        if (autoHideMs != null) {
+            delay(autoHideMs)
             fullscreenHudVisible = false
         }
     }
@@ -272,8 +415,18 @@ fun RoomScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .clickable(enabled = state.isFullscreen) {
+                    .clickable(
+                        enabled = state.isFullscreen,
+                        onClickLabel = FullscreenHudPolicy.stageToggleActionLabel(fullscreenHudVisible)
+                    ) {
                         fullscreenHudVisible = !fullscreenHudVisible
+                        hudInteractionTick += 1
+                    }
+                    .semantics {
+                        if (state.isFullscreen) {
+                            contentDescription = FullscreenHudPolicy.stageContentDescription(fullscreenHudVisible)
+                            stateDescription = FullscreenHudPolicy.stageStateDescription(fullscreenHudVisible)
+                        }
                     },
                 contentAlignment = Alignment.Center
             ) {
@@ -302,6 +455,12 @@ fun RoomScreen(
                                     textAlign = TextAlign.Center
                                 )
                             }
+                            OutlinedButton(
+                                onClick = { onLeaveRoom(false) },
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Text("Cancelar entrada")
+                            }
                         }
                     }
 
@@ -322,23 +481,28 @@ fun RoomScreen(
                                 color = ScreenLinkColors.TextSecondary,
                                 textAlign = TextAlign.Center
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (state.session != null) {
+                                    Button(
+                                        onClick = onRetry,
+                                        shape = RoundedCornerShape(999.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ScreenLinkColors.PrimarySolid,
+                                            contentColor = ScreenLinkColors.PrimarySolidText
+                                        )
+                                    ) {
+                                        Text("Tentar novamente", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
                                 OutlinedButton(
                                     onClick = { onLeaveRoom(false) },
                                     shape = RoundedCornerShape(999.dp),
                                     border = BorderStroke(1.dp, ScreenLinkColors.Border)
                                 ) {
                                     Text("Voltar", color = ScreenLinkColors.TextPrimary)
-                                }
-                                Button(
-                                    onClick = onRetry,
-                                    shape = RoundedCornerShape(999.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = ScreenLinkColors.PrimarySolid,
-                                        contentColor = ScreenLinkColors.PrimarySolidText
-                                    )
-                                ) {
-                                    Text("Tentar novamente", fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
@@ -377,19 +541,19 @@ fun RoomScreen(
                                             )
                                         }
                                         Spacer(Modifier.height(16.dp))
-                                        val hasRemotePeers = state.remoteParticipants.isNotEmpty()
+                                        val hasConnectedPeers = state.connectedPeerCount > 0
                                         Text(
-                                            text = if (hasRemotePeers) "Compartilhando sua tela" else "Captura local · aguardando pares",
+                                            text = "Captura de tela ativa",
                                             style = MaterialTheme.typography.titleLarge,
                                             color = ScreenLinkColors.TextPrimary,
                                             textAlign = TextAlign.Center
                                         )
                                         Spacer(Modifier.height(6.dp))
                                         Text(
-                                            text = if (hasRemotePeers) {
-                                                "Você pode abrir outros aplicativos — a transmissão continua em segundo plano."
-                                            } else {
-                                                "Sua tela está sendo capturada localmente. O envio começa assim que outro participante entrar na sala."
+                                            text = when {
+                                                hasConnectedPeers -> "Há participantes conectados. Confirme com eles se conseguem ver sua tela."
+                                                state.remoteParticipants.isNotEmpty() -> "Sua tela está sendo capturada neste aparelho. Aguardando conexão com os participantes."
+                                                else -> "Sua tela está sendo capturada neste aparelho. Ainda não há outros participantes conectados."
                                             },
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = ScreenLinkColors.TextSecondary,
@@ -452,108 +616,73 @@ fun RoomScreen(
                                     // Unified top HUD row so left title pill and right controls never overlap
                                     androidx.compose.animation.AnimatedVisibility(
                                         visible = !state.isFullscreen || fullscreenHudVisible,
-                                        enter = fadeIn(tween(180)),
-                                        exit = fadeOut(tween(150)),
+                                        enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(150)),
+                                        exit = if (reduceMotion) ExitTransition.None else fadeOut(tween(120)),
                                         modifier = Modifier
                                             .align(Alignment.TopCenter)
                                             .fillMaxWidth()
                                             .then(if (state.isFullscreen) Modifier.statusBarsPadding() else Modifier)
+                                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                                             .padding(horizontal = 12.dp, vertical = 10.dp)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier.weight(1f),
-                                                contentAlignment = Alignment.CenterStart
+                                        BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                            val compact = maxWidth < (330f * LocalDensity.current.fontScale.coerceAtLeast(1f)).dp
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .onFocusChanged { topHudHasFocus = it.hasFocus },
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp)
                                             ) {
                                                 Box(
-                                                    modifier = Modifier
-                                                        .heightIn(min = 36.dp)
-                                                        .clip(RoundedCornerShape(999.dp))
-                                                        .background(Color(0xC2131313))
-                                                        .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    modifier = Modifier.weight(1f),
                                                     contentAlignment = Alignment.CenterStart
                                                 ) {
-                                                    Text(
-                                                        text = "Tela de ${focused.participant.name}",
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        color = ScreenLinkColors.TextPrimary,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
-
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                if (screenTiles.size > 1) {
                                                     Box(
                                                         modifier = Modifier
                                                             .heightIn(min = 36.dp)
                                                             .clip(RoundedCornerShape(999.dp))
-                                                            .background(Color(0xC2131313))
-                                                            .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                                                            .clickable { onFocusScreen(null) }
-                                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                                        contentAlignment = Alignment.Center
+                                                            .background(ScreenLinkColors.ControlVideoScrim)
+                                                            .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
+                                                            .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = 6.dp),
+                                                        contentAlignment = Alignment.CenterStart
                                                     ) {
-                                                        Row(
-                                                            verticalAlignment = Alignment.CenterVertically,
-                                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                        ) {
-                                                            Icon(Icons.Rounded.GridView, null, tint = Color.White, modifier = Modifier.size(14.dp))
-                                                            Text(
-                                                                text = "Todas",
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = Color.White,
-                                                                maxLines = 1,
-                                                                softWrap = false
-                                                            )
-                                                        }
+                                                        Text(
+                                                            text = "Tela de ${focused.participant.name}",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = ScreenLinkColors.TextPrimary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
                                                     }
                                                 }
-                                                Box(
-                                                    modifier = Modifier
-                                                        .heightIn(min = 36.dp)
-                                                        .clip(RoundedCornerShape(999.dp))
-                                                        .background(Color(0xC2131313))
-                                                        .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
-                                                        .clickable { videoFillMode = !videoFillMode }
-                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Text(
-                                                        text = if (videoFillMode) "Ajustar" else "Preencher",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = Color.White,
-                                                        maxLines = 1,
-                                                        softWrap = false
-                                                    )
+
+                                                if (screenTiles.size > 1) {
+                                                    RoomVideoHudButton(
+                                                        icon = Icons.Rounded.GridView,
+                                                        label = "Mostrar todas as telas",
+                                                        text = if (compact) null else "Todas"
+                                                    ) {
+                                                        hudInteractionTick += 1
+                                                        onFocusScreen(null)
+                                                    }
                                                 }
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(40.dp)
-                                                        .clip(CircleShape)
-                                                        .background(Color(0xC2131313))
-                                                        .border(1.dp, ScreenLinkColors.Border, CircleShape)
-                                                        .clickable {
-                                                            fullscreenHudVisible = true
-                                                            onToggleFullscreen()
-                                                        },
-                                                    contentAlignment = Alignment.Center
+                                                RoomVideoHudButton(
+                                                    icon = if (videoFillMode) Icons.Rounded.FitScreen else Icons.Rounded.CropFree,
+                                                    label = if (videoFillMode) "Ajustar vídeo" else "Preencher tela com o vídeo",
+                                                    text = if (compact) null else if (videoFillMode) "Ajustar" else "Preencher",
+                                                    currentMode = if (videoFillMode) "Preenchendo a tela" else "Ajustado à tela"
                                                 ) {
-                                                    Icon(
-                                                        imageVector = if (state.isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
-                                                        contentDescription = if (state.isFullscreen) "Sair da tela cheia" else "Tela cheia",
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
+                                                    videoFillMode = !videoFillMode
+                                                    hudInteractionTick += 1
+                                                }
+                                                RoomVideoHudButton(
+                                                    icon = if (state.isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                                                    label = if (state.isFullscreen) "Sair da tela cheia" else "Tela cheia"
+                                                ) {
+                                                    fullscreenHudVisible = true
+                                                    hudInteractionTick += 1
+                                                    onToggleFullscreen()
                                                 }
                                             }
                                         }
@@ -610,7 +739,8 @@ fun RoomScreen(
                                                     .align(Alignment.BottomStart)
                                                     .padding(10.dp)
                                                     .clip(RoundedCornerShape(999.dp))
-                                                    .background(Color(0xB3131313))
+                                                    .background(ScreenLinkColors.ControlVideoScrim)
+                                                    .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
                                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                                             ) {
                                                 Text(
@@ -636,8 +766,9 @@ fun RoomScreen(
 
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.errorMessage.isNotBlank() && state.mode != RoomMode.ERROR,
-                    enter = fadeIn(tween(180)) + expandVertically(tween(180)),
-                    exit = fadeOut(tween(140)) + shrinkVertically(tween(140)),
+                    enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(160)),
+                    // Don't keep a clickable but empty notice during its exit.
+                    exit = ExitTransition.None,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(horizontal = 16.dp, vertical = 12.dp)
@@ -662,7 +793,7 @@ fun RoomScreen(
                 }
             }
 
-            if (!state.isFullscreen) {
+            if (!state.isFullscreen && state.mode == RoomMode.CONNECTED) {
                 CallDock(
                     state = state,
                     moreOpen = moreOpen || audioOpen || controlsOpen,
@@ -677,30 +808,86 @@ fun RoomScreen(
         }
 
         if (state.isFullscreen) {
+            if (!fullscreenHudVisible) {
+                val revealInteraction = remember { MutableInteractionSource() }
+                val revealFocused by revealInteraction.collectIsFocusedAsState()
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                        .padding(bottom = 12.dp)
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(ScreenLinkColors.ControlVideoScrim)
+                        .border(
+                            if (revealFocused) 2.dp else 1.dp,
+                            if (revealFocused) ScreenLinkColors.FocusRing else ScreenLinkColors.ControlBorder,
+                            RoundedCornerShape(999.dp)
+                        )
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = FullscreenHudPolicy.revealControlsLabel(),
+                            interactionSource = revealInteraction,
+                            indication = LocalIndication.current
+                        ) {
+                            fullscreenHudVisible = true
+                            hudInteractionTick += 1
+                        }
+                        .semantics {
+                            contentDescription = FullscreenHudPolicy.revealControlsLabel()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Mostrar controles",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ScreenLinkColors.TextPrimary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
             AnimatedVisibility(
                 visible = fullscreenHudVisible,
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(150)),
+                enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(150)),
+                // The replacement "Mostrar controles" target cannot compete with an outgoing dock.
+                exit = ExitTransition.None,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                     .padding(bottom = 12.dp)
+                    .onFocusChanged { dockHudHasFocus = it.hasFocus }
             ) {
                 CallDock(
                     state = state,
                     moreOpen = moreOpen || audioOpen || controlsOpen,
                     chatOpen = chatOpen,
-                    onToggleMicrophone = onToggleMicrophone,
-                    onToggleScreenShare = onToggleScreenShare,
+                    onToggleMicrophone = {
+                        hudInteractionTick += 1
+                        onToggleMicrophone()
+                    },
+                    onToggleScreenShare = {
+                        hudInteractionTick += 1
+                        onToggleScreenShare()
+                    },
                     onOpenChat = {
+                        hudInteractionTick += 1
                         onToggleFullscreen()
                         chatOpen = true
                     },
                     onOpenMore = {
+                        hudInteractionTick += 1
                         onToggleFullscreen()
                         moreOpen = true
                     },
-                    onHangupClick = { leaveDialogOpen = true }
+                    onHangupClick = {
+                        hudInteractionTick += 1
+                        leaveDialogOpen = true
+                    }
                 )
             }
         }
@@ -853,17 +1040,19 @@ private fun RoomTopBar(
     onShareInvite: () -> Unit,
     onOpenDiagnostic: () -> Unit
 ) {
-    val statusDotColor by animateColorAsState(
+    val reduceMotion = rememberReducedMotionEnabled()
+    val statusDotColor = animateColorAsState(
         targetValue = when {
             state.mode != RoomMode.CONNECTED || !state.signalingConnected -> ScreenLinkColors.AccentOrange
             state.connectedPeerCount == 0 && state.remoteParticipants.isNotEmpty() -> ScreenLinkColors.TextSecondary
             (state.telemetry.rttMs ?: 0) > 220 || (state.telemetry.packetLoss ?: 0.0) >= 0.05 -> ScreenLinkColors.AccentOrange
             else -> ScreenLinkColors.PrimarySolid
         },
-        animationSpec = tween(220),
+        animationSpec = if (reduceMotion) snap() else tween(160),
         label = "statusDot"
     )
     val statusLabel = when {
+        state.mode == RoomMode.ERROR -> "Desconectado"
         state.mode != RoomMode.CONNECTED -> "Conectando"
         !state.signalingConnected -> "Reconectando"
         state.telemetry.rttMs != null -> "${state.telemetry.rttMs} ms"
@@ -872,84 +1061,92 @@ private fun RoomTopBar(
         else -> "Ao vivo"
     }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(ScreenLinkColors.SurfaceSecondary)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+            .background(ScreenLinkColors.SurfaceBar)
     ) {
-        Box(
-            modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.CenterStart
-        ) {
-            AnimatedRoomCodePill(
-                joinCode = state.joinCode,
-                copied = state.copiedFeedback == "code",
-                onClick = { if (state.joinCode.isNotBlank()) onCopyCode(state.joinCode) }
-            )
-        }
-
         Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .clickable(
-                        role = Role.Button,
-                        onClick = onOpenDiagnostic
-                    )
-                    .semantics {
-                        contentDescription = "Diagnóstico da chamada, $statusLabel"
-                        stateDescription = statusLabel
-                    },
-                contentAlignment = Alignment.Center
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
             ) {
-                Row(
+                AnimatedRoomCodePill(
+                    joinCode = state.joinCode,
+                    copied = state.copiedFeedback == "code",
+                    onClick = { if (state.joinCode.isNotBlank()) onCopyCode(state.joinCode) }
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
                     modifier = Modifier
-                        .heightIn(min = 34.dp)
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(ScreenLinkColors.Surface)
-                        .border(1.dp, ScreenLinkColors.BorderSubtle, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        .clickable(
+                            role = Role.Button,
+                            onClick = onOpenDiagnostic
+                        )
+                        .semantics {
+                            contentDescription = "Diagnóstico da chamada, $statusLabel"
+                            stateDescription = statusLabel
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(
+                    Row(
                         modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(statusDotColor)
-                    )
-                    Text(
-                        text = statusLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ScreenLinkColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        softWrap = false
+                            .heightIn(min = 38.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(ScreenLinkColors.ControlGraphite)
+                            .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .drawBehind { drawCircle(statusDotColor.value) }
+                        )
+                        Text(
+                            text = statusLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ScreenLinkColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onShareInvite,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(ScreenLinkColors.ControlGraphite)
+                        .border(1.dp, ScreenLinkColors.ControlBorder, CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Share,
+                        contentDescription = "Compartilhar convite",
+                        tint = ScreenLinkColors.IconPrimary,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
-
-            IconButton(
-                onClick = onShareInvite,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(ScreenLinkColors.SoftSurface)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Share,
-                    contentDescription = "Compartilhar convite",
-                    tint = ScreenLinkColors.TextPrimary,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
         }
+        HorizontalDivider(color = ScreenLinkColors.HairlineSubtle)
     }
 }
 
@@ -1085,9 +1282,10 @@ private fun EmptyStageContent(
     val count = state.connectedParticipants.size
     val shareInteraction = remember { MutableInteractionSource() }
     val sharePressed by shareInteraction.collectIsPressedAsState()
-    val shareScale by animateFloatAsState(
-        targetValue = if (sharePressed) 0.97f else 1f,
-        animationSpec = tween(120, easing = FastOutSlowInEasing),
+    val reduceMotion = rememberReducedMotionEnabled()
+    val shareScale = animateFloatAsState(
+        targetValue = if (!reduceMotion && sharePressed) 0.97f else 1f,
+        animationSpec = if (reduceMotion) snap() else tween(110, easing = FastOutSlowInEasing),
         label = "shareCtaScale"
     )
 
@@ -1160,8 +1358,8 @@ private fun EmptyStageContent(
                 modifier = Modifier
                     .heightIn(min = 46.dp)
                     .graphicsLayer {
-                        scaleX = shareScale
-                        scaleY = shareScale
+                        scaleX = shareScale.value
+                        scaleY = shareScale.value
                     },
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -1223,6 +1421,7 @@ internal fun CallDock(
     onOpenMore: () -> Unit,
     onHangupClick: () -> Unit
 ) {
+    val reduceMotion = rememberReducedMotionEnabled()
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
@@ -1241,8 +1440,8 @@ internal fun CallDock(
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(999.dp))
-                .background(ScreenLinkColors.SurfaceElevated)
-                .border(1.dp, ScreenLinkColors.Border, RoundedCornerShape(999.dp))
+                .background(ScreenLinkColors.ControlVideoScrim)
+                .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
                 .padding(horizontal = innerHorizontalPadding, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(spacing),
             verticalAlignment = Alignment.CenterVertically
@@ -1250,14 +1449,26 @@ internal fun CallDock(
             DockIconButton(
                 icon = if (state.microphoneEnabled) Icons.Rounded.Mic else Icons.Rounded.MicOff,
                 label = if (state.microphoneEnabled) "Silenciar microfone" else "Ativar microfone",
+                stateDescriptionText = if (state.microphoneEnabled) "Microfone ativado" else "Microfone desligado",
                 active = state.microphoneEnabled,
+                muted = !state.microphoneEnabled,
                 buttonSize = buttonSize,
                 onClick = onToggleMicrophone
             )
             DockIconButton(
                 icon = if (state.sharingScreen) Icons.AutoMirrored.Rounded.StopScreenShare else Icons.AutoMirrored.Rounded.ScreenShare,
-                label = if (state.sharingScreen) "Parar compartilhamento" else "Compartilhar tela",
+                label = when {
+                    state.screenSharePending -> "Preparando compartilhamento de tela"
+                    state.sharingScreen -> "Parar compartilhamento"
+                    else -> "Compartilhar tela"
+                },
+                stateDescriptionText = when {
+                    state.screenSharePending -> "Preparando"
+                    state.sharingScreen -> "Ativo"
+                    else -> "Desativado"
+                },
                 active = state.sharingScreen,
+                pending = state.screenSharePending,
                 enabled = !state.screenSharePending,
                 buttonSize = buttonSize,
                 onClick = onToggleScreenShare
@@ -1266,14 +1477,17 @@ internal fun CallDock(
                 DockIconButton(
                     icon = Icons.Rounded.ChatBubbleOutline,
                     label = chatLabel,
+                    stateDescriptionText = if (chatOpen) "Aberto" else "Fechado",
                     active = chatOpen,
                     buttonSize = buttonSize,
                     onClick = onOpenChat
                 )
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.unreadMessages > 0,
-                    enter = fadeIn(tween(180)) + scaleIn(tween(200, easing = FastOutSlowInEasing), initialScale = 0.6f),
-                    exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.6f),
+                    enter = if (reduceMotion) EnterTransition.None else {
+                        fadeIn(tween(130)) + scaleIn(tween(155, easing = FastOutSlowInEasing), initialScale = 0.90f)
+                    },
+                    exit = ExitTransition.None,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .clearAndSetSemantics {}
@@ -1283,7 +1497,7 @@ internal fun CallDock(
                             .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .background(ScreenLinkColors.PrimarySolid)
-                            .border(1.5.dp, ScreenLinkColors.SurfaceElevated, RoundedCornerShape(999.dp))
+                            .border(1.5.dp, ScreenLinkColors.ControlDockSurface, RoundedCornerShape(999.dp))
                             .padding(horizontal = 4.dp, vertical = 1.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -1303,6 +1517,11 @@ internal fun CallDock(
                 DockIconButton(
                     icon = Icons.Rounded.MoreHoriz,
                     label = if (state.playbackMuted) "Mais opções, áudio da chamada silenciado" else "Mais opções",
+                    stateDescriptionText = when {
+                        moreOpen -> "Aberto"
+                        state.playbackMuted -> "Áudio da chamada silenciado"
+                        else -> "Fechado"
+                    },
                     active = moreOpen,
                     buttonSize = buttonSize,
                     onClick = onOpenMore
@@ -1315,7 +1534,7 @@ internal fun CallDock(
                             .size(9.dp)
                             .clip(CircleShape)
                             .background(ScreenLinkColors.AccentOrange)
-                            .border(1.5.dp, ScreenLinkColors.SurfaceElevated, CircleShape)
+                            .border(1.5.dp, ScreenLinkColors.ControlDockSurface, CircleShape)
                             .clearAndSetSemantics {}
                     )
                 }
@@ -1441,72 +1660,102 @@ private fun DockIconButton(
     icon: ImageVector,
     label: String,
     active: Boolean,
+    muted: Boolean = false,
+    pending: Boolean = false,
     danger: Boolean = false,
     enabled: Boolean = true,
+    stateDescriptionText: String? = null,
     buttonSize: Dp = 48.dp,
     onClick: () -> Unit
 ) {
+    val reduceMotion = rememberReducedMotionEnabled()
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.92f else 1f,
-        animationSpec = tween(110, easing = FastOutSlowInEasing),
-        label = "dockScale"
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale = animateFloatAsState(
+        targetValue = if (!reduceMotion && pressed && enabled) 0.96f else 1f,
+        animationSpec = if (reduceMotion) snap() else if (pressed) {
+            tween(85, easing = FastOutSlowInEasing)
+        } else {
+            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+        },
+        label = "dockVisualScale"
     )
-    val bg by animateColorAsState(
+    val fill = animateColorAsState(
         targetValue = when {
             danger -> ScreenLinkColors.AccentRed
             active -> ScreenLinkColors.PrimarySolid
-            else -> ScreenLinkColors.SoftSurface
+            muted -> ScreenLinkColors.DangerSurface
+            pending -> ScreenLinkColors.SoftSurface
+            pressed -> ScreenLinkColors.ControlGraphiteActive
+            else -> ScreenLinkColors.ControlGraphite
         },
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
-        label = "dockBg"
+        animationSpec = if (reduceMotion) snap() else tween(130, easing = FastOutSlowInEasing),
+        label = "dockFill"
     )
-    val tint by animateColorAsState(
-        targetValue = when {
-            !enabled -> ScreenLinkColors.TextDisabled
-            danger -> Color.White
-            active -> ScreenLinkColors.PrimarySolidText
-            else -> ScreenLinkColors.TextPrimary
-        },
-        animationSpec = tween(180, easing = FastOutSlowInEasing),
-        label = "dockTint"
-    )
+    val glyphTint = when {
+        pending || !enabled -> ScreenLinkColors.IconSecondary
+        danger -> Color.White
+        active -> ScreenLinkColors.PrimarySolidText
+        muted -> ScreenLinkColors.AccentRed
+        else -> ScreenLinkColors.IconPrimary
+    }
+    val rim = when {
+        danger || active -> Modifier
+        muted -> Modifier.border(1.25.dp, ScreenLinkColors.AccentRed.copy(alpha = 0.72f), CircleShape)
+        else -> Modifier.border(1.dp, ScreenLinkColors.ControlBorder, CircleShape)
+    }
 
+    // Animate only the paint: the hit box, focus ring, and semantics stay at 48 dp.
     Box(
         modifier = Modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .size(buttonSize)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
             .clip(CircleShape)
-            .background(bg)
+            .then(
+                if (focused) {
+                    val focusColor = if (active) ScreenLinkColors.AccentBlue else ScreenLinkColors.FocusRing
+                    Modifier.border(2.dp, focusColor, CircleShape)
+                } else Modifier
+            )
             .clickable(
                 enabled = enabled,
                 role = Role.Button,
                 interactionSource = interactionSource,
-                indication = null,
+                indication = LocalIndication.current,
                 onClick = onClick
             )
-            .semantics { contentDescription = label },
+            .semantics {
+                contentDescription = label
+                if (stateDescriptionText != null) stateDescription = stateDescriptionText
+            },
         contentAlignment = Alignment.Center
     ) {
-        AnimatedContent(
-            targetState = icon,
-            transitionSpec = {
-                (fadeIn(tween(150)) + scaleIn(tween(160), initialScale = 0.78f)) togetherWith
-                    (fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.78f))
-            },
-            label = "dockIconSwap"
-        ) { currentIcon ->
-            Icon(
-                imageVector = currentIcon,
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(20.dp)
-            )
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer {
+                    scaleX = scale.value
+                    scaleY = scale.value
+                }
+                .drawBehind { drawCircle(fill.value) }
+                .then(rim),
+            contentAlignment = Alignment.Center
+        ) {
+            if (pending && !reduceMotion) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp).clearAndSetSemantics {},
+                    strokeWidth = 2.dp,
+                    color = glyphTint
+                )
+            } else {
+                Icon(
+                    imageVector = if (pending) Icons.Rounded.Schedule else icon,
+                    contentDescription = null,
+                    tint = glyphTint,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }
@@ -1860,12 +2109,31 @@ private fun ChatBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by rememberSaveable { mutableStateOf("") }
+    val compactHeight = LocalConfiguration.current.screenHeightDp in 1..420
     val listState = rememberLazyListState()
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val reduceMotion = rememberReducedMotionEnabled()
+    var previouslyObservedTail by rememberSaveable(roomCode) { mutableStateOf<String?>(null) }
+    val tailId = messages.lastOrNull()?.id
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(roomCode, tailId) {
+        val previousTail = previouslyObservedTail
+        previouslyObservedTail = tailId
+        if (tailId != null) {
+            val visibleTail = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val previousTailIndex = messages.indexOfLast { it.id == previousTail }
+            // Never drag someone browsing older messages back to the bottom.
+            if (previousTail == null ||
+                (!listState.isScrollInProgress && previousTailIndex >= 0 && visibleTail >= previousTailIndex)
+            ) {
+                if (previousTail == null || reduceMotion || isCoroutineMotionReduced() ||
+                    messages.lastIndex - visibleTail > 2
+                ) {
+                    listState.scrollToItem(messages.lastIndex)
+                } else {
+                    listState.animateScrollToItem(messages.lastIndex)
+                }
+            }
         }
     }
 
@@ -1878,17 +2146,16 @@ private fun ChatBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.78f)
-                .heightIn(min = 240.dp)
                 .navigationBarsPadding()
                 .imePadding()
+                .fillMaxHeight(if (compactHeight) 1f else 0.78f)
                 .padding(horizontal = 16.dp)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .padding(bottom = if (compactHeight) 4.dp else 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Chat", style = MaterialTheme.typography.titleLarge)
@@ -1896,7 +2163,11 @@ private fun ChatBottomSheet(
                     Text(
                         text = "Sala $roomCode",
                         style = MaterialTheme.typography.labelMedium,
-                        color = ScreenLinkColors.TextSecondary
+                        color = ScreenLinkColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
@@ -2048,7 +2319,7 @@ private fun ChatBottomSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 10.dp),
+                    .padding(vertical = if (compactHeight) 4.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -2082,17 +2353,17 @@ private fun ChatBottomSheet(
                         cursorColor = ScreenLinkColors.PrimarySolid
                     )
                 )
-                val sendBg by animateColorAsState(
+                val sendBg = animateColorAsState(
                     targetValue = if (sendEnabled) ScreenLinkColors.PrimarySolid else ScreenLinkColors.SoftSurface,
-                    animationSpec = tween(160),
+                    animationSpec = if (reduceMotion) snap() else tween(130),
                     label = "sendBg"
                 )
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(sendBg)
-                        .clickable(enabled = sendEnabled) {
+                        .drawBehind { drawCircle(sendBg.value) }
+                        .clickable(enabled = sendEnabled, role = Role.Button) {
                             if (onSend(draft)) draft = ""
                         },
                     contentAlignment = Alignment.Center
@@ -2318,10 +2589,12 @@ private fun ControlsBottomSheet(
                         }
                     )
 
+                    val reduceMotion = rememberReducedMotionEnabled()
                     AnimatedVisibility(
                         visible = !settings.adaptiveBitrate,
-                        enter = fadeIn(tween(180)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
-                        exit = fadeOut(tween(140)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing))
+                        enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(155)),
+                        // Hide input immediately when switching back to adaptive mode.
+                        exit = ExitTransition.None
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             HorizontalDivider(color = ScreenLinkColors.BorderSubtle, modifier = Modifier.padding(bottom = 6.dp))

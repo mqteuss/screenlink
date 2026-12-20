@@ -392,9 +392,11 @@ class SupabaseRepository(context: Context) {
         recipientId: String,
         roomId: String,
         roomToken: String,
-        joinCode: String
+        joinCode: String,
+        expectedAccountId: String
     ): Boolean = withContext(Dispatchers.IO) {
         val active = validSession() ?: return@withContext false
+        if (active.userId != expectedAccountId) return@withContext false
         val body = buildJsonObject {
             put("sender_id", active.userId)
             put("recipient_id", recipientId)
@@ -407,11 +409,22 @@ class SupabaseRepository(context: Context) {
         code in 200..299
     }
 
-    suspend fun respondToRoomInvite(inviteId: String, status: String) = withContext(Dispatchers.IO) {
-        val active = validSession() ?: return@withContext
-        val body = buildJsonObject { put("status", status) }.toString()
-        executeRaw("PATCH", "$SUPABASE_URL/rest/v1/room_invites?id=eq.${enc(inviteId)}", body, active.accessToken)
-    }
+    suspend fun respondToRoomInvite(inviteId: String, status: String, expectedAccountId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val active = validSession() ?: return@withContext false
+            if (active.userId != expectedAccountId) return@withContext false
+            val body = buildJsonObject { put("status", status) }.toString()
+            val (code, payload) = executeRaw(
+                method = "PATCH",
+                url = "$SUPABASE_URL/rest/v1/room_invites?id=eq.${enc(inviteId)}&recipient_id=eq.${enc(active.userId)}&select=id",
+                body = body,
+                accessToken = active.accessToken,
+                extraHeaders = mapOf("Prefer" to "return=representation")
+            )
+            code in 200..299 && parseArr(payload).orEmpty().any {
+                (it as? JsonObject)?.str("id") == inviteId
+            }
+        }
 
     suspend fun registerE2eeDevice(deviceId: String, publicKeySpki: String): Boolean = withContext(Dispatchers.IO) {
         val active = validSession() ?: return@withContext false

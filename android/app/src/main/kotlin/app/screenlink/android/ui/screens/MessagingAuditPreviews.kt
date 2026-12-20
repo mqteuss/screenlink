@@ -123,7 +123,7 @@ private fun previewLandingState(
     heightDp = 360,
     fontScale = 1.35f,
     showBackground = true,
-    backgroundColor = 0xFF212121
+    backgroundColor = 0xFF000000
 )
 @Composable
 fun PreviewLote2DirectChatCompactLandscape() {
@@ -177,7 +177,7 @@ fun PreviewLote2DirectChatCompactLandscape() {
     widthDp = 320,
     heightDp = 640,
     showBackground = true,
-    backgroundColor = 0xFF212121
+    backgroundColor = 0xFF000000
 )
 @Composable
 fun PreviewLote2LandingConversasNarrow20Requests() {
@@ -214,7 +214,7 @@ fun PreviewLote2LandingConversasNarrow20Requests() {
     widthDp = 360,
     heightDp = 640,
     showBackground = true,
-    backgroundColor = 0xFF212121
+    backgroundColor = 0xFF000000
 )
 @Composable
 fun PreviewLote2LandingChamadasSingleFab() {
@@ -250,14 +250,14 @@ fun PreviewLote2LandingChamadasSingleFab() {
     widthDp = 360,
     heightDp = 640,
     showBackground = true,
-    backgroundColor = 0xFF212121
+    backgroundColor = 0xFF000000
 )
 @Preview(
     name = "Lote 2 - Room Controls Landscape 640x360",
     widthDp = 640,
     heightDp = 360,
     showBackground = true,
-    backgroundColor = 0xFF212121
+    backgroundColor = 0xFF000000
 )
 @Composable
 fun PreviewLote2RoomControlsCompact() {
@@ -306,7 +306,7 @@ fun PreviewLote2RoomControlsCompact() {
     heightDp = 760,
     fontScale = 1.3f,
     showBackground = true,
-    backgroundColor = 0xFF212121
+    backgroundColor = 0xFF000000
 )
 @Composable
 fun PreviewLote2SettingsControls() {
@@ -351,5 +351,73 @@ fun PreviewLote2SettingsControls() {
             onUpdateScreenSettings = { _, _, _, _, _, _ -> },
             onUpdateServerOrigin = {}
         )
+    }
+}
+
+@Preview(
+    name = "AMOLED Audit - Room Dock Light & Dark Video 320dp",
+    widthDp = 320,
+    heightDp = 420,
+    fontScale = 1.35f,
+    showBackground = true,
+    backgroundColor = 0xFF000000
+)
+@Composable
+fun PreviewAmoledRoomControlsContrast() {
+    ScreenLinkTheme {
+        val micOffPendingState = RoomUiState(
+            mode = RoomMode.CONNECTED,
+            selfId = "self_1",
+            microphoneEnabled = false,
+            sharingScreen = false,
+            screenSharePending = true,
+            playbackMuted = true,
+            unreadMessages = 12,
+            participants = listOf(
+                RoomParticipant("self_1", "Usuário Demo", "orbit", "Disponível", "mobile", 0L, false, false, true)
+            )
+        )
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Light video backdrop simulation
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxSize()
+                    .background(androidx.compose.ui.graphics.Color(0xFFF2F2F2))
+                    .padding(12.dp),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                CallDock(
+                    state = micOffPendingState,
+                    moreOpen = false,
+                    chatOpen = false,
+                    onToggleMicrophone = {},
+                    onToggleScreenShare = {},
+                    onOpenChat = {},
+                    onOpenMore = {},
+                    onHangupClick = {}
+                )
+            }
+            // Dark / AMOLED fullscreen video backdrop simulation
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxSize()
+                    .background(ScreenLinkColors.SurfaceAmoled)
+                    .padding(12.dp),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                CallDock(
+                    state = micOffPendingState.copy(screenSharePending = false, sharingScreen = true),
+                    moreOpen = false,
+                    chatOpen = true,
+                    onToggleMicrophone = {},
+                    onToggleScreenShare = {},
+                    onOpenChat = {},
+                    onOpenMore = {},
+                    onHangupClick = {}
+                )
+            }
+        }
     }
 }

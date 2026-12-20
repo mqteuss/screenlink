@@ -9,18 +9,25 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector4D
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.TwoWayConverter
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateValueAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,7 +36,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -75,6 +81,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -84,10 +91,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -108,6 +120,7 @@ import app.screenlink.android.ui.components.AvatarBadge
 import app.screenlink.android.ui.components.ScreenLinkSlider
 import app.screenlink.android.ui.components.ScreenLinkSwitch
 import app.screenlink.android.ui.components.SegmentedOptionRow
+import app.screenlink.android.ui.motion.LocalScreenBackEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
 import java.io.File
 import java.util.Locale
@@ -162,6 +175,7 @@ fun SettingsScreen(
     onDownloadUpdate: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val settingsActive = LocalScreenBackEnabled.current
     var profileSheetOpen by rememberSaveable { mutableStateOf(false) }
     var authSheetOpen by rememberSaveable { mutableStateOf(false) }
     var confirmAction by remember { mutableStateOf<StorageConfirmAction?>(null) }
@@ -175,7 +189,7 @@ fun SettingsScreen(
     }
     val hasCustomPhoto = state.profile.avatar.startsWith("data:image/", ignoreCase = true)
 
-    if (authSheetOpen && state.friendsState.signedIn) {
+    if (settingsActive && authSheetOpen && state.friendsState.signedIn) {
         authSheetOpen = false
     }
 
@@ -221,7 +235,8 @@ fun SettingsScreen(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(ScreenLinkColors.SurfaceFloatingHigh)
+                            .background(ScreenLinkColors.ControlGraphite)
+                            .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
                             .padding(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text(
@@ -234,6 +249,7 @@ fun SettingsScreen(
                         )
                     }
                 }
+                HorizontalDivider(color = ScreenLinkColors.HairlineSubtle)
             }
 
             // Scrollable Settings Body
@@ -376,7 +392,7 @@ fun SettingsScreen(
                     SettingsSectionCard(title = "Áudio e chamadas") {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().clearAndSetSemantics {},
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -484,12 +500,24 @@ fun SettingsScreen(
                                     color = ScreenLinkColors.TextTertiary
                                 )
                             }
+                            val testInteraction = remember { MutableInteractionSource() }
+                            val testFocused by testInteraction.collectIsFocusedAsState()
                             Box(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(ScreenLinkColors.SurfaceFloatingHigh)
-                                    .clickable { onTestInterfaceSound() }
+                                    .background(ScreenLinkColors.ControlGraphite)
+                                    .border(
+                                        if (testFocused) 2.dp else 1.dp,
+                                        if (testFocused) ScreenLinkColors.FocusRing else ScreenLinkColors.ControlBorder,
+                                        RoundedCornerShape(999.dp)
+                                    )
+                                    .clickable(
+                                        role = Role.Button,
+                                        onClickLabel = "Testar som da interface",
+                                        interactionSource = testInteraction,
+                                        indication = LocalIndication.current
+                                    ) { onTestInterfaceSound() }
                                     .padding(horizontal = 14.dp, vertical = 6.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -639,15 +667,11 @@ fun SettingsScreen(
                             }
                         )
 
-                        AnimatedVisibility(
-                            visible = !screen.adaptiveBitrate,
-                            enter = fadeIn(tween(180)) + expandVertically(tween(200, easing = FastOutSlowInEasing)),
-                            exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing))
-                        ) {
+                        SettingsManualBitrateVisibility(visible = !screen.adaptiveBitrate) {
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 val bitrateLabel = "${String.format(Locale.forLanguageTag("pt-BR"), "%.1f", screen.manualBitrateMbps)} Mb/s"
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().clearAndSetSemantics {},
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -688,21 +712,18 @@ fun SettingsScreen(
 
                         HorizontalDivider(color = ScreenLinkColors.BorderSubtle)
 
-                        InlineSwitchRow(
-                            title = "Áudio do sistema",
-                            subtitle = "Incluir som ao compartilhar a tela",
-                            checked = screen.includeSystemAudio,
-                            onCheckedChange = { include ->
-                                onUpdateScreenSettings(
-                                    screen.automaticQuality,
-                                    screen.resolution,
-                                    screen.fps,
-                                    screen.adaptiveBitrate,
-                                    screen.manualBitrateMbps,
-                                    include
-                                )
-                            }
-                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Áudio do sistema",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ScreenLinkColors.TextPrimary
+                            )
+                            Text(
+                                text = "No app Android, compartilhar a tela ainda não envia o som do aparelho. O microfone funciona separadamente.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ScreenLinkColors.TextTertiary
+                            )
+                        }
                     }
 
                     // Section 5 — Servidor
@@ -719,7 +740,9 @@ fun SettingsScreen(
                                 )
                             },
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(14.dp)),
                             shape = RoundedCornerShape(14.dp),
                             keyboardOptions = KeyboardOptions(
                                 keyboardType = KeyboardType.Uri,
@@ -754,7 +777,7 @@ fun SettingsScreen(
                                     containerColor = ScreenLinkColors.PrimarySolid,
                                     contentColor = ScreenLinkColors.PrimarySolidText
                                 ),
-                                modifier = Modifier.heightIn(min = 40.dp)
+                                modifier = Modifier.heightIn(min = 48.dp)
                             ) {
                                 Text(
                                     text = "Salvar",
@@ -792,13 +815,14 @@ fun SettingsScreen(
             Box(
                 modifier = Modifier
                     .shadow(
-                        elevation = 12.dp,
+                        elevation = 3.dp,
                         shape = RoundedCornerShape(999.dp),
-                        ambientColor = Color.Black.copy(alpha = 0.6f),
-                        spotColor = Color.Black.copy(alpha = 0.6f)
+                        ambientColor = Color.Black.copy(alpha = 0.35f),
+                        spotColor = Color.Black.copy(alpha = 0.35f)
                     )
                     .clip(RoundedCornerShape(999.dp))
-                    .background(ScreenLinkColors.SurfaceFloatingHigh)
+                    .background(ScreenLinkColors.ControlGraphite)
+                    .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
                     .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
                 Text(
@@ -812,7 +836,7 @@ fun SettingsScreen(
         }
     }
 
-    if (profileSheetOpen) {
+    if (settingsActive && profileSheetOpen) {
         ProfileSheet(
             profile = state.profile,
             showAdvancedServer = false,
@@ -826,7 +850,7 @@ fun SettingsScreen(
         )
     }
 
-    if (authSheetOpen) {
+    if (settingsActive && authSheetOpen) {
         AuthBottomSheet(
             friendsState = state.friendsState,
             onSignIn = onSignIn,
@@ -836,7 +860,7 @@ fun SettingsScreen(
         )
     }
 
-    confirmAction?.let { action ->
+    confirmAction?.takeIf { settingsActive }?.let { action ->
         val (title, body, confirmLabel, destructive) = when (action) {
             is StorageConfirmAction.ClearConversationMedia -> QuadText(
                 "Apagar mídias de ${action.conv.title}?",
@@ -900,6 +924,85 @@ fun SettingsScreen(
 
 private data class QuadText(val title: String, val body: String, val confirmLabel: String, val destructive: Boolean)
 
+@Composable
+internal fun SettingsManualBitrateVisibility(visible: Boolean, content: @Composable () -> Unit) {
+    val opacity = remember { Animatable(if (visible) 1f else 0f) }
+    LaunchedEffect(visible) {
+        if (visible) opacity.animateTo(1f, tween(120, easing = FastOutSlowInEasing))
+        else opacity.snapTo(0f)
+    }
+    // Commit layout and remove the hidden slider immediately. Only the reveal fades.
+    if (visible) Box(Modifier.graphicsLayer { alpha = opacity.value }) { content() }
+}
+
+private data class StorageUsageFractions(
+    val database: Float,
+    val photos: Float,
+    val videos: Float,
+    val audio: Float
+) {
+    companion object {
+        val VectorConverter = TwoWayConverter<StorageUsageFractions, AnimationVector4D>(
+            convertToVector = { AnimationVector4D(it.database, it.photos, it.videos, it.audio) },
+            convertFromVector = { StorageUsageFractions(it.v1, it.v2, it.v3, it.v4) }
+        )
+
+        fun from(stats: LocalStorageStats?): StorageUsageFractions {
+            val total = (stats?.totalBytes ?: 0L).coerceAtLeast(1L).toDouble()
+            fun ratio(bytes: Long?): Float =
+                ((bytes ?: 0L).coerceAtLeast(0L) / total).coerceAtMost(1.0).toFloat()
+            return StorageUsageFractions(
+                ratio(stats?.dbBytes),
+                ratio(stats?.photoBytes),
+                ratio(stats?.videoBytes),
+                ratio(stats?.audioBytes)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SettingsStorageUsageBar(
+    stats: LocalStorageStats?,
+    audioAccentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val fractions = animateValueAsState(
+        targetValue = StorageUsageFractions.from(stats),
+        typeConverter = StorageUsageFractions.VectorConverter,
+        animationSpec = tween(260, easing = FastOutSlowInEasing),
+        label = "storageUsage"
+    )
+    Canvas(
+        modifier.fillMaxWidth().height(8.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(ScreenLinkColors.SurfaceElevated)
+    ) {
+        // Observe the animated values here rather than in composition or measure/layout.
+        val parts = fractions.value
+        fun weight(ratio: Float) = if (ratio > 0.001f) ratio.coerceAtLeast(0.015f) else 0f
+        val db = weight(parts.database)
+        val photos = weight(parts.photos)
+        val videos = weight(parts.videos)
+        val audio = weight(parts.audio)
+        val rest = (1f - parts.database - parts.photos - parts.videos - parts.audio).coerceAtLeast(0f)
+        val units = db + photos + videos + audio + rest
+        if (units <= 0f) return@Canvas
+        val pixelsPerUnit = size.width / units
+        var left = 0f
+        fun drawSegment(weight: Float, color: Color) {
+            val width = (weight * pixelsPerUnit).coerceAtMost(size.width - left)
+            if (width <= 0f) return
+            drawRect(color, topLeft = Offset(left, 0f), size = Size(width, size.height))
+            left += width
+        }
+        drawSegment(db, ScreenLinkColors.AccentBlue)
+        drawSegment(photos, ScreenLinkColors.AccentGreen)
+        drawSegment(videos, ScreenLinkColors.AccentOrange)
+        drawSegment(audio, audioAccentColor)
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StorageSectionCard(
@@ -931,87 +1034,20 @@ private fun StorageSectionCard(
                 )
                 IconButton(
                     onClick = onRefresh,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "Atualizar uso",
-                        tint = ScreenLinkColors.TextSecondary,
+                        tint = ScreenLinkColors.IconSecondary,
                         modifier = Modifier.size(18.dp)
                     )
                 }
             }
         }
     ) {
-        val total = (stats?.totalBytes ?: 0L).coerceAtLeast(1L)
-        val hasData = (stats?.totalBytes ?: 0L) > 0L
-        val dbFrac by animateFloatAsState(
-            targetValue = if (hasData) (stats?.dbBytes ?: 0L).toFloat() / total.toFloat() else 0f,
-            animationSpec = tween(260, easing = FastOutSlowInEasing),
-            label = "dbBar"
-        )
-        val photoFrac by animateFloatAsState(
-            targetValue = if (hasData) (stats?.photoBytes ?: 0L).toFloat() / total.toFloat() else 0f,
-            animationSpec = tween(260, easing = FastOutSlowInEasing),
-            label = "photoBar"
-        )
-        val videoFrac by animateFloatAsState(
-            targetValue = if (hasData) (stats?.videoBytes ?: 0L).toFloat() / total.toFloat() else 0f,
-            animationSpec = tween(260, easing = FastOutSlowInEasing),
-            label = "videoBar"
-        )
-        val audioFrac by animateFloatAsState(
-            targetValue = if (hasData) (stats?.audioBytes ?: 0L).toFloat() / total.toFloat() else 0f,
-            animationSpec = tween(260, easing = FastOutSlowInEasing),
-            label = "audioBar"
-        )
-        val audioAccentColor = remember { Color(0xFF9B8CFF) }
-
-        // 4-color segmented usage bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(8.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(ScreenLinkColors.SurfaceElevated)
-        ) {
-            if (dbFrac > 0.001f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .weight(dbFrac.coerceAtLeast(0.015f))
-                        .background(ScreenLinkColors.AccentBlue)
-                )
-            }
-            if (photoFrac > 0.001f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .weight(photoFrac.coerceAtLeast(0.015f))
-                        .background(ScreenLinkColors.AccentGreen)
-                )
-            }
-            if (videoFrac > 0.001f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .weight(videoFrac.coerceAtLeast(0.015f))
-                        .background(ScreenLinkColors.AccentOrange)
-                )
-            }
-            if (audioFrac > 0.001f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .weight(audioFrac.coerceAtLeast(0.015f))
-                        .background(audioAccentColor)
-                )
-            }
-            val remainder = (1f - dbFrac - photoFrac - videoFrac - audioFrac).coerceAtLeast(0f)
-            if (remainder > 0.001f) {
-                Spacer(modifier = Modifier.weight(remainder))
-            }
-        }
+        val audioAccentColor = Color(0xFF9B8CFF)
+        SettingsStorageUsageBar(stats, audioAccentColor)
 
         // Legend rows
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1266,7 +1302,7 @@ private fun AppUpdatesSectionCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            if (available != null) {
+            if (available != null && !available.requiresVersionCodeCheck) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
@@ -1290,7 +1326,8 @@ private fun AppUpdatesSectionCard(
                 text = updateState.statusMessage,
                 style = MaterialTheme.typography.bodySmall,
                 color = when {
-                    updateState.updateOfferUnverified -> ScreenLinkColors.AccentOrange
+                    updateState.updateOfferUnverified || (available?.requiresVersionCodeCheck == true && !hasDownloadedFile) ->
+                        ScreenLinkColors.AccentOrange
                     updateState.updateCheckError != null && available == null -> ScreenLinkColors.AccentRed
                     available != null && !updateState.downloading -> ScreenLinkColors.AccentGreen
                     else -> ScreenLinkColors.TextTertiary
@@ -1366,7 +1403,7 @@ private fun AppUpdatesSectionCard(
                 available != null -> {
                     CompactPillButton(
                         icon = Icons.Rounded.Download,
-                        label = "Baixar v${available.version}",
+                        label = if (available.requiresVersionCodeCheck) "Baixar para verificar" else "Baixar v${available.version}",
                         filled = true,
                         onClick = onDownloadUpdate
                     )
@@ -1377,13 +1414,26 @@ private fun AppUpdatesSectionCard(
                     )
                 }
                 else -> {
+                    val checkInteraction = remember { MutableInteractionSource() }
+                    val checkFocused by checkInteraction.collectIsFocusedAsState()
                     Row(
                         modifier = Modifier
-                            .heightIn(min = 38.dp)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(ScreenLinkColors.SurfaceFloatingHigh)
-                            .clickable(enabled = !updateState.checking, onClick = onCheckForUpdate)
-                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                            .background(ScreenLinkColors.ControlGraphite)
+                            .border(
+                                if (checkFocused) 2.dp else 1.dp,
+                                if (checkFocused) ScreenLinkColors.FocusRing else ScreenLinkColors.ControlBorder,
+                                RoundedCornerShape(999.dp)
+                            )
+                            .clickable(
+                                enabled = !updateState.checking,
+                                role = Role.Button,
+                                interactionSource = checkInteraction,
+                                indication = LocalIndication.current,
+                                onClick = onCheckForUpdate
+                            )
+                            .padding(horizontal = 15.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -1416,6 +1466,7 @@ private fun AppUpdatesSectionCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsSectionCard(
     title: String,
@@ -1427,25 +1478,29 @@ private fun SettingsSectionCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
             .background(ScreenLinkColors.SurfaceSecondary)
+            .border(1.dp, ScreenLinkColors.HairlineSubtle, RoundedCornerShape(20.dp))
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = ScreenLinkColors.TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .align(Alignment.CenterVertically)
+                    .padding(end = if (trailing != null) 8.dp else 0.dp)
+                    .semantics { heading() }
             )
             if (trailing != null) {
-                trailing()
+                Box(Modifier.align(Alignment.CenterVertically)) {
+                    trailing()
+                }
             }
         }
         content()
@@ -1502,23 +1557,57 @@ private fun CompactPillButton(
     filled: Boolean = false,
     danger: Boolean = false
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
     val bgColor = when {
         filled -> ScreenLinkColors.PrimarySolid
         danger -> ScreenLinkColors.DangerContainer
-        else -> ScreenLinkColors.SurfaceFloatingHigh
+        else -> ScreenLinkColors.ControlGraphite
     }
     val fgColor = when {
         filled -> ScreenLinkColors.PrimarySolidText
         danger -> ScreenLinkColors.AccentRed
-        else -> ScreenLinkColors.TextPrimary
+        else -> ScreenLinkColors.IconPrimary
     }
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            focused && filled -> ScreenLinkColors.AccentBlue
+            focused -> ScreenLinkColors.FocusRing
+            filled -> Color.Transparent
+            danger -> ScreenLinkColors.AccentRed.copy(alpha = 0.45f)
+            else -> ScreenLinkColors.ControlBorder
+        },
+        animationSpec = tween(160),
+        label = "compactPillBorder"
+    )
+    val borderWidth by animateDpAsState(
+        targetValue = when {
+            focused -> 2.dp
+            filled -> 0.dp
+            else -> 1.dp
+        },
+        animationSpec = tween(160),
+        label = "compactPillBorderWidth"
+    )
     Row(
         modifier = Modifier
-            .heightIn(min = 38.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(bgColor)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 7.dp),
+            .then(
+                if (borderWidth > 0.dp) {
+                    Modifier.border(borderWidth, borderColor, RoundedCornerShape(999.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .clickable(
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
+            .padding(horizontal = 15.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -1547,23 +1636,38 @@ private fun MiniTextActionPill(
     danger: Boolean = false,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
     val bgColor = when {
-        !enabled -> ScreenLinkColors.SurfaceTertiary
+        !enabled -> ScreenLinkColors.SurfaceBar
         danger -> ScreenLinkColors.DangerContainer
-        else -> ScreenLinkColors.SurfaceFloatingHigh
+        else -> ScreenLinkColors.ControlGraphite
     }
     val fgColor = when {
         !enabled -> ScreenLinkColors.TextDisabled
         danger -> ScreenLinkColors.AccentRed
-        else -> ScreenLinkColors.TextSecondary
+        else -> ScreenLinkColors.TextPrimary
+    }
+    val borderColor = when {
+        focused -> ScreenLinkColors.FocusRing
+        !enabled -> ScreenLinkColors.HairlineSubtle
+        danger -> ScreenLinkColors.AccentRed.copy(alpha = 0.45f)
+        else -> ScreenLinkColors.ControlBorder
     }
     Box(
         modifier = Modifier
-            .heightIn(min = 32.dp)
+            .heightIn(min = 40.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(bgColor)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 5.dp),
+            .border(if (focused) 2.dp else 1.dp, borderColor, RoundedCornerShape(999.dp))
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
+            .padding(horizontal = 13.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(

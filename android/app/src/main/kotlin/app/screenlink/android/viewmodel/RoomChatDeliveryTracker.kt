@@ -9,7 +9,7 @@ import app.screenlink.android.model.ChatMessage
  * and receiver-side deduplication. Strictly scoped to live room chat (never DMs).
  */
 class RoomChatDeliveryTracker(
-    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val recoveryTimeoutMs: Long = DEFAULT_RECOVERY_TIMEOUT_MS
 ) {
     data class PeerDisconnectResult(
@@ -18,13 +18,15 @@ class RoomChatDeliveryTracker(
         val failedIds: List<String>
     )
 
+    data class RecoveryDispatch(val message: ChatMessage, val recipientIds: List<String>)
+
     private class TrackedEntry(
         val message: ChatMessage,
         val remainingRecipients: MutableSet<String>,
+        val acceptedByTransport: MutableSet<String> = mutableSetOf(),
         var ackedCount: Int = 0,
         var state: ChatDelivery,
-        var lastAttemptAtMs: Long,
-        var attempts: Int = 1
+        val attemptStartedAtMs: Long
     )
 
     private val lock = Any()
@@ -46,32 +48,34 @@ class RoomChatDeliveryTracker(
         message: ChatMessage,
         recipients: Set<String>,
         timestampMs: Long = nowMs()
-    ): ChatDelivery = synchronized(lock) {
+    ): ChatDelivery? = synchronized(lock) {
         seenIds.add(message.id)
         failedMessages.remove(message.id)
         if (recipients.isEmpty()) {
             tracked.remove(message.id)
-            return ChatDelivery.SENT
+            return null // Local history only: no recipient has been sent anything.
         }
         tracked[message.id] = TrackedEntry(
             message = message,
             remainingRecipients = recipients.toMutableSet(),
             ackedCount = 0,
             state = ChatDelivery.PENDING,
-            lastAttemptAtMs = timestampMs,
-            attempts = 1
+            attemptStartedAtMs = timestampMs
         )
         ChatDelivery.PENDING
     }
 
     fun markSendResult(
         messageId: String,
-        sentAny: Boolean,
-        timestampMs: Long = nowMs()
+        acceptedRecipientIds: Set<String>
     ): ChatDelivery? = synchronized(lock) {
         val entry = tracked[messageId] ?: return null
-        entry.lastAttemptAtMs = timestampMs
-        val next = if (sentAny) ChatDelivery.SENT else ChatDelivery.RECOVERING
+        entry.acceptedByTransport.addAll(acceptedRecipientIds.intersect(entry.remainingRecipients))
+        val next = if (entry.ackedCount > 0 || entry.acceptedByTransport.isNotEmpty()) {
+            ChatDelivery.SENT
+        } else {
+            ChatDelivery.RECOVERING
+        }
         entry.state = next
         next
     }
@@ -81,6 +85,7 @@ class RoomChatDeliveryTracker(
         if (!entry.remainingRecipients.remove(peerId)) {
             return null
         }
+        entry.acceptedByTransport.remove(peerId)
         entry.ackedCount += 1
         if (entry.remainingRecipients.isEmpty()) {
             tracked.remove(messageId)
@@ -91,19 +96,19 @@ class RoomChatDeliveryTracker(
         }
     }
 
-    fun onSignalingDisconnected(timestampMs: Long = nowMs()): List<String> = synchronized(lock) {
+    fun onSignalingDisconnected(): List<String> = synchronized(lock) {
         val recovering = mutableListOf<String>()
         for ((id, entry) in tracked) {
+            entry.acceptedByTransport.clear()
             if (entry.state == ChatDelivery.PENDING || entry.state == ChatDelivery.SENT) {
                 entry.state = ChatDelivery.RECOVERING
-                entry.lastAttemptAtMs = timestampMs
                 recovering.add(id)
             }
         }
         recovering
     }
 
-    fun onPeerDisconnected(peerId: String, timestampMs: Long = nowMs()): PeerDisconnectResult = synchronized(lock) {
+    fun onPeerDisconnected(peerId: String): PeerDisconnectResult = synchronized(lock) {
         val delivered = mutableListOf<String>()
         val recovering = mutableListOf<String>()
         val failed = mutableListOf<String>()
@@ -111,6 +116,7 @@ class RoomChatDeliveryTracker(
 
         for ((id, entry) in tracked) {
             if (!entry.remainingRecipients.remove(peerId)) continue
+            entry.acceptedByTransport.remove(peerId)
             if (entry.remainingRecipients.isEmpty()) {
                 toRemove.add(id)
                 if (entry.ackedCount > 0) {
@@ -122,7 +128,6 @@ class RoomChatDeliveryTracker(
                 }
             } else if (entry.state != ChatDelivery.RECOVERING) {
                 entry.state = ChatDelivery.RECOVERING
-                entry.lastAttemptAtMs = timestampMs
                 recovering.add(id)
             }
         }
@@ -138,47 +143,35 @@ class RoomChatDeliveryTracker(
     }
 
     /**
-     * Returns all pending/recovering messages eligible for idempotent resend when transport
-     * recovers (DataChannel open or signaling resumed). The exact original message ID is preserved.
+     * Retry original recipients an attempt could not reach when their transport recovers.
+     * A partially sent message can still have unreachable recipients; keep the same wire ID.
      */
-    fun markTransportRecovered(
-        connectedPeerIds: Set<String>,
-        timestampMs: Long = nowMs()
-    ): List<ChatMessage> = synchronized(lock) {
+    fun markTransportRecovered(connectedPeerIds: Set<String>): List<RecoveryDispatch> = synchronized(lock) {
         if (connectedPeerIds.isEmpty()) return emptyList()
-        val toRetry = mutableListOf<ChatMessage>()
-        for (entry in tracked.values) {
-            if (entry.state == ChatDelivery.PENDING || entry.state == ChatDelivery.RECOVERING) {
-                val hasReachableTarget = entry.remainingRecipients.any { it in connectedPeerIds }
-                if (hasReachableTarget) {
-                    entry.lastAttemptAtMs = timestampMs
-                    entry.attempts += 1
-                    toRetry.add(entry.message)
-                }
+        tracked.values.mapNotNull { entry ->
+            if (remainingTime(entry, nowMs()) == 0L) return@mapNotNull null
+            val recipients = entry.remainingRecipients.filter {
+                it in connectedPeerIds && it !in entry.acceptedByTransport
             }
+            if (recipients.isEmpty()) null else RecoveryDispatch(entry.message, recipients)
         }
-        toRetry
+    }
+
+    private fun remainingTime(entry: TrackedEntry, timestampMs: Long): Long =
+        (recoveryTimeoutMs - (timestampMs - entry.attemptStartedAtMs)).coerceAtLeast(0L)
+
+    fun remainingConfirmationTimeMs(messageId: String): Long? = synchronized(lock) {
+        tracked[messageId]?.let { remainingTime(it, nowMs()) }
     }
 
     /**
-     * Transitions expired PENDING/RECOVERING messages to FAILED so they never hang indefinitely.
+     * SENT only means a transport accepted the send; it still needs confirmation.
+     * Reconnects do not extend the attempt deadline. An explicit retry starts a new attempt.
      */
-    fun checkTimeouts(
-        timestampMs: Long = nowMs(),
-        timeoutMs: Long = recoveryTimeoutMs
-    ): List<String> = synchronized(lock) {
-        val expired = mutableListOf<String>()
-        val iterator = tracked.entries.iterator()
-        while (iterator.hasNext()) {
-            val (id, entry) = iterator.next()
-            val waiting = entry.state == ChatDelivery.PENDING || entry.state == ChatDelivery.RECOVERING
-            if (waiting && (timestampMs - entry.lastAttemptAtMs) >= timeoutMs) {
-                expired.add(id)
-                failedMessages[id] = entry.message.copy(delivery = ChatDelivery.FAILED)
-                iterator.remove()
-            }
-        }
-        expired
+    fun expireUnconfirmed(messageId: String): Boolean = synchronized(lock) {
+        val entry = tracked[messageId] ?: return false
+        if (remainingTime(entry, nowMs()) != 0L) return false
+        markFailed(messageId)
     }
 
     fun prepareManualRetry(
@@ -195,7 +188,6 @@ class RoomChatDeliveryTracker(
             failedMessages[messageId] = source.copy(delivery = ChatDelivery.FAILED)
             return null
         }
-        val attempts = (tracked[messageId]?.attempts ?: 1) + 1
         val normalized = source.copy(delivery = ChatDelivery.PENDING)
         seenIds.add(normalized.id)
         tracked[messageId] = TrackedEntry(
@@ -203,8 +195,7 @@ class RoomChatDeliveryTracker(
             remainingRecipients = currentRecipients.toMutableSet(),
             ackedCount = 0,
             state = ChatDelivery.PENDING,
-            lastAttemptAtMs = timestampMs,
-            attempts = attempts
+            attemptStartedAtMs = timestampMs
         )
         normalized
     }
@@ -213,6 +204,16 @@ class RoomChatDeliveryTracker(
         val entry = tracked.remove(messageId) ?: return false
         failedMessages[messageId] = entry.message.copy(delivery = ChatDelivery.FAILED)
         true
+    }
+
+    /** A closed room or fatal error will not get ACKs or resume these attempts. */
+    fun failAllUnconfirmed(): List<String> = synchronized(lock) {
+        val failedIds = tracked.keys.toList()
+        for ((id, entry) in tracked) {
+            failedMessages[id] = entry.message.copy(delivery = ChatDelivery.FAILED)
+        }
+        tracked.clear()
+        failedIds
     }
 
     fun getTrackedState(messageId: String): ChatDelivery? = synchronized(lock) {
