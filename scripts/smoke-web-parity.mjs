@@ -135,7 +135,35 @@ function browserFixture() {
       await wait(() => button(/^Conversas/i, by(navSelector) || document)?.getAttribute('aria-current') === 'page', 'Conversations not marked current');
       await wait(() => document.activeElement === conversations, 'Home did not retain focus on Conversations');
       if (document.documentElement.scrollWidth > innerWidth + 2) issue('Horizontal overflow on Home');
-      home = { navCount: 1, navigation: ['calls', 'conversations'], transition };
+      const selectedPane = by(innerWidth <= 768 ? '.sl-sidebar' : '.sl-home-conversations');
+      const motionAllowed = !matchMedia('(prefers-reduced-motion: reduce)').matches && !by('.animations-disabled');
+      if (!motionAllowed && (getComputedStyle(selectedPane).animationName !== 'none' || transition !== 'none')) issue('Reduced motion ignored');
+      if (motionAllowed && getComputedStyle(selectedPane).animationName !== 'sl-enter-tab-content') issue('Tab content does not move');
+      const openSettings = await wait(() => button(/^Configurações$/i, by('.sl-sidebar')), 'Settings entry unavailable');
+      openSettings.click();
+      const password = await wait(() => by('input[name="password"]'), 'Password missing');
+      if (password.type !== 'password' || password.autocomplete !== 'current-password') issue('Password not masked/autofillable');
+      const setPassword = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setPassword.call(password, 'sample-local-only');
+      password.dispatchEvent(new Event('input', { bubbles: true }));
+      const eye = button(/^Mostrar senha$/i);
+      if (!eye || eye.getAttribute('aria-controls') !== password.id) issue('Missing password control');
+      eye.click();
+      await wait(() => password.type === 'text' && password.value === 'sample-local-only', 'Reveal discarded the password');
+      const hide = button(/^Ocultar senha$/i); hide.click();
+      await wait(() => password.type === 'password', 'Password not concealed');
+      const signUp = [...document.querySelectorAll('.sl-auth-tabs button')].find(b => /Criar conta/.test(b.textContent));
+      signUp.click();
+      await wait(() => by('input[autocomplete="new-password"]')?.type === 'password', 'Sign-up password missing');
+      const audioTab = [...document.querySelectorAll('.settings-nav-item')].find(b => /Áudio/.test(b.textContent));
+      audioTab.click();
+      const gain = await wait(() => by('#settings-input-volume'), 'Audio controls did not mount');
+      const out = by('#settings-output-volume');
+      if (!out || gain.max !== '150' || out.max !== '100') issue('Volume limits changed');
+      setPassword.call(gain, '75');
+      gain.dispatchEvent(new Event('input', { bubbles: true }));
+      await wait(() => gain.getAttribute('aria-valuetext') === '75%' && gain.style.getPropertyValue('--sl-volume-fill') === '50%', 'Volume value and fill disagree');
+      home = { navCount: 1, navigation: ['calls', 'conversations'], transition, movingContent: motionAllowed, credentialToggle: true, gainPercent: 75 };
     }
     publish({ ok: true, width: innerWidth, launcherBounds, fieldBounds, invalidCodeAlert: true, escapeRestoredFocus: true, home });
   }
@@ -194,6 +222,7 @@ try {
     const profile = await mkdtemp(path.join(os.tmpdir(), 'screenlink-browser-qa-'));
     const url = 'http://127.0.0.1:' + server.address().port + '/qa-viewport/' + width;
     const { stdout, stderr } = await runFile(browser, [
+      ...(process.env.SCREENLINK_QA_REDUCED_MOTION === '1' ? ['--force-prefers-reduced-motion'] : []),
       '--headless=new', '--disable-gpu', '--disable-background-networking', '--disable-extensions',
       '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-translate',
       '--user-data-dir=' + profile, '--window-size=1600,900', '--virtual-time-budget=8500', '--dump-dom', url

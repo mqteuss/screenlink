@@ -1,3 +1,4 @@
+import { PasswordField } from './PasswordField';
 import { useState, type FormEvent } from 'react';
 import { Avatar } from './Avatar';
 import { Icon } from './Icons';
@@ -136,18 +137,7 @@ export function FriendsPanel({
               required
             />
           </label>
-          <label className="sl-field">
-            <span>Senha</span>
-            <input
-              type="password"
-              value={password}
-              onChange={e => setPassword(e.target.value)}
-              placeholder="Mínimo 6 caracteres"
-              autoComplete={authTab === 'signup' ? 'new-password' : 'current-password'}
-              minLength={6}
-              required
-            />
-          </label>
+          <PasswordField key={authTab} className="sl-field" value={password} onChange={setPassword} creating={authTab === 'signup'} />
           {authError && <p className="sl-auth-error" role="alert">{authError}</p>}
           {authNotice && <p className="sl-auth-notice" role="status">{authNotice}</p>}
           <button className="sl-auth-submit" type="submit" disabled={authBusy}>

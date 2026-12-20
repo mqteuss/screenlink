@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { PasswordField } from './PasswordField';
+import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ChangeEvent, type FormEvent } from 'react';
 import { AVATARS, Avatar } from './Avatar';
 import { Icon, type IconName } from './Icons';
 import { InlineDeviceSelector, MotionSwitch, SegmentedSelector } from './UiControls';
@@ -529,18 +530,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                               required
                             />
                           </label>
-                          <label className="settings-field">
-                            <span>Senha</span>
-                            <input
-                              type="password"
-                              value={password}
-                              onChange={e => setPassword(e.target.value)}
-                              placeholder="Mínimo 6 caracteres"
-                              autoComplete={authTab === 'signup' ? 'new-password' : 'current-password'}
-                              minLength={6}
-                              required
-                            />
-                          </label>
+                          <PasswordField key={authTab} className="settings-field" value={password} onChange={setPassword} creating={authTab === 'signup'} />
                         </div>
                         {props.authError && <p className="sl-auth-error" role="alert">{props.authError}</p>}
                         {props.authNotice && <p className="sl-auth-notice" role="status">{props.authNotice}</p>}
@@ -588,6 +578,9 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                     </label>
                     <input
                       id="settings-input-volume"
+                      className="sl-volume-slider"
+                      aria-valuetext={`${props.inputVolume}%`}
+                      style={{ '--sl-volume-fill': `${props.inputVolume / 150 * 100}%` } as CSSProperties}
                       type="range"
                       min="0"
                       max="150"
@@ -603,6 +596,9 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                     </label>
                     <input
                       id="settings-output-volume"
+                      className="sl-volume-slider"
+                      aria-valuetext={`${props.outputVolume}%`}
+                      style={{ '--sl-volume-fill': `${props.outputVolume / 100 * 100}%` } as CSSProperties}
                       type="range"
                       min="0"
                       max="100"
