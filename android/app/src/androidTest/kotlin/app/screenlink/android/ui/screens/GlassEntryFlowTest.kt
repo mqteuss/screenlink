@@ -66,7 +66,8 @@ class GlassEntryFlowTest {
             SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
             .performScrollTo().assertIsDisplayed()
         compose.runOnIdle { assertEquals(emptyList<String>(), entries) }
-        field.performScrollTo().performTextClearance().performTextInput("ABC123")
+        field.performScrollTo().performTextClearance()
+        field.performTextInput("ABC123")
         compose.onNodeWithText("Entrar").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(listOf("ABC123"), entries) }
     }
