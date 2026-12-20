@@ -2,7 +2,7 @@ import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, u
 import { appIsForeground, claimIncomingAlert, clearSystemAlerts, freshIncoming, freshInvite, showSystemAlert, type IncomingAlertKind } from './incomingAlerts';
 import { playInterfaceSound as playCallSound, setInterfaceSoundOutputDevice, unlockInterfaceSounds, type InterfaceSoundName } from './callSounds';
 import type { NoiseSuppressorPipeline } from './audioNoiseSuppression';
-import { canStartRoom, isConfirmedInviteJoin, isTerminalRoomFailure, RoomConnectionWindow, type IncomingInviteJoin, isCurrentPeerAnswer, shouldWaitForPeerAnswer, PEER_OFFER_ANSWER_MS } from './roomConnectionPolicy';
+import { canStartRoom, isConfirmedInviteJoin, isTerminalRoomFailure, RoomConnectionWindow, type IncomingInviteJoin, isCurrentPeerAnswer, shouldWaitForPeerAnswer, PEER_OFFER_ANSWER_MS, remotePeerInstanceChanged } from './roomConnectionPolicy';
 import { createPrivateRoom, parseInvite, signalUrl, type IceServerConfig, type Invite, type RoomParticipant, type RoomProfile, type SessionDescription } from './protocol';
 import { loadStoredProfile, prepareAvatar, saveStoredProfile, type DesktopDisplaySource, type DesktopUpdateState } from './profileStore';
 import { BrandMark, Icon, MotionIcon } from './components/Icons';
@@ -193,6 +193,7 @@ type PeerRecord = {
   syncMediaTimer: number | null;
   recoveryAttempts: number;
   recoveryExhausted: boolean;
+  replaceCurrentInstance: () => PeerRecord | null;
   offerTimer: number | null;
   offerSentAt: number | null;
   offerSocket: WebSocket | null;
@@ -2356,12 +2357,20 @@ export default function RoomApp() {
         return;
       }
       record.offerSocket = socket;
-      record.offerSentAt = performance.now();
+      const sentAt = performance.now();
+      record.offerSentAt = sentAt;
       record.offerTimer = window.setTimeout(() => {
         record.offerTimer = null;
-        if (isCurrentPeer(record) && record.offerSocket === socket && readySocket() === socket) {
-          void requestOffer(record, true).catch(() => undefined);
-        }
+        // Let an answer already queued on this socket settle before expiring it.
+        void withPeerSignal(record, async () => {
+          if (!current() || record.offerSocket !== socket || record.offerSentAt !== sentAt) return;
+          // If initial negotiation never finished, start a clean peer. Once a
+          // connection has been live, keep the peer and restart only ICE.
+          const target = !record.everConnected && record.recoveryAttempts < MAX_PEER_ICE_RESTARTS
+            ? record.replaceCurrentInstance()
+            : record;
+          if (target) void requestOffer(target, true).catch(() => undefined);
+        }).catch(() => undefined);
       }, PEER_OFFER_ANSWER_MS + 25);
     });
   }, [attachChatChannel, clearPeerOffer, isCurrentPeer, readySocket, withPeerSignal]);
@@ -2469,10 +2478,9 @@ export default function RoomApp() {
     }, 0);
   }, [syncPeerMedia]);
 
-  const createPeer = useCallback((peerId: string, replaceFailed = false) => {
+  const createPeer = useCallback(function makePeer(peerId: string, replaceExisting = false): PeerRecord {
     const existing = peersRef.current.get(peerId);
-    if (existing && existing.pc.connectionState !== 'closed' &&
-        !(replaceFailed && existing.pc.connectionState === 'failed')) return existing;
+    if (existing && existing.pc.connectionState !== 'closed' && !replaceExisting) return existing;
     if (existing) destroyPeer(peerId);
     const pc = new RTCPeerConnection({ iceServers: iceServersRef.current as RTCIceServer[], bundlePolicy: 'max-bundle', iceCandidatePoolSize: 2 });
     const record: PeerRecord = {
@@ -2493,6 +2501,12 @@ export default function RoomApp() {
       syncMediaTimer: null,
       recoveryAttempts: 0,
       recoveryExhausted: false,
+      replaceCurrentInstance: () => {
+        if (!isCurrentPeer(record)) return null;
+        const replacement = makePeer(peerId, true);
+        replacement.recoveryAttempts = record.recoveryAttempts;
+        return replacement;
+      },
       offerTimer: null,
       offerSentAt: null,
       offerSocket: null,
@@ -2753,7 +2767,12 @@ export default function RoomApp() {
       if (readySocket() !== source) return;
       const existing = peersRef.current.get(message.fromId);
       if (message.kind === 'answer' && !existing) return;
-      const record = message.kind === 'offer' ? createPeer(message.fromId, true) : existing ?? createPeer(message.fromId);
+      const replaceExisting = !!existing && message.kind === 'offer' &&
+        (existing.pc.connectionState === 'failed' || (
+          existing.pc.signalingState === 'stable' &&
+          remotePeerInstanceChanged(existing.pc.remoteDescription?.sdp, message.sdp.sdp)
+        ));
+      const record = replaceExisting || !existing ? createPeer(message.fromId, replaceExisting) : existing;
       await withPeerSignal(record, async () => {
         const current = () => isCurrent() && readySocket() === source && isCurrentPeer(record);
         if (!current()) return;

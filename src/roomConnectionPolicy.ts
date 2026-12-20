@@ -59,3 +59,11 @@ export function isCurrentPeerAnswer<T>(state: RTCSignalingState, offerSocket: T 
 export function shouldWaitForPeerAnswer<T>(offerSocket: T | null, source: T, offerSentAt: number | null, now: number) {
   return offerSocket === source && offerSentAt !== null && now - offerSentAt < PEER_OFFER_ANSWER_MS;
 }
+
+/** Distinguish a remote peer instance replacement from a new offer on the same connection. */
+export function remotePeerInstanceChanged(previousSdp: string | undefined, nextSdp: string | undefined) {
+  const id = (sdp: string | undefined) => sdp?.match(/^o=\S+[ \t]+(\d+)[ \t]+\S+[ \t]+/m)?.[1];
+  const previously = id(previousSdp);
+  const next = id(nextSdp);
+  return Boolean(previously && next && previously !== next);
+}

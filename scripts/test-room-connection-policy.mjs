@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { canStartRoom, isConfirmedInviteJoin, isTerminalRoomFailure, RoomConnectionWindow, isCurrentPeerAnswer, shouldWaitForPeerAnswer, PEER_OFFER_ANSWER_MS } from '../src/roomConnectionPolicy.ts';
+import { canStartRoom, isConfirmedInviteJoin, isTerminalRoomFailure, RoomConnectionWindow, isCurrentPeerAnswer, shouldWaitForPeerAnswer, PEER_OFFER_ANSWER_MS, remotePeerInstanceChanged } from '../src/roomConnectionPolicy.ts';
 
 test('opening or replacing sockets cannot renew the original 25s handshake window', () => {
   let now = 1000;
@@ -63,4 +63,11 @@ test('a delayed answer on the same socket stays valid; an answer from a replaced
   assert.equal(shouldWaitForPeerAnswer(first, first, 500, 500 + PEER_OFFER_ANSWER_MS - 1), true);
   assert.equal(shouldWaitForPeerAnswer(first, replacement, 500, 501), false);
   assert.equal(shouldWaitForPeerAnswer(first, first, 500, 500 + PEER_OFFER_ANSWER_MS), false);
+});
+
+test('a new remote instance differs from ICE renegotiation on the same instance', () => {
+  const sdp = (id, version) => 'v=0\r\no=- ' + id + ' ' + version + ' IN IP4 127.0.0.1\r\n';
+  assert.equal(remotePeerInstanceChanged(sdp('1728390123456789012', 2), sdp('1728390123456789012', 3)), false);
+  assert.equal(remotePeerInstanceChanged(sdp('1728390123456789012', 2), sdp('1728390123456789013', 2)), true);
+  assert.equal(remotePeerInstanceChanged(sdp('12', 2), undefined), false);
 });
