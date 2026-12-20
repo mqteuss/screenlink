@@ -1,4 +1,5 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type AnimationEvent as ReactAnimationEvent, type FormEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type TouchEvent as ReactTouchEvent } from 'react';
+import { appIsForeground, claimIncomingAlert, clearSystemAlerts, freshIncoming, freshInvite, showSystemAlert, type IncomingAlertKind } from './incomingAlerts';
 import { playInterfaceSound as playCallSound, setInterfaceSoundOutputDevice, unlockInterfaceSounds, type InterfaceSoundName } from './callSounds';
 import type { NoiseSuppressorPipeline } from './audioNoiseSuppression';
 import { canStartRoom, isConfirmedInviteJoin, isTerminalRoomFailure, RoomConnectionWindow, type IncomingInviteJoin } from './roomConnectionPolicy';
@@ -1966,6 +1967,8 @@ export default function RoomApp() {
     const roomId = sessionRef.current?.invite.roomId;
     if (options?.persist !== false && !message.system && roomId) {
       const code = sessionRef.current?.joinCode;
+      const generation = roomGenerationRef.current;
+      const account = authUserIdRef.current;
       void saveMessage(
         {
           id: message.id,
@@ -1983,7 +1986,16 @@ export default function RoomApp() {
             title: code ? `Sala ${code}` : 'Sala'
           }
         }
-      ).catch(() => undefined);
+      ).then(async result => {
+        // History sync and our own echoed messages are never alerts.
+        const eligible = () => !own && result.inserted && freshIncoming(message.sentAt) && !appIsForeground() &&
+          roomGenerationRef.current === generation && sessionRef.current?.invite.roomId === roomId &&
+          authUserIdRef.current === account && !mutedConversationIdsRef.current.has(roomConversationId(roomId));
+        if (!eligible() || !await claimIncomingAlert('room:' + message.id) || !eligible()) return;
+        if (interfaceSoundsEnabledRef.current && playbackEnabledRef.current && audioSettingsRef.current.outputVolume > 0)
+          void playCallSound('messageReceived', audioSettingsRef.current.outputVolume / 100);
+        showSystemAlert('message');
+      }).catch(() => undefined);
     }
   }, [isOwnChatMessage]);
 
@@ -2136,6 +2148,15 @@ export default function RoomApp() {
     if (id && participantsRef.current[id]) updateParticipant({ ...participantsRef.current[id], ...updated });
     updateSelfMediaState();
   }, [mobile, updateParticipant, updateSelfMediaState]);
+
+  const incomingAlert = useCallback(async (kind: IncomingAlertKind, owner: string, eventId: string, convId: string) => {
+    const eligible = () => authUserIdRef.current === owner && !mutedConversationIdsRef.current.has(convId) &&
+      !(kind === 'message' && activeViewRef.current === 'dm' &&
+        activeDmScopeKeyRef.current === makeDmScopeKey(owner, convId) && appIsForeground());
+    if (!eligible() || !await claimIncomingAlert(owner + ':' + kind + ':' + eventId) || !eligible()) return;
+    if (playbackEnabledRef.current && audioSettingsRef.current.outputVolume > 0) playSound(kind === 'message' ? 'messageReceived' : 'incomingInvite');
+    showSystemAlert(kind);
+  }, [playSound]);
 
   const attachChatChannel = useCallback((record: PeerRecord, channel: RTCDataChannel) => {
     record.chatChannel = channel;
@@ -3843,8 +3864,8 @@ export default function RoomApp() {
             };
           });
         }
-        if (!isOpenHere && result.inserted && !mutedConversationIdsRef.current.has(convId)) {
-          playSound('participantJoined');
+        if (result.inserted && authUserIdRef.current === authUserId && (fromLiveBroadcast || freshIncoming(payload.sentAt))) {
+          void incomingAlert('message', authUserId, payload.id, convId);
         }
         void refreshLocalConversations();
       } catch {
@@ -4190,7 +4211,7 @@ export default function RoomApp() {
       e2eeRecipientCacheRef.current.clear();
       setPeerActivities({});
     };
-  }, [armMediaRequestTimer, authUserId, clearMediaRequestTimer, playSound, refreshLocalConversations, updateScopedDmMessages, writeDmDelivery]);
+  }, [armMediaRequestTimer, authUserId, clearMediaRequestTimer, incomingAlert, refreshLocalConversations, updateScopedDmMessages, writeDmDelivery]);
 
   const loadDmHistory = useCallback(async (
     convId: string,
@@ -5000,14 +5021,15 @@ export default function RoomApp() {
   const refreshFriends = useCallback(async (uid: string | null = authUserIdRef.current) => {
     if (!uid) return;
     const snap = await fetchFriendsSnapshot(uid, onlinePresenceIdsRef.current);
+    if (authUserIdRef.current !== uid) return;
     for (const inv of snap.incomingInvites) {
       if (!seenRoomInviteIdsRef.current.has(inv.id)) {
         seenRoomInviteIdsRef.current.add(inv.id);
-        playSound('participantJoined');
+        if (freshInvite(inv.createdAt, inv.expiresAt)) void incomingAlert('invite', uid, inv.id, dmConversationId(inv.senderId));
       }
     }
     setFriendsSnapshot(snap);
-  }, [playSound]);
+  }, [incomingAlert]);
 
   useEffect(() => {
     let active = true;
@@ -5017,6 +5039,8 @@ export default function RoomApp() {
       authUserIdRef.current = uid;
       setAuthUserId(uid);
       if (prevUid !== uid) {
+        clearSystemAlerts();
+        seenRoomInviteIdsRef.current.clear();
         dmLoadGuardRef.current.invalidate();
         activeDmIdRef.current = null;
         activeDmScopeKeyRef.current = null;
@@ -5648,10 +5672,10 @@ export default function RoomApp() {
 
   async function testInterfaceSound() {
     if (!interfaceSoundsEnabledRef.current) {
-      interfaceSoundsEnabledRef.current = true;
-      setInterfaceSoundsEnabled(true);
+      setInterfaceSoundFeedback('Ative os sons da interface para ouvir a prévia.');
+      return;
     }
-    const played = await playCallSound('participantJoined', audioSettingsRef.current.outputVolume / 100);
+    const played = await playCallSound('messageReceived', audioSettingsRef.current.outputVolume / 100);
     setInterfaceSoundFeedback(played
       ? audioSettingsRef.current.outputVolume > 0
         ? 'Som de teste reproduzido na saída selecionada.'

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Notification, powerSaveBlocker, session, shell } from 'electron';
 import { createServer as createNetServer } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -6,6 +6,7 @@ import { registerDisplayMedia } from './display-picker.mjs';
 import { mediaPermissionKind } from './media-permissions.mjs';
 import { registerProfileIpc } from './profile-store.mjs';
 import { registerMessagesDbIpc } from './messages-db.mjs';
+import { registerIncomingAlerts } from './incoming-alerts.mjs';
 import { registerAutoUpdates } from './update-manager.mjs';
 
 const ELECTRON_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -27,6 +28,7 @@ let disposeProfileIpc = null;
 let disposeMessagesDbIpc = null;
 let disposeDisplayMedia = null;
 let updateManager = null;
+let disposeIncomingAlerts = null;
 let powerSaveBlockerId = null;
 let microphonePermissionState = 'prompt';
 let microphonePermissionRequest = null;
@@ -295,6 +297,7 @@ async function bootstrap() {
     powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
   }
   configureSession();
+  disposeIncomingAlerts = registerIncomingAlerts({ ipcMain, Notification, getWindow: () => mainWindow, isTrustedSender });
   disposeProfileIpc = registerProfileIpc({
     ipcMain,
     userDataDirectory: app.getPath('userData'),
@@ -367,6 +370,7 @@ app.on('will-quit', () => {
   disposeProfileIpc = null;
   disposeMessagesDbIpc?.();
   disposeMessagesDbIpc = null;
+  disposeIncomingAlerts?.();
   updateManager?.dispose();
   updateManager = null;
 });
