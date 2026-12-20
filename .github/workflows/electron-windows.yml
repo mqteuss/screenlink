@@ -40,7 +40,7 @@ jobs:
       - name: Publicar artefatos do Windows
         uses: actions/upload-artifact@v7
         with:
-          name: ScreenLink-Windows-${{ github.ref_name }}
+          name: ScreenLink-Windows
           path: |
             release/*.exe
             release/latest.yml
@@ -120,7 +120,7 @@ jobs:
       - name: Publicar artefato Android
         uses: actions/upload-artifact@v7
         with:
-          name: ScreenLink-Android-${{ github.ref_name }}
+          name: ScreenLink-Android
           path: android/ScreenLink-Android.apk
           if-no-files-found: error
           retention-days: 14
@@ -136,13 +136,13 @@ jobs:
       - name: Baixar artefatos Windows
         uses: actions/download-artifact@v5
         with:
-          name: ScreenLink-Windows-${{ github.ref_name }}
+          name: ScreenLink-Windows
           path: release-assets
 
       - name: Baixar artefato Android
         uses: actions/download-artifact@v5
         with:
-          name: ScreenLink-Android-${{ github.ref_name }}
+          name: ScreenLink-Android
           path: release-assets
 
       - name: Publicar Release do GitHub
