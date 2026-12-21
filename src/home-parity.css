@@ -143,6 +143,69 @@
 .sl-home-conversations h1 { font-size: 22px; font-weight: 600; }
 .sl-home-conversations p { color: #a6a6a6; font-size: 14px; }
 
+/* Keep the conversation rail distinct from the workspace on Windows. */
+@media (min-width: 769px) {
+  .is-electron-shell.sl-shell:not(.view-room) {
+    --sl-sidebar-bg: #111;
+    --sl-sidebar-width: clamp(288px, 23vw, 352px);
+  }
+  .is-electron-shell.sl-shell:not(.view-room) > .sl-sidebar .sl-user-bar,
+  .is-electron-shell .sl-home-nav { background: var(--sl-sidebar-bg); }
+  .is-electron-shell.sl-shell:not(.view-room) > .sl-sidebar,
+  .is-electron-shell .sl-home-nav { border-right: 1px solid #252525; }
+  .is-electron-shell .sl-user-bar { border-top: 1px solid #272727; }
+  .is-electron-shell .sl-home-nav-button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .is-electron-shell .sl-calls-emblem,
+  .is-electron-shell .sl-home-conversations > .icon {
+    box-sizing: border-box;
+    width: 68px;
+    height: 68px;
+    padding: 16px;
+    border: 1px solid #333;
+    border-radius: 22px;
+    background: #171717;
+    color: #eee;
+    margin-bottom: 6px;
+  }
+  .is-electron-shell .sl-calls-emblem .screenlink-brand-mark { width: 100%; height: 100%; }
+  .is-electron-shell .sl-calls-title,
+  .is-electron-shell .sl-home-conversations h1 { font-size: 26px; letter-spacing: -.025em; }
+  .is-electron-shell .sl-calls-preset-pill { font-size: 13px; min-height: 34px; color: #b9b9b9; }
+}
+
+.sl-desktop-call-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  margin: 12px 0 4px;
+}
+.sl-desktop-call-actions button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 9px;
+  min-height: 48px;
+  padding: 0 22px;
+  border: 1px solid #404040;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #fafafa;
+  background: #222;
+}
+.sl-desktop-call-actions .icon { width: 18px; height: 18px; }
+.sl-desktop-call-actions .sl-create-call { background: #f5f5f5; border-color: transparent; color: #111; }
+.sl-desktop-call-actions .sl-create-call:hover { background: #ddd; }
+.sl-desktop-call-actions .sl-join-call:hover { background: #333; }
+.sl-desktop-call-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
+
 .sl-sidebar .sl-requests-summary {
   display: list-item;
   cursor: pointer;

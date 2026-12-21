@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Avatar } from './Avatar';
 import { BrandMark, Icon, MotionIcon } from './Icons';
 import { MotionText } from './UiControls';
@@ -6,25 +6,19 @@ import { SelectionInk } from './SelectionInk';
 import '../liquid-shell-motion.css';
 
 function useCompactDesktop() {
-  const [compact, setCompact] = useState(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-    return window.matchMedia('(max-width: 1120px)').matches;
-  });
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
-    const mq = window.matchMedia('(max-width: 1120px)');
-    const handleChange = () => setCompact(mq.matches);
-    handleChange();
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', handleChange);
-      return () => mq.removeEventListener('change', handleChange);
-    }
-    mq.addListener(handleChange);
-    return () => mq.removeListener(handleChange);
+  const barRef = useRef<HTMLElement>(null);
+  const [compact, setCompact] = useState(false);
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    if (!bar) return;
+    // Opening the conversation list changes the space available without resizing the window.
+    const measure = () => setCompact(bar.clientWidth <= 1120);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    return () => observer.disconnect();
   }, []);
-
-  return compact;
+  return { barRef, compact };
 }
 
 export type DrawerTab = 'chat' | 'room' | 'friends';
@@ -102,7 +96,7 @@ export const TopBar = memo(function TopBar({
   onToggleDrawer,
   onOpenSettings
 }: TopBarProps) {
-  const compactDesktop = useCompactDesktop();
+  const { barRef, compact: compactDesktop } = useCompactDesktop();
   const useCompactInvite = !phone && compactDesktop;
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -193,7 +187,7 @@ export const TopBar = memo(function TopBar({
   const inviteCopied = copied === 'code' || copied === 'link';
 
   return (
-    <header className={`app-topbar ${desktopApp ? 'is-electron' : ''} ${inCall ? 'is-in-call' : ''}`}>
+    <header ref={barRef} className={`app-topbar ${compactDesktop ? 'is-compact' : ''} ${desktopApp ? 'is-electron' : ''} ${inCall ? 'is-in-call' : ''}`}>
       <div className="topbar-left">
         {showSidebarToggle && onToggleSidebar && (
           <button

@@ -1332,6 +1332,12 @@ export default function RoomApp() {
   const [activeDmState, setActiveDmState] = useState<ActiveDmState>(EMPTY_ACTIVE_DM_STATE);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [sidebarSearchFocusTrigger, setSidebarSearchFocusTrigger] = useState(0);
+  const sidebarSearchRef = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (!sidebarSearchFocusTrigger) return;
+    sidebarSearchRef.current?.focus();
+    sidebarSearchRef.current?.select();
+  }, [sidebarSearchFocusTrigger]);
   const [dmSearchTrigger, setDmSearchTrigger] = useState(0);
   const [dmComposerFocusTrigger, setDmComposerFocusTrigger] = useState(0);
   const [clearingHistoryScopes, setClearingHistoryScopes] = useState<Set<string>>(() => new Set());
@@ -5115,6 +5121,11 @@ export default function RoomApp() {
   }, [refreshLocalConversations]);
 
   const handleOpenLobby = useCallback(() => {
+    if (sessionRef.current) {
+      setActiveView('room');
+      setMobileCallsOpen(false);
+      return;
+    }
     setActiveView('lobby');
     setMobileCallsOpen(true);
   }, []);
@@ -7904,7 +7915,7 @@ export default function RoomApp() {
           speaking={speakingIds.has(selfId)}
           isLeader={Boolean(selfId && selfId === leaderId)}
           desktopApp={desktopApp}
-          searchFocusTrigger={sidebarSearchFocusTrigger}
+          searchInputRef={sidebarSearchRef}
           onOrderedItemsChange={handleOrderedSidebarItemsChange}
           onSelectLobby={handleOpenLobby}
           onSelectDm={handleSelectDm}
@@ -8135,11 +8146,12 @@ export default function RoomApp() {
           <main className="sl-home-conversations" aria-labelledby="sl-home-conversations-heading">
             <Icon name="chat" />
             <h1 id="sl-home-conversations-heading">Conversas</h1>
-            <p>Selecione uma conversa na lista.</p>
+            <p>{authUserId ? 'Selecione uma conversa na lista.' : 'Entre na sua conta para conversar com amigos.'}</p>
           </main>
         ) : (
           <main className="sl-lobby-pane">
             <LobbyStage
+              desktopActions={desktopApp && !phone}
               joinValue={joinValue}
               joinEntryError={joinEntryError}
               invalidEntryMessage={INVALID_ROOM_ENTRY_ERROR}
@@ -8504,6 +8516,7 @@ export default function RoomApp() {
       {onboardingPresence.present && (
         <Suspense fallback={null}>
           <OnboardingDialog
+            desktopActions={desktopApp && !phone}
             open={onboardingOpen}
             className={onboardingPresence.className}
             step={onboardingStep}

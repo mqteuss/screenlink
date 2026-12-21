@@ -164,6 +164,19 @@ try {
     assert.ok(await run(guest, 'sentOffers >= 2'), 'Guest produced a replacement offer without leaving');
   }
   console.log('Measured RTP received on both local renderers before reload');
+  host.setContentSize(920, 620);
+  await waitFor(() => run(host, 'innerWidth === 920 && !!document.querySelector(".chat-composer textarea:not(:disabled)")'), 'Narrow room composer');
+  assert(await run(host, `(() => {
+    const rect = selector => document.querySelector('.chat-composer' + selector).getBoundingClientRect();
+    const box = rect(''), emoji = rect(' .emoji-picker-anchor button'), text = rect(' textarea'), send = rect(' button[type=submit]');
+    return box.left <= emoji.left && emoji.right <= text.left && text.width > 0 &&
+      text.right <= send.left && send.right <= box.right && box.right <= innerWidth;
+  })()`), 'Room controls must fit in the composer with both panels open');
+  await run(host, 'document.querySelector(".chat-composer textarea").focus()');
+  await host.webContents.insertText('Teste local de envio no chat');
+  await waitFor(() => run(host, '!!document.querySelector(".chat-composer button[type=submit]:enabled")'), 'Send button ready');
+  await run(host, 'document.querySelector(".chat-composer button[type=submit]").click()');
+  await waitFor(() => run(guest, 'document.querySelector(".chat-log")?.innerText.includes("Teste local de envio no chat")'), 'Room chat delivered');
   // This kills the guest renderer's socket and peer but preserves the tab's resume credential.
   // It is a normal reload, not a mobile airplane, TURN, or connectivity benchmark.
   await guest.webContents.debugger.sendCommand('Page.reload', { scriptToEvaluateOnLoad: '(' + init.toString() + ')()' });

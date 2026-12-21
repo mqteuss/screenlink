@@ -83,6 +83,7 @@ async function run() {
     await wait("Boolean(document.activeElement?.closest('.onboarding-dialog'))", 'First-run dialog failed to focus');
     key('Right');
     await wait("document.querySelector('.onboarding-counter')?.textContent.trim().startsWith('02')", 'Tutorial did not advance through key');
+    assert(await evaluate("Boolean(document.querySelector('.preview-call-actions')) && !document.querySelector('.preview-fab-stack')"));
     key('Left');
     await wait("document.querySelector('.onboarding-counter')?.textContent.trim().startsWith('01')", 'Tutorial could not go back');
     key('Escape');
@@ -124,11 +125,31 @@ async function run() {
 
     // Synthetic app room UI only. The fixture disallows all WebSocket and media requests.
     await evaluate("document.querySelectorAll('.sl-home-nav-button')[1].click()");
-    await wait("Boolean(document.querySelector('.sl-fab-main'))", 'No call action');
-    await evaluate("document.querySelector('.sl-fab-main').click()");
-    await wait("[...document.querySelectorAll('.sl-fab-action')].some(b => b.textContent.includes('Nova chamada'))", 'No create button');
-    await evaluate("[...document.querySelectorAll('.sl-fab-action')].find(b => b.textContent.includes('Nova chamada')).click()");
+    await wait("Boolean(document.querySelector('.sl-desktop-call-actions .sl-join-call'))", 'Missing desktop join action');
+    await evaluate("document.querySelector('.sl-join-call').click()");
+    await wait("document.activeElement?.matches('.sl-join-modal input')", 'Join field did not receive focus');
+    key('Escape');
+    await wait("!document.querySelector('.sl-join-modal') && document.activeElement?.matches('.sl-join-call')", 'Join action did not regain focus');
+    await evaluate("document.querySelector('.sl-create-call').click()");
     await wait("Boolean(document.querySelector('.view-room .topbar-nav-btn[title=\"Participantes e convite\"]'))", 'Synthetic room did not show invite drawer');
+    await evaluate("document.querySelector('.topbar-sidebar-toggle.is-active')?.click()");
+    await wait("!document.querySelector('.sl-sidebar')", 'Conversation list did not close');
+    key('K', ['control']);
+    await wait("document.activeElement?.matches('.sl-sidebar input[type=search]')", 'Ctrl+K failed to open and focus search');
+    await evaluate("document.activeElement.blur()");
+    await evaluate("document.querySelector('.sl-sidebar-brand').click()");
+    assert(await evaluate("Boolean(document.querySelector('.view-room')) && !document.querySelector('.sl-create-call')"), 'Calls navigation should preserve the ongoing room');
+    for (const width of [920, 1150, 1440]) {
+      window.setContentSize(width, 620);
+      await wait(`innerWidth === ${width} && document.querySelector('.app-topbar').classList.contains('is-compact') === ${width < 1440}`, 'Bar did not adapt to sidebar');
+      const fits = await evaluate(`(() => {
+        const rect = selector => document.querySelector(selector).getBoundingClientRect();
+        return rect('.topbar-call-cluster').right <= rect('.topbar-nav').left &&
+          rect('.topbar-profile-btn').right <= innerWidth &&
+          rect('.topbar-brand').right <= rect('.topbar-call-cluster').left;
+      })()`);
+      assert(fits, 'Overlapping call controls at width ' + width);
+    }
     await evaluate("document.querySelector('.topbar-nav-btn[title=\"Participantes e convite\"]').click()");
     await wait("Boolean([...document.querySelectorAll('.invite-actions button')].find(b => b.textContent.includes('QR Code')))", 'No invite QR');
     await evaluate("const qrOpener = [...document.querySelectorAll('.invite-actions button')].find(b => b.textContent.includes('QR Code')); qrOpener.focus(); qrOpener.click()");

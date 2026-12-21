@@ -135,7 +135,7 @@ strong, b { font-weight: var(--font-weight-semibold); }
   padding: 0 14px;
   border-bottom: 1px solid var(--color-border-subtle);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
   gap: 12px;
   background: var(--color-surface-secondary);
@@ -1497,8 +1497,9 @@ strong, b { font-weight: var(--font-weight-semibold); }
   pointer-events: none;
   overflow: hidden;
 }
-.app-drawer > .app-drawer-header,
-.app-drawer > .app-drawer-content {
+/* While open, stretch to the actual panel even if its width changes mid-call. */
+.app-drawer.is-closed > .app-drawer-header,
+.app-drawer.is-closed > .app-drawer-content {
   min-width: var(--drawer-width);
 }
 
@@ -1645,6 +1646,7 @@ strong, b { font-weight: var(--font-weight-semibold); }
   min-height: 0;
   padding: 6px 12px 12px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) auto;
   overflow: visible;
 }
@@ -3786,19 +3788,30 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 /* --------------------------------------------------------------------------
    14. Medium PC Split-Screen (901px – 1120px): Compact In-Flow Drawer (No Stage Overlap)
    -------------------------------------------------------------------------- */
-@media (max-width: 1120px) {
-  .app-topbar {
-    padding: 0 10px;
-    gap: 8px;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-  }
-  .topbar-nav-label { display: none; }
-  .topbar-nav-btn { padding: 0 8px; gap: 5px; }
-  .topbar-profile-btn { max-width: 128px; }
+.app-topbar.is-compact {
+  padding: 0 10px;
+  gap: 8px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+.app-topbar.is-compact .topbar-nav-label { display: none; }
+.app-topbar.is-compact .topbar-nav-btn { padding: 0 8px; gap: 5px; }
+.app-topbar.is-compact .topbar-profile-btn { max-width: 128px; }
+@media (max-width: 1188px) {
+  .has-sidebar .topbar-profile-name { display: none; }
+  .has-sidebar .topbar-profile-btn { padding: 3px; }
+}
+@media (max-width: 1000px) {
+  .has-sidebar .topbar-brand strong { display: none; }
 }
 
 @media (max-width: 1120px) and (min-width: 901px) {
   .unified-room-app { --drawer-width: 312px; }
+}
+@media (min-width: 901px) and (max-width: 1010px) {
+  .sl-shell.view-room.has-sidebar.is-drawer-open {
+    --sl-sidebar-width: 238px;
+    --drawer-width: 274px;
+  }
 }
 
 @media (max-width: 1040px) {
@@ -4252,7 +4265,16 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
   height: 48px;
   flex-shrink: 0;
 }
-.view-room .chat-composer { background: var(--room-control-graphite); border-color: var(--room-control-outline); }
+.view-room .chat-composer {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  background: var(--room-control-graphite);
+  border-color: var(--room-control-outline);
+}
+.view-room .chat-composer.is-multiline { align-items: end; }
+.view-room .chat-composer textarea { min-width: 0; }
 .view-room .chat-composer:focus-within { border-color: #aaa; }
 .view-room .chat-log { overscroll-behavior: contain; }
 
