@@ -8,6 +8,16 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import app.screenlink.android.ui.components.GlassSheetHandle
+import app.screenlink.android.ui.theme.ScreenLinkColors as C
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
@@ -61,30 +71,37 @@ internal fun ChatPicker(
     onRoomSticker: ((String) -> Boolean)? = null
 ) {
     var stickers by remember { mutableStateOf(false) }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(.72f).padding(horizontal = 12.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                FilterChip(!stickers, { stickers = false }, { Text("Emojis") })
-                FilterChip(stickers, { stickers = true }, { Text("Figurinhas") })
-                TextButton(onClick = onDismiss) { Text("Fechar") }
-            }
-            if (stickers) StickerTab(owner, onSticker, onRoomSticker, onDismiss)
-            else EmojiTab(owner) { onEmoji(it); onDismiss() }
+    var searchOpen by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    val compact = LocalConfiguration.current.screenHeightDp < 520
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = C.SurfaceElevated, contentColor = C.TextPrimary, tonalElevation = 0.dp,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), dragHandle = { GlassSheetHandle() }) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(if (compact || searchOpen) .86f else .56f)) {
+            PickerToolbar(stickers, searchOpen, query, { query = it },
+                onSearch = { open -> searchOpen = open; if (!open) query = "" },
+                onTab = { next -> if (next != stickers) { stickers = next; query = ""; searchOpen = false } },
+                onDismiss = onDismiss)
+            if (stickers) Column(Modifier.padding(horizontal = 12.dp)) { StickerTab(owner, onSticker, onRoomSticker, onDismiss) }
+            else EmojiTab(owner, query, { query = ""; searchOpen = false }) { onEmoji(it); onDismiss() }
         }
     }
 }
 
 @Composable
-private fun EmojiTab(owner: String?, onPick: (String) -> Unit) {
+private fun ColumnScope.EmojiTab(owner: String?, query: String, onCategory: () -> Unit, onPick: (String) -> Unit) {
     val context = LocalContext.current.applicationContext
     val catalog by produceState(initialValue = cachedCatalog) {
         value = withContext(Dispatchers.IO) { loadCatalog(context) }
     }
-    val data = catalog ?: return CircularProgressIndicator()
+    val data = catalog ?: return Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(modifier = Modifier.size(26.dp), color = C.IconPrimary, strokeWidth = 2.dp)
+    }
     val prefs = remember { context.getSharedPreferences("recent-emoji", Context.MODE_PRIVATE) }
     val key = owner ?: "room"
     val recent = remember(key) { prefs.getString(key, "").orEmpty().split(' ').filter { it.isNotEmpty() } }
-    var query by remember { mutableStateOf("") }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
     var group by remember { mutableIntStateOf(0) }
     val term = normalize(query)
     val grid = rememberLazyGridState()
@@ -96,24 +113,24 @@ private fun EmojiTab(owner: String?, onPick: (String) -> Unit) {
         }
     }
     LaunchedEffect(group, term) { grid.scrollToItem(0) }
-    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
-        placeholder = { Text("Buscar emoji") })
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(groups.size + 1) { i ->
-            FilterChip(group == i - 1 && term.isEmpty(), { group = i - 1; query = "" },
-                { Text(if (i == 0) "Recentes" else groups[i - 1]) })
-        }
-    }
-    if (rows.isEmpty()) Text("Nenhum emoji encontrado.")
-    LazyVerticalGrid(GridCells.Adaptive(46.dp), state = grid) {
+    PickerHeading(if (term.isNotEmpty()) "Resultados da busca" else if (group < 0) "Recentes" else groups[group])
+    if (rows.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Text(if (group < 0 && term.isEmpty()) "Nenhum emoji recente." else "Nenhum emoji encontrado.",
+            color = C.TextSecondary, style = MaterialTheme.typography.bodyMedium)
+    } else LazyVerticalGrid(GridCells.Adaptive(48.dp), state = grid,
+        modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
         items(rows, key = { it.glyph }) { row ->
             Box(Modifier.height(48.dp).clickable(onClickLabel = row.title) {
                 prefs.edit().putString(key, (listOf(row.glyph) + recent).distinct().take(36).joinToString(" ")).apply()
                 onPick(row.glyph)
             }, contentAlignment = Alignment.Center) {
-                Text(row.glyph, fontFamily = data.font, fontSize = 26.sp, lineHeight = 36.sp, maxLines = 1)
+                Text(row.glyph, modifier = Modifier.clearAndSetSemantics { contentDescription = row.title }, fontFamily = data.font, fontSize = 26.sp, lineHeight = 36.sp, maxLines = 1)
             }
         }
+    }
+    HorizontalDivider(color = C.HairlineSubtle)
+    PickerCategories(groups, if (term.isEmpty()) group else null) {
+        group = it; keyboard?.hide(); focus.clearFocus(); onCategory()
     }
 }
 
@@ -152,7 +169,7 @@ private fun StickerTab(owner: String?, send: (suspend (Uri) -> Boolean)?, room: 
         }
     }
     if (error) Text("Não foi possível concluir. Tente novamente.", color = MaterialTheme.colorScheme.error)
-    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth(), color = C.IconPrimary, trackColor = C.ControlGraphite)
     val photo = source
     if (photo != null && directory != null) {
         val preview = remember(photo, shape) { makeSticker(photo, shape) }
@@ -161,10 +178,13 @@ private fun StickerTab(owner: String?, send: (suspend (Uri) -> Boolean)?, room: 
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(StickerShape.entries.size) { i ->
                     val option = StickerShape.entries[i]
-                    FilterChip(option == shape, { shape = option }, { Text(option.label) })
+                    FilterChip(option == shape, { shape = option }, { Text(option.label) },
+                        shape = CircleShape, colors = FilterChipDefaults.filterChipColors(
+                            containerColor = C.ControlDockSurface, labelColor = C.TextSecondary,
+                            selectedContainerColor = C.ControlGraphiteActive, selectedLabelColor = C.TextPrimary))
                 }
             }
-            Row {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { source = null }) { Text("Cancelar") }
                 Button(enabled = !busy, onClick = { perform {
                     val file = withContext(Dispatchers.IO) { saveSticker(directory, preview) }
@@ -175,8 +195,13 @@ private fun StickerTab(owner: String?, send: (suspend (Uri) -> Boolean)?, room: 
         }
         return
     }
-    if (directory != null && send != null) {
-        TextButton(enabled = !busy, onClick = { pick.launch("image/*") }) { Text("＋ Criar figurinha") }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Figurinhas", Modifier.weight(1f).padding(horizontal = 4.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.labelLarge, color = C.TextSecondary)
+        if (directory != null && send != null) {
+            TextButton(enabled = !busy, onClick = { pick.launch("image/*") },
+                colors = ButtonDefaults.textButtonColors(contentColor = C.TextPrimary)) { Text("＋ Criar figurinha") }
+        }
     }
     LazyVerticalGrid(GridCells.Adaptive(94.dp)) {
         if (send != null) items(mine, key = { it.name }) { file ->
@@ -187,8 +212,10 @@ private fun StickerTab(owner: String?, send: (suspend (Uri) -> Boolean)?, room: 
                 IconButton(onClick = { perform {
                     check(withContext(Dispatchers.IO) { file.delete() })
                     mine = mine - file
-                } }, modifier = Modifier.align(Alignment.TopEnd).size(36.dp)) {
-                    Icon(Icons.Rounded.Close, "Excluir figurinha", Modifier.size(18.dp))
+                } }, modifier = Modifier.align(Alignment.TopEnd).size(48.dp)) {
+                    Box(Modifier.size(28.dp).background(C.ControlVideoScrim, CircleShape), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.Close, "Excluir figurinha", Modifier.size(16.dp), tint = C.IconPrimary)
+                    }
                 }
             }
         }
