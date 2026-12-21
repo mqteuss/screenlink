@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import app.screenlink.android.model.ChatDelivery
 import app.screenlink.android.model.ChatMessage
 import app.screenlink.android.model.ConversationStorageSummary
+import app.screenlink.android.model.FriendEntry
 import app.screenlink.android.model.LocalConversation
 import app.screenlink.android.model.LocalStorageStats
 import app.screenlink.android.model.MediaAttachment
@@ -183,6 +184,39 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 now = now,
                 forceAvatar = forceAvatar
             )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+
+    /** Presence polling is not conversation activity. Refresh only changed friend metadata. */
+    fun syncFriendConversationMetadata(ownerAccountId: String, friends: List<FriendEntry>) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (!AccountScopePolicy.isAuthenticatedOwner(owner) || friends.isEmpty()) return
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            for (friend in friends) {
+                val profile = friend.profile
+                if (profile.id.isBlank()) continue
+                upsertConversationInternal(
+                    db = db,
+                    ownerAccountId = owner,
+                    id = AccountScopePolicy.scopedConversationId(owner, profile.id),
+                    meta = ConversationMeta(
+                        kind = "dm",
+                        peerUserId = profile.id,
+                        title = profile.displayName,
+                        handle = profile.username,
+                        avatar = profile.avatar
+                    ),
+                    now = now,
+                    skipUnchangedMetadata = true
+                )
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1380,7 +1414,8 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         id: String,
         meta: ConversationMeta,
         now: Long,
-        forceAvatar: Boolean = false
+        forceAvatar: Boolean = false,
+        skipUnchangedMetadata: Boolean = false
     ) {
         val incomingAvatar = meta.avatar.trim().ifBlank { "orbit" }
         val insertValues = ContentValues().apply {
@@ -1417,9 +1452,23 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 if (!shouldPreserveExistingAvatar) {
                     put("avatar", incomingAvatar)
                 }
-                put("updated_at", now)
+
             }
-            db.update("conversations", updateValues, "id = ? AND owner_account_id = ?", arrayOf(id, ownerAccountId))
+            val ownerWhere = "id = ? AND owner_account_id = ?"
+            val ownerArgs = arrayOf(id, ownerAccountId)
+            if (skipUnchangedMetadata) {
+                // Only the effective fields being written are compared. In particular,
+                // a preserved local avatar and a blank incoming handle are not changes.
+                val metadataColumns = updateValues.keySet().sorted()
+                val changed = metadataColumns.joinToString(" OR ") { "$it IS NOT ?" }
+                val metadataArgs = metadataColumns.map { requireNotNull(updateValues.getAsString(it)) }
+                updateValues.put("updated_at", now)
+                db.update("conversations", updateValues, "$ownerWhere AND ($changed)",
+                    ownerArgs + metadataArgs)
+            } else {
+                updateValues.put("updated_at", now)
+                db.update("conversations", updateValues, ownerWhere, ownerArgs)
+            }
         }
     }
 

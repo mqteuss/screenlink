@@ -3298,17 +3298,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val syncedConversations = withContext(Dispatchers.IO) {
-            for (friend in snap.friends) {
-                localDb.upsertConversation(
-                    ownerAccountId = ownerId,
-                    id = AccountScopePolicy.scopedConversationId(ownerId, friend.profile.id),
-                    kind = "dm",
-                    peerUserId = friend.profile.id,
-                    title = friend.profile.displayName,
-                    handle = friend.profile.username,
-                    avatar = friend.profile.avatar
-                )
-            }
+            localDb.syncFriendConversationMetadata(ownerId, snap.friends)
             localDb.listConversations(ownerId)
         }
         if (!isInviteAccountCurrent(ownerId, epoch)) return
