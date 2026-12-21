@@ -61,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -168,25 +169,14 @@ fun AvatarBadge(
     val isDataUrl = remember(avatarId) {
         avatarId.startsWith("data:image/", ignoreCase = true)
     }
-    val cachedBitmap = remember(avatarId, isDataUrl) {
-        if (isDataUrl) avatarBitmapCache.get(avatarId) else null
-    }
-    val decodedBitmap by produceState<ImageBitmap?>(initialValue = cachedBitmap, avatarId, isDataUrl) {
-        if (!isDataUrl) {
-            value = null
-            return@produceState
-        }
-        val hit = avatarBitmapCache.get(avatarId)
-        if (hit != null) {
-            value = hit
-            return@produceState
-        }
-        val decoded = withContext(Dispatchers.IO) { decodeAvatarDataUrl(avatarId) }
-        if (decoded != null) {
-            avatarBitmapCache.put(avatarId, decoded)
-        }
-        value = decoded
-    }
+    val activeBitmap = if (isDataUrl) key(avatarId) {
+        // Only a cache miss needs a coroutine. A recycled row starts with its own image.
+        remember { avatarBitmapCache.get(avatarId) } ?: produceState<ImageBitmap?>(null) {
+            val decoded = withContext(Dispatchers.IO) { decodeAvatarDataUrl(avatarId) }
+            if (decoded != null) avatarBitmapCache.put(avatarId, decoded)
+            value = decoded
+        }.value
+    } else null
     val preset = remember(avatarId, isDataUrl) {
         if (isDataUrl) AVATAR_PRESETS.first()
         else AVATAR_PRESETS.firstOrNull { it.id == avatarId } ?: AVATAR_PRESETS.first()
@@ -219,7 +209,6 @@ fun AvatarBadge(
                 .border(borderWidth, borderColor, CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            val activeBitmap = if (isDataUrl) (decodedBitmap ?: cachedBitmap) else null
             if (activeBitmap != null) {
                 Image(
                     bitmap = activeBitmap,

@@ -181,6 +181,7 @@ import app.screenlink.android.ui.components.glassMaterializeIn
 import app.screenlink.android.ui.components.glassMaterializeOut
 import app.screenlink.android.ui.motion.isCoroutineMotionReduced
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -226,8 +227,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Base64
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
@@ -376,7 +380,7 @@ private class AudioPlaybackState {
     }
 }
 
-private sealed interface ChatListItem {
+internal sealed interface ChatListItem {
     val key: String
     data class DateHeader(val label: String, override val key: String) : ChatListItem
     data class MessageRow(
@@ -742,7 +746,11 @@ fun DirectChatScreen(
         onSearchMessages("")
     }
 
-    val listState = rememberLazyListState()
+    val listItems = remember(messages) { buildChatListItems(messages) }
+    val headerOffset = if (hasOlderMessages) 1 else 0
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (listItems.lastIndex + headerOffset).coerceAtLeast(0)
+    )
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
     fun addPickedMedia(uris: List<Uri>) {
@@ -819,9 +827,6 @@ fun DirectChatScreen(
         }
     }
 
-    val listItems = remember(messages) {
-        buildChatListItems(messages)
-    }
     val latestRow = listItems.lastOrNull() as? ChatListItem.MessageRow
     val readViewportUncovered = handlesScreenBack && !hasNewerMessages && !searchOpen &&
         !menuExpanded && overlayTarget == null && lightboxItem == null && !profileDialogOpen &&
@@ -843,7 +848,6 @@ fun DirectChatScreen(
         onDispose { reportLatestVisible(null) }
     }
 
-    val headerOffset = if (hasOlderMessages) 1 else 0
     var pendingJumpMessageId by remember { mutableStateOf<String?>(null) }
     var pendingJumpToMatchIndex by remember { mutableIntStateOf(-1) }
     var pendingScrollToBottom by remember { mutableStateOf(false) }
@@ -1516,7 +1520,16 @@ fun DirectChatScreen(
                             }
                         }
 
-                        items(listItems, key = { it.key }) { item ->
+                        items(
+                            listItems,
+                            key = { it.key },
+                            contentType = { item ->
+                                when (item) {
+                                    is ChatListItem.DateHeader -> "date"
+                                    is ChatListItem.MessageRow -> if (item.message.system) "system" else "bubble"
+                                }
+                            }
+                        ) { item ->
                             when (item) {
                                 is ChatListItem.DateHeader -> {
                                     Box(
@@ -1563,7 +1576,7 @@ fun DirectChatScreen(
                                             highlighted = highlightedMessageId == msg.id,
                                             selfUserId = selfUserId,
                                             maxBubbleWidth = maxBubbleWidth,
-                                            timeText = timeFormatter.format(Date(msg.sentAt)),
+                                            timeText = remember(msg.sentAt) { timeFormatter.format(Date(msg.sentAt)) },
                                             transferProgress = progress,
                                             audioPlayer = audioPlayer,
                                             onLongClick = { bounds ->
@@ -2209,7 +2222,12 @@ private fun MessageBubbleRow(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var bubbleBounds by remember { mutableStateOf(Rect.Zero) }
+    // Resolve the current bounds only when the menu opens, even after a scroll.
+    val bubble = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val openMenu: () -> Unit = {
+        val coordinates = bubble[0]
+        if (coordinates != null && coordinates.isAttached) onLongClick(coordinates.boundsInRoot())
+    }
     val media = message.media
     val hasText = message.text.isNotBlank()
     val hasReply = message.replyTo != null
@@ -2247,9 +2265,7 @@ private fun MessageBubbleRow(
         Box(
             modifier = Modifier
                 .widthIn(max = maxBubbleWidth)
-                .onGloballyPositioned { coords ->
-                    bubbleBounds = coords.boundsInRoot()
-                }
+                .onPlaced { bubble[0] = it }
                 .clip(bubbleShape)
                 .then(
                     if (isPureVisualMedia) {
@@ -2260,7 +2276,7 @@ private fun MessageBubbleRow(
                 )
                 .combinedClickable(
                     onClick = {},
-                    onLongClick = { onLongClick(bubbleBounds) }
+                    onLongClick = openMenu
                 )
         ) {
             if (isPureVisualMedia) {
@@ -2272,7 +2288,7 @@ private fun MessageBubbleRow(
                         maxWidth = maxBubbleWidth,
                         onOpen = onOpenMedia,
                         onRequestMissing = { onRequestMissingMedia(media) },
-                        onLongClick = { onLongClick(bubbleBounds) }
+                        onLongClick = openMenu
                     )
                     // Floating translucent dark timestamp + delivery pill
                     Row(
@@ -2312,7 +2328,7 @@ private fun MessageBubbleRow(
                         transferProgress = transferProgress,
                         audioPlayer = audioPlayer,
                         onRequestMissing = { onRequestMissingMedia(media) },
-                        onLongClick = { onLongClick(bubbleBounds) }
+                        onLongClick = openMenu
                     )
                     Row(
                         modifier = Modifier.align(Alignment.End),
@@ -2343,7 +2359,7 @@ private fun MessageBubbleRow(
                             maxWidth = maxBubbleWidth,
                             onOpen = onOpenMedia,
                             onRequestMissing = { onRequestMissingMedia(media) },
-                            onLongClick = { onLongClick(bubbleBounds) }
+                            onLongClick = openMenu
                         )
                     }
 
@@ -2395,7 +2411,7 @@ private fun MessageBubbleRow(
                                 transferProgress = transferProgress,
                                 audioPlayer = audioPlayer,
                                 onRequestMissing = { onRequestMissingMedia(media) },
-                                onLongClick = { onLongClick(bubbleBounds) }
+                                onLongClick = openMenu
                             )
                         } else if (media != null && hasReply) {
                             Box(
@@ -2409,7 +2425,7 @@ private fun MessageBubbleRow(
                                     maxWidth = maxBubbleWidth - 24.dp,
                                     onOpen = onOpenMedia,
                                     onRequestMissing = { onRequestMissingMedia(media) },
-                                    onLongClick = { onLongClick(bubbleBounds) }
+                                    onLongClick = openMenu
                                 )
                             }
                         }
@@ -3713,25 +3729,33 @@ private fun DmLinkedText(text: String) {
     )
 }
 
-private fun buildChatListItems(messages: List<ChatMessage>): List<ChatListItem> {
+internal fun buildChatListItems(messages: List<ChatMessage>): List<ChatListItem> {
     if (messages.isEmpty()) return emptyList()
     val result = ArrayList<ChatListItem>(messages.size + 4)
-    val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
-    val dayKeys = messages.map { dayFmt.format(Date(it.sentAt)) }
-    var lastDayKey: String? = null
+    val zone = ZoneId.systemDefault()
+    val today = LocalDate.now(zone)
+    // Use local midnights instead of assuming each day lasts exactly 24 hours.
+    var startOfDay = Instant.EPOCH
+    var nextDay = Instant.EPOCH
+    var sent = Instant.ofEpochMilli(messages.first().sentAt)
+    var samePrev = false
     for (i in messages.indices) {
         val msg = messages[i]
-        val dayKey = dayKeys[i]
-        if (dayKey != lastDayKey) {
-            lastDayKey = dayKey
-            result.add(ChatListItem.DateHeader(label = formatDateHeader(msg.sentAt), key = "hdr-$dayKey"))
+        if (sent < startOfDay || sent >= nextDay) {
+            val day = sent.atZone(zone).toLocalDate()
+            startOfDay = day.atStartOfDay(zone).toInstant()
+            nextDay = day.plusDays(1).atStartOfDay(zone).toInstant()
+            val label = when (day) {
+                today -> "Hoje"
+                today.minusDays(1) -> "Ontem"
+                else -> day.format(chatDayFormatter).replace(".", "")
+            }
+            result.add(ChatListItem.DateHeader(label = label, key = "hdr-$day"))
         }
-        val prev = messages.getOrNull(i - 1)
         val next = messages.getOrNull(i + 1)
-        val samePrev = prev != null && !msg.system && !prev.system &&
-            dayKeys[i - 1] == dayKey && prev.senderId == msg.senderId
+        val nextSent = next?.let { Instant.ofEpochMilli(it.sentAt) }
         val sameNext = next != null && !msg.system && !next.system &&
-            dayKeys[i + 1] == dayKey && next.senderId == msg.senderId
+            nextSent != null && nextSent >= startOfDay && nextSent < nextDay && next.senderId == msg.senderId
         result.add(
             ChatListItem.MessageRow(
                 message = msg,
@@ -3740,26 +3764,13 @@ private fun buildChatListItems(messages: List<ChatMessage>): List<ChatListItem> 
                 key = msg.id
             )
         )
+        samePrev = sameNext
+        sent = nextSent ?: break
     }
     return result
 }
 
-private fun formatDateHeader(timestampMs: Long): String {
-    val msgCal = Calendar.getInstance().apply { timeInMillis = timestampMs }
-    val nowCal = Calendar.getInstance()
-    if (msgCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
-        msgCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
-    ) {
-        return "Hoje"
-    }
-    nowCal.add(Calendar.DAY_OF_YEAR, -1)
-    if (msgCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
-        msgCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
-    ) {
-        return "Ontem"
-    }
-    return SimpleDateFormat("d MMM", Locale.forLanguageTag("pt-BR")).format(Date(timestampMs)).replace(".", "")
-}
+private val chatDayFormatter = DateTimeFormatter.ofPattern("d MMM", Locale.forLanguageTag("pt-BR"))
 
 private fun formatDurationMs(durationMs: Long): String {
     val totalSec = (durationMs / 1000L).coerceAtLeast(0L)

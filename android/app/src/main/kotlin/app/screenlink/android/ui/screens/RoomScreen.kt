@@ -2087,7 +2087,7 @@ internal fun ChatBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by rememberSaveable { mutableStateOf("") }
     val compactHeight = LocalConfiguration.current.screenHeightDp in 1..420
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = messages.lastIndex.coerceAtLeast(0))
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val reduceMotion = rememberReducedMotionEnabled()
     var previouslyObservedTail by rememberSaveable(roomCode) { mutableStateOf<String?>(null) }
@@ -2173,7 +2173,7 @@ internal fun ChatBottomSheet(
                     contentPadding = PaddingValues(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(messages, key = { it.id }) { msg ->
+                    items(messages, key = { it.id }, contentType = { it.system }) { msg ->
                         if (msg.system) {
                             Text(
                                 text = msg.text,
@@ -2214,7 +2214,7 @@ internal fun ChatBottomSheet(
                                         modifier = Modifier.align(Alignment.End)
                                     ) {
                                         Text(
-                                            text = timeFormatter.format(Date(msg.sentAt)),
+                                            text = remember(msg.sentAt) { timeFormatter.format(Date(msg.sentAt)) },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = ScreenLinkColors.TextTertiary
                                         )

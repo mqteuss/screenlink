@@ -24,6 +24,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -107,6 +108,16 @@ class DirectChatMessageFadeTest {
     private fun messageList() = ui.onNode(
         SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex)
     )
+
+    @Test
+    fun longPressAfterScrollOpensMessageActions() {
+        render(height = 520.dp)
+        messageList().performScrollToIndex(12)
+        ui.onNodeWithText("Mensagem de exemplo 13", useUnmergedTree = true)
+            .assertIsDisplayed().performTouchInput { longClick() }
+        ui.onNodeWithText("Responder").assertIsDisplayed()
+        ui.onNodeWithText("Copiar").assertIsDisplayed()
+    }
 
     @Test
     fun lastMessageRestsAboveFade() {

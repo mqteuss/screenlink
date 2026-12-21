@@ -53,7 +53,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -175,13 +174,13 @@ import app.screenlink.android.ui.motion.glassPressedArtwork
 import app.screenlink.android.ui.motion.LocalScreenBackEnabled
 import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
-import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.util.Calendar
-import java.util.Date
-import java.util.Locale
 import kotlin.math.roundToInt
 
 private data class ChatInboxItem(
@@ -761,14 +760,14 @@ private fun buildHomeInbox(
 }
 
 private fun filterHomeInbox(items: List<ChatInboxItem>, query: String): List<ChatInboxItem> {
-    val q = query.trim().lowercase()
+    val q = query.trim()
     if (q.isEmpty()) return items
     val handleQuery = q.removePrefix("@")
     return traceHome("ScreenLink.Home.FilterInbox") {
         items.filter {
-            it.displayName.lowercase().contains(q) ||
-                (handleQuery.isNotEmpty() && it.handle.removePrefix("@").lowercase().contains(handleQuery)) ||
-                it.lastMessageText.lowercase().contains(q)
+            it.displayName.contains(q, ignoreCase = true) ||
+                (handleQuery.isNotEmpty() && it.handle.removePrefix("@").contains(handleQuery, ignoreCase = true)) ||
+                it.lastMessageText.contains(q, ignoreCase = true)
         }
     }
 }
@@ -1100,7 +1099,8 @@ private fun ChatsTabContent(
                     if (requestsExpanded) {
                         items(
                             items = incomingRequests,
-                            key = { "req_${it.friendshipId}" }
+                            key = { "req_${it.friendshipId}" },
+                            contentType = { "request" }
                         ) { req ->
                             val isLastRequest = req.friendshipId == incomingRequests.last().friendshipId
                             val rowShape = if (isLastRequest) {
@@ -1194,7 +1194,7 @@ private fun ChatsTabContent(
                         }
                     }
                 } else {
-                    itemsIndexed(filteredItems.orEmpty(), key = { _, item -> item.conversationId }) { _, item ->
+                    items(filteredItems.orEmpty(), key = { it.conversationId }, contentType = { "conversation" }) { item ->
                         ChatInboxRow(
                             item = item,
                             peerActivity = peerActivities[item.peerUserId],
@@ -1493,7 +1493,7 @@ private fun CallsTabContent(
                     )
                 }
             } else {
-                items(friendsState.friends, key = { "friend_${it.friendshipId}" }) { friend ->
+                items(friendsState.friends, key = { "friend_${it.friendshipId}" }, contentType = { "friend" }) { friend ->
                     val inviteStatus = friendsState.roomInviteSendStatus[friend.profile.id]
                     val inviteBusy = inviteStatus == RoomInviteSendStatus.SENDING || inviteStatus == RoomInviteSendStatus.SENT
                     val primaryCta = friend.online && !inviteBusy
@@ -2289,21 +2289,18 @@ private fun AddFriendAndAccountSheet(
     }
 }
 
+private val inboxTimeFormat = DateTimeFormatter.ofPattern("HH:mm")
+private val inboxDateFormat = DateTimeFormatter.ofPattern("dd/MM")
+
 private fun formatConversationTime(timestampMs: Long): String {
-    val msgCal = Calendar.getInstance().apply { timeInMillis = timestampMs }
-    val nowCal = Calendar.getInstance()
-    val sameDay = msgCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
-        msgCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
-    if (sameDay) {
-        return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+    val zone = ZoneId.systemDefault()
+    val sent = Instant.ofEpochMilli(timestampMs).atZone(zone)
+    val today = LocalDate.now(zone)
+    return when (sent.toLocalDate()) {
+        today -> sent.format(inboxTimeFormat)
+        today.minusDays(1) -> "Ontem"
+        else -> sent.format(inboxDateFormat)
     }
-    nowCal.add(Calendar.DAY_OF_YEAR, -1)
-    val yesterday = msgCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
-        msgCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
-    if (yesterday) {
-        return "Ontem"
-    }
-    return SimpleDateFormat("dd/MM", Locale.getDefault()).format(Date(timestampMs))
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)

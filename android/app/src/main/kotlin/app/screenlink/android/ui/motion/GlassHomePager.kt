@@ -8,7 +8,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.State
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -27,9 +26,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.unit.LayoutDirection
 import app.screenlink.android.model.HomeTab
-import kotlin.math.abs
 
-/** A continuous joint between two independent pages. Only the selected tree remains at rest. */
+/** Keep both lazy viewports mounted so a tap only moves the layers and transfers input. */
 @Composable
 internal fun GlassHomePager(
     selected: HomeTab,
@@ -37,14 +35,9 @@ internal fun GlassHomePager(
     modifier: Modifier = Modifier,
     content: @Composable (HomeTab) -> Unit
 ) {
-    val target = if (selected == HomeTab.CHATS) 0f else 1f
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1f else -1f
-    val traveling by remember(target, progress) {
-        derivedStateOf { abs(progress.value - target) > 0.001f }
-    }
     Box(modifier.clipToBounds()) {
         for (page in HomeTab.entries) {
-            if (!traveling && page != selected) continue
             key(page) {
                 val selectedPage = page == selected
                 val acceptsInput = rememberUpdatedState(selectedPage)
