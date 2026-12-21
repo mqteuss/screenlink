@@ -17,7 +17,11 @@ const css=files.find(f=>f.fileName.endsWith('.css')).fileName;
 const server=createServer((req,res)=>{
   const route=new URL(req.url,'http://127.0.0.1').pathname.slice(1);
   const asset=files.find(f=>f.fileName===route);
-  res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data: blob:; media-src blob:; connect-src 'none'");
+  res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:; font-src 'self'; connect-src 'self'");
+  if (/^chat\/(emoji\.tsv|stickers\.txt|cat-\d+\.webp|NotoColorEmoji\.ttf)$/.test(route)) {
+    readFile(path.join(root,'public',route)).then(data=>res.end(data),()=>res.writeHead(404).end());
+    return;
+  }
   if(!route){res.setHeader('Content-Type','text/html');res.end('<!doctype html><meta charset="UTF-8"><link rel="stylesheet" href="/'+css+'"><main id="root"></main><script type="module" src="/'+js+'"></script>');}
   else if(asset){res.setHeader('Content-Type',asset.fileName.endsWith('.css')?'text/css':'text/javascript');res.end(asset.code??asset.source);}
   else res.writeHead(404).end();

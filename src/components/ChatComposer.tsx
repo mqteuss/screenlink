@@ -68,8 +68,9 @@ export const ChatComposer = memo(forwardRef<ChatComposerHandle, ChatComposerProp
         const end = input?.selectionEnd ?? current.length;
         const safeStart = Math.min(start, current.length);
         const safeEnd = Math.min(end, current.length);
-        caretTarget = safeStart + emoji.length;
-        return `${current.slice(0, safeStart)}${emoji}${current.slice(safeEnd)}`.slice(0, 1_000);
+        const next = `${current.slice(0, safeStart)}${emoji}${current.slice(safeEnd)}`;
+        caretTarget = next.length > 1_000 ? safeStart : safeStart + emoji.length;
+        return next.length > 1_000 ? current : next;
       });
       window.requestAnimationFrame(() => {
         const target = inputRef.current;

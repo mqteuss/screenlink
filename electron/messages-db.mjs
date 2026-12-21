@@ -3,7 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const ALLOWED_KINDS = new Set(['dm', 'room']);
-const ALLOWED_DELIVERIES = new Set(['pending', 'sent', 'delivered', 'failed']);
+const ALLOWED_DELIVERIES = new Set(['pending', 'sent', 'delivered', 'read', 'failed']);
 const ALLOWED_MEDIA_KINDS = new Set(['image', 'video', 'audio']);
 const QUERY_MEDIA_KINDS = new Set(['image', 'photo', 'video', 'audio']);
 const URL_TEXT_PATTERN = /https?:\/\/[^\s<>"')]+/i;
@@ -311,12 +311,12 @@ function toBuffer(bytes) {
   throw new Error('Conteúdo de mídia inválido.');
 }
 
-function previewTextForMessage(text, mediaKind) {
+function previewTextForMessage(text, mediaKind, mediaName) {
   const cleaned = sanitizePreviewText(text);
   if (cleaned) return cleaned;
   if (mediaKind === 'video') return '🎬 Vídeo';
   if (mediaKind === 'audio') return '🎤 Áudio';
-  if (mediaKind === 'image') return '📷 Foto';
+  if (mediaKind === 'image') return mediaName === 'screenlink-sticker.webp' ? 'Figurinha' : '📷 Foto';
   return '';
 }
 
@@ -656,7 +656,7 @@ export function createMessagesDb(dbPath) {
   `);
 
   const stmtGetLatestMessage = database.prepare(`
-    SELECT text, sent_at, media_kind
+    SELECT text, sent_at, media_kind, media_name
     FROM messages
     WHERE conversation_id = ?
     ORDER BY sent_at DESC, rowid DESC
@@ -689,7 +689,7 @@ export function createMessagesDb(dbPath) {
   const stmtUpdateDelivery = database.prepare(`
     UPDATE messages
     SET delivery = ?
-    WHERE id = ?
+    WHERE id = ? AND (delivery IS NULL OR delivery != 'read')
   `);
 
   const stmtUpdateReactions = database.prepare(`
@@ -706,7 +706,14 @@ export function createMessagesDb(dbPath) {
   const stmtMarkRead = database.prepare(`
     UPDATE conversations
     SET unread_count = 0
-    WHERE id = ?
+    WHERE id = ? AND (? IS NULL OR ? = (
+      SELECT id FROM messages WHERE conversation_id = conversations.id
+      ORDER BY sent_at DESC, id DESC LIMIT 1
+    ))
+  `);
+  const stmtReadReceipt = database.prepare(`
+    UPDATE messages SET delivery = 'read'
+    WHERE conversation_id = ? AND sender_id = ? AND id = ?
   `);
 
   const stmtDeleteConversationMessages = database.prepare(`
@@ -1020,7 +1027,7 @@ export function createMessagesDb(dbPath) {
         throw new Error('Mensagem vazia não pode ser salva.');
       }
 
-      const preview = previewTextForMessage(text, media?.kind ?? null);
+      const preview = previewTextForMessage(text, media?.kind ?? null, media?.name);
       const incrementUnread = Boolean(options?.incrementUnread);
       const conversationMeta = options?.conversationMeta && typeof options.conversationMeta === 'object'
         ? options.conversationMeta
@@ -1248,7 +1255,7 @@ export function createMessagesDb(dbPath) {
         if (conversation) {
           const latest = stmtGetLatestMessage.get(conversationId);
           const nextLastText = latest
-            ? previewTextForMessage(latest.text, latest.media_kind)
+            ? previewTextForMessage(latest.text, latest.media_kind, latest.media_name)
             : '';
           const nextLastAt = latest ? Number(latest.sent_at || 0) : 0;
           const nextUpdatedAt = Math.max(Number(conversation.updated_at || 0), Date.now());
@@ -1283,10 +1290,17 @@ export function createMessagesDb(dbPath) {
       const result = stmtUpdateDelivery.run(nextDelivery, id);
       return Number(result.changes) > 0;
     },
-    markRead(conversationId) {
+    readReceipt(conversationId, ownerId, ids) {
+      if (!sanitizeId(ownerId) || !sanitizeId(conversationId) || !Array.isArray(ids) || ids.length > 64) return false;
+      return withTransaction(() => {
+        for (const id of ids) stmtReadReceipt.run(conversationId, ownerId, sanitizeId(id));
+        return true;
+      });
+    },
+    markRead(conversationId, latestId = null) {
       const id = sanitizeId(conversationId);
       if (!id) return false;
-      const result = stmtMarkRead.run(id);
+      const result = stmtMarkRead.run(id, latestId, latestId);
       return Number(result.changes) > 0;
     },
     clearConversation(conversationId) {
@@ -1480,6 +1494,7 @@ const IPC_CHANNELS = Object.freeze({
   deleteMessage: 'screenlink:messages:delete-message',
   updateDelivery: 'screenlink:messages:update-delivery',
   markRead: 'screenlink:messages:mark-read',
+  readReceipt: 'screenlink:messages:read-receipt',
   clearConversation: 'screenlink:messages:clear-conversation',
   getStorageStats: 'screenlink:messages:get-storage-stats',
   clearConversationMedia: 'screenlink:messages:clear-conversation-media',
@@ -1581,9 +1596,13 @@ export function registerMessagesDbIpc({
     return ensureDb().updateDelivery(messageId, delivery);
   });
 
-  ipcMain.handle(IPC_CHANNELS.markRead, (event, conversationId) => {
+  ipcMain.handle(IPC_CHANNELS.readReceipt, (event, conversationId, ownerId, ids) => {
+    if (!isTrustedSender(event)) return false;
+    return ensureDb().readReceipt(conversationId, ownerId, ids);
+  });
+  ipcMain.handle(IPC_CHANNELS.markRead, (event, conversationId, latestId) => {
     assertTrusted(event);
-    return ensureDb().markRead(conversationId);
+    return ensureDb().markRead(conversationId, latestId);
   });
 
   ipcMain.handle(IPC_CHANNELS.clearConversation, (event, conversationId) => {

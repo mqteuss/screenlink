@@ -100,6 +100,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.EmojiEmotions
+import app.screenlink.android.data.STICKER_NAME
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
@@ -222,6 +224,7 @@ import app.screenlink.android.viewmodel.DirectComposerDraft
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -450,7 +453,8 @@ fun DirectChatScreen(
     initialDraft: DirectComposerDraft? = null,
     draftUpdates: StateFlow<DirectComposerDraft>? = null,
     onDraftChanged: ((DirectComposerDraft) -> Unit)? = null,
-    onLatestVisibleMessageChanged: (String?) -> Unit = {}
+    onLatestVisibleMessageChanged: (String?) -> Unit = {},
+    onMessagesRead: suspend (List<String>) -> Boolean = { false }
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -827,22 +831,67 @@ fun DirectChatScreen(
         }
     }
 
-    val latestRow = listItems.lastOrNull() as? ChatListItem.MessageRow
-    val readViewportUncovered = handlesScreenBack && !hasNewerMessages && !searchOpen &&
+    var emojiOpen by remember { mutableStateOf(false) }
+    if (emojiOpen) ChatPicker(
+        owner = selfUserId,
+        onDismiss = { emojiOpen = false },
+        onEmoji = {
+            if (draft.length + it.length <= 1_000) {
+                draftEditedInThisVisit = true
+                draft += it
+                publishComposerDraft(textEdited = true)
+            }
+        },
+        onSticker = { uri ->
+            val batch = onSendMediaBatch
+            if (batch != null) batch(listOf(uri), "", null) {} == 1
+            else onSendMedia(uri, "", null)
+        }
+    )
+    val latestRow = listItems.lastOrNull { it is ChatListItem.MessageRow && !it.message.system } as? ChatListItem.MessageRow
+    val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val readViewportUncovered = windowFocused && !emojiOpen && handlesScreenBack && !hasNewerMessages && !searchOpen &&
         !menuExpanded && overlayTarget == null && lightboxItem == null && !profileDialogOpen &&
         !galleryOpen && !confirmClearMediaOpen && !confirmClearOpen
     val reportLatestVisible by rememberUpdatedState(onLatestVisibleMessageChanged)
+    val reportRead by rememberUpdatedState(onMessagesRead)
+    val reported = remember(selfUserId, peerOnline) { mutableSetOf<String>() }
+    LaunchedEffect(listState, readViewportUncovered, listItems, reported, peerOnline) {
+        if (!readViewportUncovered) return@LaunchedEffect
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            layout.visibleItemsInfo.mapNotNull { item ->
+                val row = listItems.getOrNull(item.index - headerOffset) as? ChatListItem.MessageRow
+                    ?: return@mapNotNull null
+                val visible = minOf(item.offset + item.size, layout.viewportEndOffset) - maxOf(item.offset, layout.viewportStartOffset)
+                row.message.id.takeIf {
+                    item.key == row.key && !row.message.system && row.message.senderId != selfUserId &&
+                        visible > 0 && visible >= minOf(item.size, layout.viewportEndOffset - layout.viewportStartOffset) * .6f
+                }
+            }
+        }.collectLatest { visible ->
+            val ids = visible.filterNot(reported::contains)
+            if (ids.isEmpty()) return@collectLatest
+            delay(280)
+            if (reportRead(ids)) reported.addAll(ids)
+        }
+    }
     LaunchedEffect(listState, latestRow?.key, readViewportUncovered) {
         snapshotFlow {
             val row = latestRow ?: return@snapshotFlow null
             val viewport = listState.layoutInfo
             row.message.id.takeIf {
                 readViewportUncovered && viewport.visibleItemsInfo.any { item ->
-                    item.key == row.key && item.offset < viewport.viewportEndOffset &&
-                        item.offset + item.size > viewport.viewportStartOffset
+                    val visible = minOf(item.offset + item.size, viewport.viewportEndOffset) -
+                        maxOf(item.offset, viewport.viewportStartOffset)
+                    item.key == row.key && visible > 0 &&
+                        visible >= minOf(item.size, viewport.viewportEndOffset - viewport.viewportStartOffset) * .6f
                 }
             }
-        }.collect { reportLatestVisible(it) }
+        }.collectLatest {
+            if (it != null) delay(280)
+            reportLatestVisible(it)
+        }
     }
     DisposableEffect(Unit) {
         onDispose { reportLatestVisible(null) }
@@ -1877,7 +1926,7 @@ fun DirectChatScreen(
                             IconButton(
                                 onClick = ::openMediaPicker,
                                 enabled = canAddMedia,
-                                modifier = Modifier.size(48.dp).testTag("dm-media-add")
+                                modifier = Modifier.width(40.dp).height(48.dp).testTag("dm-media-add")
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.AddPhotoAlternate,
@@ -1888,6 +1937,14 @@ fun DirectChatScreen(
                                 )
                             }
 
+                            IconButton(
+                                onClick = { emojiOpen = true },
+                                enabled = !sendingDraft && !sendingVoice,
+                                modifier = Modifier.width(40.dp).height(48.dp).testTag("dm-emoji")
+                            ) {
+                                Icon(Icons.Rounded.EmojiEmotions, "Emojis e figurinhas",
+                                    tint = ScreenLinkColors.IconSecondary, modifier = Modifier.size(22.dp))
+                            }
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
@@ -2071,7 +2128,7 @@ fun DirectChatScreen(
                         when (target.message.media?.kind) {
                             MediaKind.VIDEO -> "🎬 Vídeo"
                             MediaKind.AUDIO -> "🎤 Áudio"
-                            MediaKind.IMAGE -> "📷 Foto"
+                            MediaKind.IMAGE -> if (target.message.media?.name == STICKER_NAME) "Figurinha" else "📷 Foto"
                             null -> ""
                         }
                     }
@@ -2266,7 +2323,7 @@ private fun MessageBubbleRow(
             modifier = Modifier
                 .widthIn(max = maxBubbleWidth)
                 .onPlaced { bubble[0] = it }
-                .clip(bubbleShape)
+                .then(if (isPureVisualMedia && media?.name == STICKER_NAME) Modifier else Modifier.clip(bubbleShape))
                 .then(
                     if (isPureVisualMedia) {
                         Modifier
@@ -2955,11 +3012,12 @@ private fun BorderlessMediaContent(
 
     Box(
         modifier = Modifier
-            .widthIn(min = 180.dp, max = maxWidth)
+            .then(if (media.name == STICKER_NAME) Modifier.width(minOf(164.dp, maxWidth)).padding(bottom = 24.dp)
+                else Modifier.widthIn(min = 180.dp, max = maxWidth))
             .fillMaxWidth()
             .aspectRatio(ratio)
             .onGloballyPositioned { tile[0] = it }
-            .background(ScreenLinkColors.SurfaceSecondary)
+            .background(if (media.name == STICKER_NAME) Color.Transparent else ScreenLinkColors.SurfaceSecondary)
             .combinedClickable(
                 onClick = {
                     if (localFile != null && !isMissing) {
@@ -2980,7 +3038,11 @@ private fun BorderlessMediaContent(
             }
             Image(
                 bitmap = img,
-                contentDescription = if (media.kind == MediaKind.VIDEO) "Vídeo" else "Foto",
+                contentDescription = when {
+                    media.name == STICKER_NAME -> "Figurinha"
+                    media.kind == MediaKind.VIDEO -> "Vídeo"
+                    else -> "Foto"
+                },
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
@@ -3126,12 +3188,17 @@ private fun DeliveryTickIcon(delivery: ChatDelivery, overMedia: Boolean) {
         ChatDelivery.PENDING,
         ChatDelivery.RECOVERING -> Icons.Rounded.Schedule to if (overMedia) Color.White.copy(alpha = 0.85f) else ScreenLinkColors.TextTertiary
         ChatDelivery.SENT -> Icons.Rounded.Check to if (overMedia) Color.White.copy(alpha = 0.9f) else ScreenLinkColors.TextTertiary
-        ChatDelivery.DELIVERED -> Icons.Rounded.DoneAll to if (overMedia) Color(0xFF8EE6ED) else ScreenLinkColors.PrimarySolid
+        ChatDelivery.DELIVERED -> Icons.Rounded.DoneAll to if (overMedia) Color.White else ScreenLinkColors.TextTertiary
+        ChatDelivery.READ -> Icons.Rounded.DoneAll to Color(0xFF62D5FF)
         ChatDelivery.FAILED -> Icons.Rounded.ErrorOutline to ScreenLinkColors.AccentRed
     }
     Icon(
         imageVector = icon,
-        contentDescription = null,
+        contentDescription = when (delivery) {
+            ChatDelivery.READ -> "Lida"
+            ChatDelivery.DELIVERED -> "Entregue"
+            else -> null
+        },
         tint = tint,
         modifier = Modifier.size(13.dp)
     )

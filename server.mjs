@@ -37,6 +37,8 @@ const MIME_TYPES = new Map([
   ['.jpg', 'image/jpeg'],
   ['.jpeg', 'image/jpeg'],
   ['.webp', 'image/webp'],
+  ['.tsv', 'text/tab-separated-values; charset=utf-8'],
+  ['.ttf', 'font/ttf'],
   ['.ico', 'image/x-icon'],
   ['.wasm', 'application/wasm'],
   ['.woff2', 'font/woff2']

@@ -20,6 +20,7 @@ enum class ChatDelivery {
     RECOVERING,
     SENT,
     DELIVERED,
+    READ,
     FAILED
 }
 

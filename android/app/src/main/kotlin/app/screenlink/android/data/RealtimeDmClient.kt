@@ -10,6 +10,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -71,7 +72,8 @@ data class IncomingDirectMessage(
 data class DirectMessageAck(
     val messageId: String,
     val senderId: String,
-    val recipientId: String
+    val recipientId: String,
+    val readIds: List<String> = emptyList()
 )
 
 data class DirectMediaChunk(
@@ -201,7 +203,8 @@ class RealtimeDmClient(
         recipientId: String,
         messageId: String,
         senderId: String,
-        accessToken: String?
+        accessToken: String?,
+        readIds: List<String> = emptyList()
     ): Boolean = withContext(Dispatchers.IO) {
         if (recipientId.isBlank() || messageId.isBlank() || accessToken.isNullOrBlank()) return@withContext false
         val topic = inboxTopic(recipientId)
@@ -209,6 +212,7 @@ class RealtimeDmClient(
             put("messageId", messageId)
             put("senderId", senderId)
             put("recipientId", recipientId)
+            if (readIds.isNotEmpty()) put("readIds", JsonArray(readIds.take(64).map { JsonPrimitive(it) }))
         }
         sendBroadcastEvent(topic = topic, event = EVENT_DM_ACK, payload = payload, accessToken = accessToken)
     }
@@ -656,7 +660,10 @@ class RealtimeDmClient(
                         DirectMessageAck(
                             messageId = messageId,
                             senderId = senderId,
-                            recipientId = recipientId
+                            recipientId = recipientId,
+                            readIds = (data["readIds"] as? JsonArray)?.take(64)?.mapNotNull {
+                                (it as? JsonPrimitive)?.contentOrNull?.takeIf { id -> id.length in 1..128 }
+                            }.orEmpty()
                         )
                     )
                 }

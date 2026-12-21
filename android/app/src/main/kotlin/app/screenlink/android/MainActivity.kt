@@ -339,6 +339,7 @@ class MainActivity : ComponentActivity() {
                                             onLatestVisibleMessageChanged = { id ->
                                                 viewModel.reportDirectReadViewport(currentAccountKey, activeConvId, id)
                                             },
+                                            onMessagesRead = { ids -> viewModel.reportVisibleMessages(currentAccountKey, peerId, ids) },
                                             onToggleMute = { viewModel.toggleMuteConversation(activeConvId) },
                                             onClearMedia = { viewModel.clearConversationMedia(activeConvId) },
                                             onClearConversation = { viewModel.clearDirectConversation(activeConvId) }

@@ -1,99 +1,22 @@
-import { memo, useMemo, useState, type HTMLAttributes, type RefObject } from 'react';
-import { Icon } from './Icons';
+import { memo, useEffect, useMemo, useRef, useState, type HTMLAttributes, type RefObject } from 'react';
+import { drawSticker, stickerLibrary, stickerName, type SavedSticker } from '../chatStickers';
 import './EmojiPicker.css';
 
-type ChatEmojiCategory = 'recent' | 'faces' | 'gestures' | 'hearts' | 'activity' | 'objects';
-type ChatEmoji = { value: string; label: string };
-type ChatEmojiGroup = { id: Exclude<ChatEmojiCategory, 'recent'>; label: string; icon: string; emojis: ChatEmoji[] };
-
-const CHAT_RECENT_EMOJIS_KEY = 'screenlink-chat-recent-emojis-v1';
-
-const CHAT_EMOJI_GROUPS: ChatEmojiGroup[] = [
-  {
-    id: 'faces', label: 'Rostos', icon: '😀', emojis: [
-      { value: '😀', label: 'feliz sorriso alegria' }, { value: '😂', label: 'rindo lágrimas engraçado' },
-      { value: '🥹', label: 'emocionado segurando lágrimas' }, { value: '😍', label: 'apaixonado coração olhos' },
-      { value: '🥰', label: 'amor carinho corações' }, { value: '😎', label: 'legal óculos sol' },
-      { value: '🤔', label: 'pensando dúvida' }, { value: '😅', label: 'suor alívio nervoso' },
-      { value: '😭', label: 'chorando triste lágrimas' }, { value: '😡', label: 'bravo raiva' },
-      { value: '🥳', label: 'festa comemoração' }, { value: '🤯', label: 'surpreso cabeça explodindo' },
-      { value: '😴', label: 'sono dormindo' }, { value: '🫠', label: 'derretendo calor' },
-      { value: '🙄', label: 'revirando olhos' }, { value: '🤭', label: 'riso mão boca' }
-    ]
-  },
-  {
-    id: 'gestures', label: 'Gestos', icon: '👋', emojis: [
-      { value: '👋', label: 'oi tchau aceno' }, { value: '👍', label: 'positivo gostei sim' },
-      { value: '👎', label: 'negativo não gostei' }, { value: '👏', label: 'palmas parabéns' },
-      { value: '🙌', label: 'comemoração mãos' }, { value: '🙏', label: 'obrigado por favor oração' },
-      { value: '🤝', label: 'acordo aperto mãos' }, { value: '👌', label: 'ok perfeito' },
-      { value: '✌️', label: 'paz vitória' }, { value: '🤞', label: 'sorte dedos cruzados' },
-      { value: '💪', label: 'força músculo' }, { value: '🫶', label: 'coração mãos carinho' },
-      { value: '👀', label: 'olhos olhando' }, { value: '🫡', label: 'saudação respeito' },
-      { value: '🤌', label: 'gesto italiano' }, { value: '👊', label: 'soco cumprimento' }
-    ]
-  },
-  {
-    id: 'hearts', label: 'Símbolos', icon: '❤️', emojis: [
-      { value: '❤️', label: 'coração vermelho amor' }, { value: '💙', label: 'coração azul amor' },
-      { value: '💜', label: 'coração roxo amor' }, { value: '🖤', label: 'coração preto' },
-      { value: '💔', label: 'coração partido' }, { value: '💕', label: 'dois corações' },
-      { value: '✨', label: 'brilho estrelas' }, { value: '🔥', label: 'fogo incrível' },
-      { value: '✅', label: 'certo concluído confirmação' }, { value: '❌', label: 'errado cancelar não' },
-      { value: '⚠️', label: 'aviso atenção' }, { value: '💯', label: 'cem perfeito' },
-      { value: '💬', label: 'mensagem conversa' }, { value: '💤', label: 'sono zzz' },
-      { value: '❓', label: 'pergunta dúvida' }, { value: '‼️', label: 'exclamação importante' }
-    ]
-  },
-  {
-    id: 'activity', label: 'Atividades', icon: '🎉', emojis: [
-      { value: '🎉', label: 'festa confete comemoração' }, { value: '🎮', label: 'jogo controle videogame' },
-      { value: '⚽', label: 'futebol bola esporte' }, { value: '🏀', label: 'basquete bola esporte' },
-      { value: '🎵', label: 'música nota' }, { value: '🎧', label: 'fone música áudio' },
-      { value: '🎬', label: 'filme cinema claquete' }, { value: '🏆', label: 'troféu vitória' },
-      { value: '🎯', label: 'alvo objetivo' }, { value: '🚀', label: 'foguete lançamento' },
-      { value: '🎁', label: 'presente caixa' }, { value: '🎨', label: 'arte pintura' },
-      { value: '📸', label: 'foto câmera' }, { value: '🎤', label: 'microfone cantar' },
-      { value: '💻', label: 'computador notebook' }, { value: '📱', label: 'celular telefone' }
-    ]
-  },
-  {
-    id: 'objects', label: 'Objetos', icon: '💡', emojis: [
-      { value: '💡', label: 'ideia lâmpada' }, { value: '📌', label: 'alfinete marcar' },
-      { value: '📎', label: 'clipe anexo' }, { value: '🔗', label: 'link corrente' },
-      { value: '🔒', label: 'cadeado seguro privado' }, { value: '🔔', label: 'sino notificação' },
-      { value: '⏰', label: 'relógio alarme' }, { value: '📅', label: 'calendário data' },
-      { value: '📝', label: 'anotação escrever' }, { value: '🔍', label: 'buscar lupa' },
-      { value: '🛠️', label: 'ferramentas ajuste' }, { value: '⚙️', label: 'configuração engrenagem' },
-      { value: '🔋', label: 'bateria energia' }, { value: '📶', label: 'sinal conexão' },
-      { value: '🎲', label: 'dado jogo sorte' }, { value: '☕', label: 'café bebida' }
-    ]
-  }
-];
-
-const ALL_CHAT_EMOJIS = CHAT_EMOJI_GROUPS.flatMap(group => group.emojis);
-const EMOJI_BY_VALUE = new Map(ALL_CHAT_EMOJIS.map(item => [item.value, item]));
-const DEFAULT_RECENT_EMOJIS = ['😂', '❤️', '👍', '😭', '🔥', '👏', '🥹', '✨'];
-const CHAT_EMOJI_CATEGORIES: Array<{ id: ChatEmojiCategory; label: string; icon: string }> = [
-  { id: 'recent', label: 'Recentes', icon: '◷' },
-  ...CHAT_EMOJI_GROUPS.map(({ id, label, icon }) => ({ id, label, icon }))
-];
-
-function normalizeEmojiSearch(value: string) {
-  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-}
-
-function loadRecentChatEmojis() {
-  try {
-    const raw = window.localStorage.getItem(CHAT_RECENT_EMOJIS_KEY);
-    const parsed = JSON.parse(raw || '[]') as unknown;
-    if (!Array.isArray(parsed)) return DEFAULT_RECENT_EMOJIS;
-    const valid = parsed.filter((value): value is string => typeof value === 'string' && EMOJI_BY_VALUE.has(value));
-    const unique = [...new Set([...valid, ...DEFAULT_RECENT_EMOJIS])].slice(0, 16);
-    return unique.length ? unique : DEFAULT_RECENT_EMOJIS;
-  } catch {
-    return DEFAULT_RECENT_EMOJIS;
-  }
+const groups = ['Carinhas e emoções', 'Pessoas e corpo', 'Componentes', 'Animais e natureza',
+  'Comida e bebida', 'Viagens e lugares', 'Atividades', 'Objetos', 'Símbolos', 'Bandeiras', 'Recentes'];
+const icons = ['😀','👋','🏻','🐻','🍎','🚗','⚽','💡','❤️','🏁','🕓'];
+const shapes = ['Inteira', 'Quadrada', 'Redonda'] as const;
+const normalize = (s: string) => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim();
+type Entry = { group: number; glyph: string; title: string; search: string };
+let catalog: Promise<Entry[]> | undefined;
+function loadCatalog() {
+  return catalog ??= fetch('/chat/emoji.tsv').then(async response => {
+    if (!response.ok) throw Error();
+    return (await response.text()).trimEnd().split(/\r?\n/).map(line => {
+      const [group, glyph, title, words] = line.split('\t');
+      return { group: Number(group), glyph, title, search: normalize([glyph,title,words].join(' ')) };
+    });
+  }).catch(error => { catalog = undefined; throw error; });
 }
 
 export interface EmojiPickerProps {
@@ -101,108 +24,155 @@ export interface EmojiPickerProps {
   phone: boolean;
   sheetProps: HTMLAttributes<HTMLElement>;
   onSelect: (emoji: string) => void;
+  owner?: string;
+  onSticker?: (file: File) => Promise<boolean>;
+  onRoomSticker?: (text: string) => boolean;
 }
 
-const EmojiPicker = memo(function EmojiPicker({ panelRef, phone, sheetProps, onSelect }: EmojiPickerProps) {
-  const [emojiCategory, setEmojiCategory] = useState<ChatEmojiCategory>('recent');
-  const [emojiSearch, setEmojiSearch] = useState('');
-  const [recentEmojis, setRecentEmojis] = useState(loadRecentChatEmojis);
+function useBlobUrl(blob?: Blob) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    if (!blob) return;
+    const next = URL.createObjectURL(blob);
+    setUrl(next);
+    return () => URL.revokeObjectURL(next);
+  }, [blob]);
+  return url;
+}
 
-  const emojiSearchTerm = useMemo(() => normalizeEmojiSearch(emojiSearch), [emojiSearch]);
+function PersonalSticker({ item, send, remove }: {item: SavedSticker; send: () => void; remove: () => void}) {
+  const url = useBlobUrl(item.blob);
+  return <div className="sl-personal">
+    <button type="button" onClick={send}><img src={url || undefined} alt="Enviar minha figurinha" /></button>
+    <button type="button" aria-label="Excluir figurinha" onClick={remove}>×</button>
+  </div>;
+}
 
-  const emojiOptions = useMemo<ChatEmoji[]>(() => {
-    if (emojiSearchTerm) {
-      return ALL_CHAT_EMOJIS.filter(emoji => normalizeEmojiSearch(emoji.label).includes(emojiSearchTerm));
-    }
-    if (emojiCategory === 'recent') {
-      return recentEmojis
-        .map(value => EMOJI_BY_VALUE.get(value))
-        .filter((emoji): emoji is ChatEmoji => Boolean(emoji));
-    }
-    return CHAT_EMOJI_GROUPS.find(group => group.id === emojiCategory)?.emojis || [];
-  }, [emojiCategory, emojiSearchTerm, recentEmojis]);
+function Stickers({ owner, onSticker, onRoomSticker }: Pick<EmojiPickerProps, 'owner'|'onSticker'|'onRoomSticker'>) {
+  const [pack, setPack] = useState<string[]>([]);
+  const [mine, setMine] = useState<SavedSticker[]>([]);
+  const [photo, setPhoto] = useState<File>();
+  const [shape, setShape] = useState<typeof shapes[number]>('Inteira');
+  const [preview, setPreview] = useState<Blob>();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const url = useBlobUrl(preview);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    let active = true;
+    fetch('/chat/stickers.txt').then(r => r.ok ? r.text() : Promise.reject())
+      .then(t => { if (active) setPack(t.trim().split(/\r?\n/)); })
+      .catch(() => setError('Pacote indisponível.'));
+    if (owner) void stickerLibrary(owner).then(items => { if (active) setMine(items); })
+      .catch(() => setError('Não foi possível carregar suas figurinhas.'));
+    return () => { active = false; };
+  }, [owner]);
 
-  const activeEmojiCategoryIndex = Math.max(0, CHAT_EMOJI_CATEGORIES.findIndex(category => category.id === emojiCategory));
+  useEffect(() => {
+    if (!photo) return;
+    let active = true;
+    drawSticker(photo, shape).then(canvas => canvas.toBlob(blob => {
+      if (!active) return;
+      if (blob?.type === 'image/webp') setPreview(blob);
+      else setError('Não foi possível criar a figurinha.');
+    }, 'image/webp', .95)).catch(() => { if (active) setError('Escolha uma imagem válida.'); });
+    return () => { active = false; };
+  }, [photo, shape]);
 
-  const handleSelect = (emoji: string) => {
-    setRecentEmojis(current => {
-      const next = [emoji, ...current.filter(item => item !== emoji)].slice(0, 16);
-      try {
-        window.localStorage.setItem(CHAT_RECENT_EMOJIS_KEY, JSON.stringify(next));
-      } catch {
-        // ignore storage restrictions
-      }
-      return next;
-    });
-    onSelect(emoji);
-  };
+  async function act(task: () => Promise<void>) {
+    if (busy) return;
+    setError('');
+    setBusy(true);
+    try { await task(); }
+    catch { setError('Não foi possível concluir. Tente novamente.'); }
+    finally { setBusy(false); }
+  }
+  async function send(blob: Blob) {
+    if (!await onSticker?.(new File([blob], stickerName, { type: 'image/webp' }))) setError('Falha ao enviar a figurinha.');
+  }
+  return <div className="sl-stickers">
+    {error && <div role="alert">{error}</div>}
+    {photo ? <div className="sl-sticker-preview">
+      {preview && url ? <img src={url} alt="Prévia sem bordas" /> : <span>Prévia</span>}
+      <div>{shapes.map(s => <button type="button" key={s} aria-pressed={s === shape}
+        onClick={() => { if (s !== shape) { setPreview(undefined); setShape(s); } }}>{s}</button>)}</div>
+      <div><button type="button" onClick={() => setPhoto(undefined)}>Cancelar</button>
+      <button type="button" disabled={!preview || busy} onClick={() => void act(async () => {
+        if (!owner || !preview) return;
+        setMine(await stickerLibrary(owner, { owner, id: Date.now().toString(), blob: preview }));
+        setPhoto(undefined);
+      })}>Salvar figurinha</button></div>
+    </div> : <>
+      {owner && onSticker && <>
+        <input ref={input} type="file" hidden accept="image/png,image/webp,image/jpeg" onChange={e => {
+          setPreview(undefined); setShape('Inteira'); setError(''); setPhoto(e.target.files?.[0]);
+        }} />
+        <button type="button" className="sl-create-sticker" onClick={() => input.current?.click()}>＋ Criar figurinha</button>
+        {mine.length > 0 && <div className="sl-sticker-grid">{mine.map(item =>
+          <PersonalSticker key={item.id} item={item} send={() => void act(() => send(item.blob))}
+            remove={() => void act(async () => { setMine(await stickerLibrary(owner, item.id)); })} />)}</div>}
+      </>}
+      <strong>Gatinhos</strong>
+      <div className="sl-sticker-grid">{pack.map((title, i) => {
+        const src = '/chat/cat-' + i + '.webp';
+        return <button type="button" key={title} title={title} disabled={busy} onClick={() => void act(async () => {
+          if (onRoomSticker) { if (!onRoomSticker('🐾 [Gato ' + (i + 1) + ' · ' + title + ']')) setError('Falha ao enviar.'); return; }
+          const r = await fetch(src);
+          if (!r.ok) throw Error();
+          await send(await r.blob());
+        })}><img src={src} alt={title} /></button>;
+      })}</div>
+    </>}
+  </div>;
+}
 
-  return (
-    <section
-      ref={panelRef}
-      id="chat-emoji-picker"
-      className="emoji-picker"
-      role={phone ? 'dialog' : undefined}
-      aria-modal={phone || undefined}
-      aria-label="Seletor de emojis"
-      {...sheetProps}
-    >
-      <div className="emoji-picker-handle" aria-hidden="true" />
-      <label className="emoji-picker-search">
-        <Icon name="search" />
-        <input
-          type="search"
-          value={emojiSearch}
-          onChange={event => setEmojiSearch(event.currentTarget.value)}
-          placeholder="Buscar emoji"
-          aria-label="Buscar emoji"
-        />
-      </label>
-      <nav className={`emoji-picker-categories ${emojiSearchTerm ? 'is-searching' : ''}`} role="tablist" aria-label="Categorias de emojis">
-        <span
-          className="emoji-category-indicator"
-          style={{ transform: `translate3d(calc(${activeEmojiCategoryIndex * 100}% + ${activeEmojiCategoryIndex * 3}px), 0, 0)` }}
-          aria-hidden="true"
-        />
-        {CHAT_EMOJI_CATEGORIES.map(category => (
-          <button
-            className={!emojiSearchTerm && emojiCategory === category.id ? 'is-active' : ''}
-            key={category.id}
-            type="button"
-            role="tab"
-            aria-selected={!emojiSearchTerm && emojiCategory === category.id}
-            aria-label={category.label}
-            title={category.label}
-            onClick={() => {
-              setEmojiSearch('');
-              setEmojiCategory(category.id);
-            }}
-          >
-            {category.icon}
-          </button>
-        ))}
+const EmojiPicker = memo(function EmojiPicker({ panelRef, phone, sheetProps, onSelect, ...props }: EmojiPickerProps) {
+  const [stickers, setStickers] = useState(false);
+  const [rows, setRows] = useState<Entry[]>([]);
+  const [failed, setFailed] = useState(false);
+  const [query, setQuery] = useState('');
+  const [group, setGroup] = useState(0);
+  const [limit, setLimit] = useState(120);
+  const key = 'screenlink-recent-emoji-' + (props.owner || 'room');
+  const [recent, setRecent] = useState<string[]>(() => {
+    try { const items = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(items) ? items : []; }
+    catch { return []; }
+  });
+  useEffect(() => { void loadCatalog().then(setRows).catch(() => setFailed(true)); }, []);
+  const term = normalize(query);
+  const matches = useMemo(() => term ? rows.filter(row => row.search.includes(term))
+    : group === 10 ? recent.flatMap(glyph => rows.filter(r => r.glyph === glyph))
+    : rows.filter(row => row.group === group), [rows, term, group, recent]);
+
+  return <section ref={panelRef} className={phone ? 'emoji-picker is-sheet' : 'emoji-picker'} role="dialog" aria-modal={phone || undefined}
+    aria-label="Emojis e figurinhas" {...sheetProps}>
+    <div className="emoji-picker-handle" aria-hidden="true" />
+    <div className="sl-picker-tabs">
+      <button type="button" aria-pressed={!stickers} onClick={() => setStickers(false)}>Emojis</button>
+      <button type="button" aria-pressed={stickers} onClick={() => setStickers(true)}>Figurinhas</button>
+    </div>
+    {stickers ? <Stickers key={props.owner} {...props} /> : <>
+      <input className="sl-picker-search" aria-label="Buscar emoji" placeholder="Buscar emoji" value={query}
+        onChange={e => { setQuery(e.target.value); setLimit(120); }} />
+      <nav className="sl-picker-groups" aria-label="Categorias de emojis">
+        {[10,0,1,2,3,4,5,6,7,8,9].map(i => <button type="button" key={i} aria-label={groups[i]} title={groups[i]}
+          aria-pressed={!term && i === group} onClick={() => { setQuery(''); setGroup(i); setLimit(120); }}>{icons[i]}</button>)}
       </nav>
-      <div className="emoji-picker-heading">
-        <strong>{emojiSearchTerm ? 'Resultados' : CHAT_EMOJI_CATEGORIES.find(category => category.id === emojiCategory)?.label}</strong>
-        <small>{emojiOptions.length}</small>
+      <strong>{term ? 'Resultados' : groups[group]} · {matches.length}</strong>
+      <div className="emoji-picker-grid" key={group + ':' + term} onScroll={e => {
+        const el = e.currentTarget;
+        if (el.scrollHeight - el.scrollTop - el.clientHeight < 100 && limit < matches.length) setLimit(limit + 120);
+      }}>
+        {!matches.length && <p>{failed ? 'Catálogo indisponível.' : !rows.length ? 'Carregando…' : 'Nenhum emoji encontrado.'}</p>}
+        {matches.slice(0,limit).map(row => <button type="button" key={row.glyph} title={row.title} aria-label={row.title}
+          onClick={() => {
+            const next = [row.glyph, ...recent.filter(g => g !== row.glyph)].slice(0, 36);
+            setRecent(next);
+            try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* armazenamento opcional */ }
+            onSelect(row.glyph);
+          }}>{row.glyph}</button>)}
       </div>
-      <div className="emoji-picker-grid" role="listbox" aria-label={emojiSearchTerm ? 'Resultados da busca' : 'Emojis disponíveis'}>
-        {emojiOptions.map(emoji => (
-          <button
-            key={emoji.value}
-            type="button"
-            role="option"
-            aria-label={emoji.label}
-            title={emoji.label}
-            onClick={() => handleSelect(emoji.value)}
-          >
-            {emoji.value}
-          </button>
-        ))}
-        {!emojiOptions.length && <p className="emoji-picker-empty">Nenhum emoji encontrado.</p>}
-      </div>
-    </section>
-  );
+    </>}
+  </section>;
 });
-
 export default EmojiPicker;

@@ -224,6 +224,7 @@
 
 .sl-dm-composer-wrap .sl-dm-composer {
   box-sizing: border-box;
+  align-items: center;
   gap: 4px;
   padding: 5px 6px;
   border: 1px solid #444;
@@ -241,7 +242,47 @@
 
 .sl-dm-composer-wrap .sl-dm-composer textarea {
   min-width: 0;
+  margin: 0;
   font-size: 16px;
+}
+@font-face {
+  font-family: ScreenLinkEmoji;
+  src: url('/chat/NotoColorEmoji.ttf') format('truetype');
+  font-display: swap;
+}
+.sl-dm-bubble.is-media-only.is-sticker,
+.sl-dm-bubble.is-sticker .sl-dm-media-card {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  width: min(164px, 50vw);
+}
+.sl-dm-bubble.is-media-only.is-sticker { border-radius: 0 !important; }
+.sl-dm-bubble.is-sticker .sl-dm-media-card {
+  overflow: visible;
+  margin-bottom: 20px;
+}
+.sl-dm-bubble.is-sticker .sl-dm-media-overlay { bottom: -19px; right: 0; }
+.sl-dm-bubble.is-sticker .sl-dm-media-card img { object-fit: contain; }
+.sl-dm-bubble.is-sticker .sl-dm-media-card:hover img { transform: none; }
+.sl-dm-text, .chat-message-copy, .sl-dm-composer-wrap .sl-dm-composer textarea {
+  font-family: "Segoe UI", system-ui, ScreenLinkEmoji, sans-serif;
+}
+.sl-dm-bubble .sl-dm-tick.is-read { color: #62d5ff; }
+.sl-dm-emoji-popover {
+  width: min(384px, calc(100vw - 110px));
+  height: min(420px, calc(100dvh - 164px));
+}
+@media (max-width: 768px) {
+  .sl-dm-emoji-popover { width: min(384px, calc(100vw - 20px)); }
+}
+.sl-dm-emoji-popover .emoji-picker {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
 }
 
 .sl-dm-composer-wrap .sl-dm-composer textarea::placeholder { color: #a6a6a6; }

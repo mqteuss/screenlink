@@ -34,10 +34,16 @@ const init = () => {
   window.rtcRecords = [];
   window.readyEvents = [];
   window.sentOffers = 0;
+  window.firstOfferRestarts = 0;
   window.RTCPeerConnection = new Proxy(window.RTCPeerConnection, {
     construct(Target, args) {
       // Avoid a dependency on STUN/DNS: two local peers should connect using host candidates.
       const pc = new Target({ ...args[0], iceServers: [] });
+      const createOffer = pc.createOffer.bind(pc);
+      pc.createOffer = options => {
+        if (!pc.currentLocalDescription && options?.iceRestart) window.firstOfferRestarts++;
+        return createOffer(options);
+      };
       window.rtcRecords.push(pc);
       return pc;
     }
@@ -162,6 +168,7 @@ try {
   if (dropFirst) {
     assert.equal(await run(host, 'answerWasDropped'), true, 'Host sent an answer that the fixture intentionally lost');
     assert.ok(await run(guest, 'sentOffers >= 2'), 'Guest produced a replacement offer without leaving');
+    assert.equal(await run(guest, 'firstOfferRestarts'), 0, 'A replacement peer must start with its own fresh ICE credentials');
   }
   console.log('Measured RTP received on both local renderers before reload');
   host.setContentSize(920, 620);

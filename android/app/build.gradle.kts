@@ -22,6 +22,7 @@ val hasReleaseSigning = releaseKeystoreFile != null
   && !releaseKeyPassword.isNullOrBlank()
 
 android {
+  sourceSets.getByName("main").assets.srcDir("../../public/chat")
   namespace = "app.screenlink.android"
   compileSdk = 36
 
@@ -29,8 +30,8 @@ android {
     applicationId = "app.screenlink.android"
     minSdk = 26
     targetSdk = 35
-    versionCode = 23
-    versionName = "1.0.23"
+    versionCode = 24
+    versionName = "1.0.24"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

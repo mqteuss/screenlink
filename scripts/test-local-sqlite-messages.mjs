@@ -260,6 +260,13 @@ try {
   assert.equal(db.updateDelivery('m2', 'delivered'), true);
   assert.equal(db.getMessages('dm:alice').find(m => m.id === 'm2')?.delivery, 'delivered');
   assert.equal(db.updateDelivery('missing-id', 'failed'), false);
+  db.readReceipt('dm:alice', 'me', ['m1']);
+  db.readReceipt('dm:bob', 'me', ['m2']);
+  assert.equal(db.getMessages('dm:alice').find(m => m.id === 'm2').delivery, 'delivered');
+  assert.equal(db.getMessages('dm:alice').find(m => m.id === 'm1').delivery, 'delivered');
+  db.readReceipt('dm:alice', 'me', ['m2']);
+  db.updateDelivery('m2', 'delivered');
+  assert.equal(db.getMessages('dm:alice').find(m => m.id === 'm2').delivery, 'read');
 
   // 8. Save message auto-creates conversation via conversationMeta & orders newest conversation first
   const roomSaved = db.saveMessage(
@@ -294,7 +301,9 @@ try {
   );
 
   // 9. markRead zeroes unread_count
-  assert.equal(db.markRead('dm:alice'), true);
+  assert.equal(db.markRead('dm:alice', 'm1'), false);
+  assert.ok(db.listConversations().find(c => c.id === 'dm:alice').unreadCount > 0);
+  assert.equal(db.markRead('dm:alice', 'm2'), true);
   assert.equal(db.listConversations().find(c => c.id === 'dm:alice')?.unreadCount, 0);
 
   // 10. Binary media save/read + path traversal rejection + size validation
@@ -757,7 +766,8 @@ try {
       shownItems.push(p);
     }
   });
-  assert.equal(handlers.size, 21);
+  assert.equal(handlers.size, 22);
+  assert.ok(handlers.has('screenlink:messages:read-receipt'));
   assert.throws(() => handlers.get('screenlink:messages:list-conversations')({}));
   assert.throws(() => handlers.get('screenlink:messages:get-messages-page')({}, 'dm:carol', { limit: 10 }));
   assert.throws(() => handlers.get('screenlink:messages:search-messages')({}, 'dm:carol', 'Via'));
