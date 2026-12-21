@@ -30,8 +30,8 @@ android {
     applicationId = "app.screenlink.android"
     minSdk = 26
     targetSdk = 35
-    versionCode = 25
-    versionName = "1.0.25"
+    versionCode = 26
+    versionName = "1.0.26"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -52,7 +52,8 @@ android {
 
   buildTypes {
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = false
       signingConfig = when {
         hasReleaseSigning -> signingConfigs.getByName("release")
         allowDebugReleaseSigning -> signingConfigs.getByName("debug")
@@ -79,7 +80,9 @@ android {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
     jniLibs {
-      useLegacyPackaging = false
+      // The updater downloads one universal APK. Compress all ABIs in transit and
+      // let the Android package installer extract the matching native libraries.
+      useLegacyPackaging = true
     }
   }
 }
