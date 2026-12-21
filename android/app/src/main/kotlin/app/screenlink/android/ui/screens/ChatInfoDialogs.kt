@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -102,6 +103,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import app.screenlink.android.ui.components.GlassGlyph
+import app.screenlink.android.ui.components.GlassPendingGlyph
+import app.screenlink.android.ui.components.glassPanelArrival
+import app.screenlink.android.ui.components.glassPress
+import app.screenlink.android.ui.components.MediaMotionBounds
+import app.screenlink.android.ui.components.glassScreenBounds
+import app.screenlink.android.ui.components.SegmentedOptionRow
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -385,6 +396,7 @@ internal fun FriendProfileDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val reduced = rememberReducedMotionEnabled()
     var copiedHandle by remember { mutableStateOf(false) }
 
     LaunchedEffect(copiedHandle) {
@@ -408,6 +420,7 @@ internal fun FriendProfileDialog(
                 modifier = Modifier
                     .widthIn(max = 360.dp)
                     .fillMaxWidth()
+                    .glassPanelArrival(reduced)
                     .shadow(
                         elevation = 22.dp,
                         shape = RoundedCornerShape(24.dp),
@@ -426,7 +439,7 @@ internal fun FriendProfileDialog(
                         onClick = onDismiss,
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .size(36.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
                             .background(ScreenLinkColors.SurfaceFloatingHigh)
                     ) {
@@ -597,6 +610,8 @@ private fun ProfileActionPill(
     danger: Boolean = false,
     onClick: () -> Unit
 ) {
+    val reduced = rememberReducedMotionEnabled()
+    val source = remember { MutableInteractionSource() }
     val bg = when {
         primary -> ScreenLinkColors.PrimarySolid
         danger -> ScreenLinkColors.DangerContainer
@@ -609,10 +624,11 @@ private fun ProfileActionPill(
     }
     Row(
         modifier = Modifier
-            .heightIn(min = 42.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = source, indication = LocalIndication.current, role = Role.Button, onClick = onClick)
+            .glassPress(source, reduced)
             .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -657,7 +673,7 @@ internal fun SharedMediaGalleryDialog(
     activeAudioMessageId: String?,
     isAudioPlaying: Boolean,
     onToggleAudioPlay: (messageId: String, file: File, durationMs: Long) -> Unit,
-    onOpenMedia: (media: MediaAttachment, file: File) -> Unit,
+    onOpenMedia: (media: MediaAttachment, file: File, bounds: MediaMotionBounds?) -> Unit,
     onRequestMissingMedia: (messageId: String, mediaId: String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -759,65 +775,26 @@ internal fun SharedMediaGalleryDialog(
                     }
                 }
 
-                // 3 borderless pill tabs
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(ScreenLinkColors.SurfaceTertiary)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    for (tab in GalleryTab.entries) {
-                        val active = tab == selectedTab
-                        val bg by animateColorAsState(
-                            targetValue = if (active) ScreenLinkColors.BubbleOutgoing else Color.Transparent,
-                            animationSpec = tween(160, easing = FastOutSlowInEasing),
-                            label = "galleryTabBg"
-                        )
-                        val fg by animateColorAsState(
-                            targetValue = if (active) ScreenLinkColors.TextPrimary else ScreenLinkColors.TextSecondary,
-                            animationSpec = tween(160, easing = FastOutSlowInEasing),
-                            label = "galleryTabFg"
-                        )
+                SegmentedOptionRow(
+                    options = GalleryTab.entries.map { tab ->
                         val count = when (tab) {
                             GalleryTab.MEDIA -> visualItems.size
                             GalleryTab.AUDIO -> audioItems.size
                             GalleryTab.LINKS -> linkItems.size
                         }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 38.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(bg)
-                                .clickable { selectedTab = tab }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (count > 0) "${tab.label} ($count)" else tab.label,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                color = fg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
+                        tab to if (count > 0) "${tab.label} ($count)" else tab.label
+                    },
+                    selected = selectedTab, onSelect = { selectedTab = it },
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    itemRole = Role.Tab
+                )
             }
 
-            // Tab body
-            AnimatedContent(
-                targetState = selectedTab,
-                transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(110)) },
-                label = "galleryTabContent",
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) { tab ->
+            // Only the active pane accepts input. Preserve independent scroll positions.
+            val paneState = rememberSaveableStateHolder()
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                paneState.SaveableStateProvider(selectedTab.name) {
+                val tab = selectedTab
                 when (tab) {
                     GalleryTab.MEDIA -> {
                         if (visualItems.isEmpty()) {
@@ -838,7 +815,7 @@ internal fun SharedMediaGalleryDialog(
                                     GalleryMediaTile(
                                         media = media,
                                         transferProgress = mediaTransferProgress[msg.id],
-                                        onOpen = { file -> onOpenMedia(media, file) },
+                                        onOpen = { file, bounds -> onOpenMedia(media, file, bounds) },
                                         onRequestMissing = { onRequestMissingMedia(msg.id, media.id) }
                                     )
                                 }
@@ -911,6 +888,7 @@ internal fun SharedMediaGalleryDialog(
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -959,9 +937,11 @@ private fun GalleryEmptyState(
 private fun GalleryMediaTile(
     media: MediaAttachment,
     transferProgress: Float?,
-    onOpen: (File) -> Unit,
+    onOpen: (File, MediaMotionBounds?) -> Unit,
     onRequestMissing: () -> Unit
 ) {
+    val tile = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val reduced = rememberReducedMotionEnabled()
     val localFile = remember(media.localPath) {
         media.localPath?.let { File(it) }?.takeIf { it.isFile }
     }
@@ -984,10 +964,11 @@ private fun GalleryMediaTile(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
+            .onGloballyPositioned { tile[0] = it }
             .background(ScreenLinkColors.SurfaceSecondary)
             .clickable {
                 if (localFile != null && !isMissing) {
-                    onOpen(localFile)
+                    onOpen(localFile, tile[0]?.glassScreenBounds())
                 } else if (!isTransferring) {
                     onRequestMissing()
                 }
@@ -1027,12 +1008,7 @@ private fun GalleryMediaTile(
                         modifier = Modifier.size(30.dp)
                     )
                 } else {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        trackColor = Color.White.copy(alpha = 0.24f),
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(30.dp)
-                    )
+                    GlassPendingGlyph(Color.White, reduced, Modifier.size(30.dp))
                 }
             }
         } else if (isMissing) {
@@ -1106,6 +1082,7 @@ private fun GalleryAudioRow(
     onTogglePlay: (File) -> Unit,
     onRequestMissing: () -> Unit
 ) {
+    val reduced = rememberReducedMotionEnabled()
     val localFile = remember(messageId, media.localPath) {
         media.localPath?.let { File(it) }?.takeIf { it.isFile }
     }
@@ -1155,11 +1132,7 @@ private fun GalleryAudioRow(
         ) {
             when {
                 isTransferring -> {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    GlassPendingGlyph(Color.White, reduced, Modifier.size(22.dp))
                 }
                 isMissing -> {
                     Icon(
@@ -1170,12 +1143,14 @@ private fun GalleryAudioRow(
                     )
                 }
                 else -> {
+                    GlassGlyph(isPlaying, reduced, Modifier.size(20.dp)) { playing ->
                     Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (isPlaying) "Pausar" else "Reproduzir",
+                        imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (playing) "Pausar" else "Reproduzir",
                         tint = ScreenLinkColors.PrimarySolidText,
                         modifier = Modifier.size(22.dp)
                     )
+                    }
                 }
             }
         }

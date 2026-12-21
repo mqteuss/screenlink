@@ -104,6 +104,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import app.screenlink.android.ui.components.GlassGlyph
+import app.screenlink.android.ui.components.GlassPendingGlyph
+import app.screenlink.android.ui.components.glassPress
+import app.screenlink.android.ui.components.glassMaterializeIn
+import app.screenlink.android.ui.components.GlassSheetHandle
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -187,6 +192,7 @@ private fun RoomVideoHudButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val reduced = rememberReducedMotionEnabled()
     val shape = if (text == null) CircleShape else RoundedCornerShape(999.dp)
 
     Box(
@@ -213,15 +219,13 @@ private fun RoomVideoHudButton(
         contentAlignment = Alignment.Center
     ) {
         Row(
+            modifier = Modifier.glassPress(interaction, reduced),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = ScreenLinkColors.IconPrimary,
-                modifier = Modifier.size(19.dp)
-            )
+            GlassGlyph(icon, reduced, Modifier.size(19.dp)) { glyph ->
+                Icon(glyph, contentDescription = null, tint = ScreenLinkColors.IconPrimary, modifier = Modifier.size(19.dp))
+            }
             if (text != null) {
                 Text(
                     text = text,
@@ -437,11 +441,7 @@ fun RoomScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.padding(24.dp)
                         ) {
-                            CircularProgressIndicator(
-                                color = ScreenLinkColors.PrimarySolid,
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(32.dp)
-                            )
+                            GlassPendingGlyph(ScreenLinkColors.PrimarySolid, reduceMotion, Modifier.size(32.dp))
                             Text(
                                 text = "Entrando na chamada…",
                                 style = MaterialTheme.typography.titleMedium,
@@ -616,8 +616,8 @@ fun RoomScreen(
                                     // Unified top HUD row so left title pill and right controls never overlap
                                     androidx.compose.animation.AnimatedVisibility(
                                         visible = !state.isFullscreen || fullscreenHudVisible,
-                                        enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(150)),
-                                        exit = if (reduceMotion) ExitTransition.None else fadeOut(tween(120)),
+                                        enter = glassMaterializeIn(reduceMotion),
+                                        exit = ExitTransition.None,
                                         modifier = Modifier
                                             .align(Alignment.TopCenter)
                                             .fillMaxWidth()
@@ -766,7 +766,7 @@ fun RoomScreen(
 
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.errorMessage.isNotBlank() && state.mode != RoomMode.ERROR,
-                    enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(160)),
+                    enter = glassMaterializeIn(reduceMotion),
                     // Don't keep a clickable but empty notice during its exit.
                     exit = ExitTransition.None,
                     modifier = Modifier
@@ -852,7 +852,7 @@ fun RoomScreen(
 
             AnimatedVisibility(
                 visible = fullscreenHudVisible,
-                enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(150)),
+                enter = glassMaterializeIn(reduceMotion),
                 // The replacement "Mostrar controles" target cannot compete with an outgoing dock.
                 exit = ExitTransition.None,
                 modifier = Modifier
@@ -946,6 +946,7 @@ fun RoomScreen(
         ChatBottomSheet(
             messages = state.chatMessages,
             selfId = state.selfId,
+            locallyAuthoredMessageIds = state.locallyAuthoredRoomMessageIds,
             roomCode = state.joinCode,
             canSend = state.selfId.isNotBlank() && state.mode != RoomMode.ERROR,
             onSend = onSendChat,
@@ -1168,6 +1169,7 @@ private fun CallDiagnosticSheet(
     }
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceTertiary,
@@ -1281,13 +1283,7 @@ private fun EmptyStageContent(
 ) {
     val count = state.connectedParticipants.size
     val shareInteraction = remember { MutableInteractionSource() }
-    val sharePressed by shareInteraction.collectIsPressedAsState()
     val reduceMotion = rememberReducedMotionEnabled()
-    val shareScale = animateFloatAsState(
-        targetValue = if (!reduceMotion && sharePressed) 0.97f else 1f,
-        animationSpec = if (reduceMotion) snap() else tween(110, easing = FastOutSlowInEasing),
-        label = "shareCtaScale"
-    )
 
     Column(
         modifier = Modifier
@@ -1355,12 +1351,7 @@ private fun EmptyStageContent(
                 onClick = onToggleScreenShare,
                 enabled = !state.screenSharePending,
                 interactionSource = shareInteraction,
-                modifier = Modifier
-                    .heightIn(min = 46.dp)
-                    .graphicsLayer {
-                        scaleX = shareScale.value
-                        scaleY = shareScale.value
-                    },
+                modifier = Modifier.heightIn(min = 48.dp),
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = ScreenLinkColors.PrimarySolid,
@@ -1368,7 +1359,11 @@ private fun EmptyStageContent(
                 ),
                 contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp)
             ) {
-                Icon(Icons.AutoMirrored.Rounded.ScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
+                GlassGlyph(state.screenSharePending, reduceMotion, Modifier.size(18.dp)
+                    .glassPress(shareInteraction, reduceMotion)) { pending ->
+                    if (pending) GlassPendingGlyph(ScreenLinkColors.TextSecondary, reduceMotion, Modifier.size(18.dp))
+                    else Icon(Icons.AutoMirrored.Rounded.ScreenShare, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = if (state.screenSharePending) "Preparando…" else "Compartilhar tela",
@@ -1484,9 +1479,7 @@ internal fun CallDock(
                 )
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.unreadMessages > 0,
-                    enter = if (reduceMotion) EnterTransition.None else {
-                        fadeIn(tween(130)) + scaleIn(tween(155, easing = FastOutSlowInEasing), initialScale = 0.90f)
-                    },
+                    enter = glassMaterializeIn(reduceMotion),
                     exit = ExitTransition.None,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -1564,6 +1557,7 @@ private fun RoomMoreSheet(
     val participantCount = state.connectedParticipants.size.coerceAtLeast(1)
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceElevated,
@@ -1613,13 +1607,16 @@ private fun RoomMoreActionRow(
     subtitle: String,
     onClick: () -> Unit
 ) {
+    val source = remember { MutableInteractionSource() }
+    val reduced = rememberReducedMotionEnabled()
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(ScreenLinkColors.SurfaceSecondary)
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = source, indication = LocalIndication.current, role = Role.Button, onClick = onClick)
+            .glassPress(source, reduced)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1672,15 +1669,6 @@ private fun DockIconButton(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val focused by interactionSource.collectIsFocusedAsState()
-    val scale = animateFloatAsState(
-        targetValue = if (!reduceMotion && pressed && enabled) 0.96f else 1f,
-        animationSpec = if (reduceMotion) snap() else if (pressed) {
-            tween(85, easing = FastOutSlowInEasing)
-        } else {
-            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
-        },
-        label = "dockVisualScale"
-    )
     val fill = animateColorAsState(
         targetValue = when {
             danger -> ScreenLinkColors.AccentRed
@@ -1734,27 +1722,14 @@ private fun DockIconButton(
         Box(
             modifier = Modifier
                 .matchParentSize()
-                .graphicsLayer {
-                    scaleX = scale.value
-                    scaleY = scale.value
-                }
+                .glassPress(interactionSource, reduceMotion)
                 .drawBehind { drawCircle(fill.value) }
                 .then(rim),
             contentAlignment = Alignment.Center
         ) {
-            if (pending && !reduceMotion) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp).clearAndSetSemantics {},
-                    strokeWidth = 2.dp,
-                    color = glyphTint
-                )
-            } else {
-                Icon(
-                    imageVector = if (pending) Icons.Rounded.Schedule else icon,
-                    contentDescription = null,
-                    tint = glyphTint,
-                    modifier = Modifier.size(20.dp)
-                )
+            GlassGlyph(icon.takeUnless { pending }, reduceMotion, Modifier.size(20.dp).clearAndSetSemantics {}) { glyph ->
+                if (glyph == null) GlassPendingGlyph(glyphTint, reduceMotion, Modifier.size(20.dp))
+                else Icon(glyph, contentDescription = null, tint = glyphTint, modifier = Modifier.size(20.dp))
             }
         }
     }
@@ -1777,6 +1752,7 @@ private fun AudioBottomSheet(
     val audio = state.audioSettings
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceElevated,
@@ -2098,9 +2074,10 @@ private fun AudioBottomSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ChatBottomSheet(
+internal fun ChatBottomSheet(
     messages: List<ChatMessage>,
     selfId: String,
+    locallyAuthoredMessageIds: Set<String>,
     roomCode: String,
     canSend: Boolean,
     onSend: (String) -> Boolean,
@@ -2110,7 +2087,7 @@ private fun ChatBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by rememberSaveable { mutableStateOf("") }
     val compactHeight = LocalConfiguration.current.screenHeightDp in 1..420
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = messages.lastIndex.coerceAtLeast(0))
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val reduceMotion = rememberReducedMotionEnabled()
     var previouslyObservedTail by rememberSaveable(roomCode) { mutableStateOf<String?>(null) }
@@ -2138,6 +2115,7 @@ private fun ChatBottomSheet(
     }
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceSecondary,
@@ -2195,7 +2173,7 @@ private fun ChatBottomSheet(
                     contentPadding = PaddingValues(vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(messages, key = { it.id }) { msg ->
+                    items(messages, key = { it.id }, contentType = { it.system }) { msg ->
                         if (msg.system) {
                             Text(
                                 text = msg.text,
@@ -2207,7 +2185,8 @@ private fun ChatBottomSheet(
                                     .padding(vertical = 4.dp)
                             )
                         } else {
-                            val own = msg.senderId == selfId
+                            // Snapshot supplied by the local RoomViewModel / scoped SQLite history.
+                            val own = msg.id in locallyAuthoredMessageIds
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = if (own) Arrangement.End else Arrangement.Start
@@ -2235,7 +2214,7 @@ private fun ChatBottomSheet(
                                         modifier = Modifier.align(Alignment.End)
                                     ) {
                                         Text(
-                                            text = timeFormatter.format(Date(msg.sentAt)),
+                                            text = remember(msg.sentAt) { timeFormatter.format(Date(msg.sentAt)) },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = ScreenLinkColors.TextTertiary
                                         )
@@ -2262,7 +2241,10 @@ private fun ChatBottomSheet(
                                                         color = ScreenLinkColors.TextTertiary
                                                     )
                                                 }
-                                                ChatDelivery.FAILED -> {
+                                                ChatDelivery.FAILED -> if (msg.senderId != selfId) {
+                                                    Icon(Icons.Rounded.ErrorOutline, contentDescription = "Falhou",
+                                                        tint = ScreenLinkColors.AccentRed, modifier = Modifier.size(13.dp))
+                                                } else {
                                                     Row(
                                                         modifier = Modifier
                                                             .clip(RoundedCornerShape(999.dp))
@@ -2450,6 +2432,7 @@ private fun ControlsBottomSheet(
     }
 
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceElevated,
@@ -2798,6 +2781,7 @@ private fun LeaveRoomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
+        dragHandle = { GlassSheetHandle() },
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ScreenLinkColors.SurfaceElevated,

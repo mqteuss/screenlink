@@ -376,6 +376,7 @@ data class RoomUiState(
     val screenSettings: ScreenShareSettings = ScreenShareSettings(),
     val telemetry: NetworkTelemetry = NetworkTelemetry(),
     val chatMessages: List<ChatMessage> = emptyList(),
+    val locallyAuthoredRoomMessageIds: Set<String> = emptySet(),
     val unreadMessages: Int = 0,
     val conversations: List<LocalConversation> = emptyList(),
     val mutedConversationIds: Set<String> = emptySet(),

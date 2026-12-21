@@ -339,6 +339,15 @@
   font-size: 7.5px;
   font-variant-numeric: tabular-nums;
 }
+.preview-call-actions { display: flex; gap: 5px; }
+.preview-call-actions span {
+  border-radius: var(--radius-full);
+  padding: 5px 8px;
+  background: #383838;
+  font-size: 9px;
+  color: #fff;
+}
+.preview-call-actions span:first-child { background: #fff; color: #111; }
 .preview-fab-stack {
   position: absolute;
   right: 12px;

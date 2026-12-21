@@ -1,7 +1,8 @@
 import { PasswordField } from './PasswordField';
 import { useState, type FormEvent } from 'react';
 import { Avatar } from './Avatar';
-import { Icon } from './Icons';
+import { Icon, MotionIcon } from './Icons';
+import { SelectionInk } from './SelectionInk';
 import {
   normalizeUsername,
   type CloudProfile,
@@ -91,7 +92,8 @@ export function FriendsPanel({
         <p className="sl-friends-intro">
           Entre ou crie uma conta para adicionar amigos por <code>@usuario</code> e iniciar chamadas com um clique.
         </p>
-        <div className="sl-auth-tabs" role="tablist">
+        <div className="sl-auth-tabs sl-glass-selection" role="tablist" aria-label="Conta">
+          <SelectionInk selection={authTab} />
           <button
             type="button"
             role="tab"
@@ -113,7 +115,7 @@ export function FriendsPanel({
         </div>
         <form className="sl-auth-form" onSubmit={event => void handleAuthSubmit(event)}>
           {authTab === 'signup' && (
-            <label className="sl-field">
+            <label className="sl-field sl-auth-extra-field">
               <span>@usuario</span>
               <input
                 type="text"
@@ -140,7 +142,7 @@ export function FriendsPanel({
           <PasswordField key={authTab} className="sl-field" value={password} onChange={setPassword} creating={authTab === 'signup'} />
           {authError && <p className="sl-auth-error" role="alert">{authError}</p>}
           {authNotice && <p className="sl-auth-notice" role="status">{authNotice}</p>}
-          <button className="sl-auth-submit" type="submit" disabled={authBusy}>
+          <button className="sl-auth-submit" type="submit" disabled={authBusy} aria-busy={authBusy}>
             {authBusy ? 'Aguarde…' : authTab === 'signin' ? 'Entrar na conta' : 'Criar conta'}
           </button>
         </form>
@@ -171,6 +173,7 @@ export function FriendsPanel({
             disabled={invited}
             onClick={() => void onInviteFriend(friend.profile.id)}
           >
+            {invited && <span className="sl-friend-invite-check" aria-hidden="true"><Icon name="check" /></span>}
             {invited ? 'Enviado' : inRoom ? 'Convidar' : 'Chamar'}
           </button>
           <button
@@ -205,7 +208,7 @@ export function FriendsPanel({
             title="Copiar seu @usuario"
           >
             <span>@{cloudProfile.username}</span>
-            <Icon name={copiedUsername ? 'check' : 'copy'} />
+            <MotionIcon active={copiedUsername} activeIcon="check" inactiveIcon="copy" />
           </button>
           <button type="button" className="sl-signout-link" onClick={() => void onSignOut()}>
             Sair
@@ -227,7 +230,7 @@ export function FriendsPanel({
           spellCheck={false}
           maxLength={25}
         />
-        <button type="submit" disabled={!friendQuery.trim() || addingFriend}>
+        <button type="submit" disabled={!friendQuery.trim() || addingFriend} aria-busy={addingFriend}>
           {addingFriend ? '…' : 'Adicionar'}
         </button>
       </form>

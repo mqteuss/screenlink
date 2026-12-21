@@ -9,12 +9,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
@@ -51,7 +53,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -110,7 +111,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -120,6 +120,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -129,6 +130,8 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -162,16 +165,22 @@ import app.screenlink.android.model.RoomUiState
 import app.screenlink.android.protocol.ScreenLinkProtocol
 import app.screenlink.android.ui.components.AvatarBadge
 import app.screenlink.android.ui.components.ScreenLinkBrandMark
+import app.screenlink.android.ui.motion.GlassNavMotion
+import app.screenlink.android.ui.motion.GlassHomePager
+import app.screenlink.android.ui.motion.GlassEntryButtonLabel
+import app.screenlink.android.ui.motion.GlassEntryNotice
+import app.screenlink.android.ui.motion.GlassEntrySheetHandle
+import app.screenlink.android.ui.motion.glassPressedArtwork
 import app.screenlink.android.ui.motion.LocalScreenBackEnabled
 import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import app.screenlink.android.ui.theme.ScreenLinkColors
-import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.util.Calendar
-import java.util.Date
-import java.util.Locale
 import kotlin.math.roundToInt
 
 private data class ChatInboxItem(
@@ -226,11 +235,10 @@ fun LandingScreen(
     val effectiveJoinError = joinLocalError.ifBlank { state.errorMessage }
     val tabState = rememberSaveableStateHolder()
     val reducedMotion = rememberReducedMotionEnabled()
-    val tabDirection = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1f else -1f
     val targetTabIndex = if (state.homeTab == HomeTab.CHATS) 0f else 1f
-    val activeFraction = animateFloatAsState(
+    val activeFraction = if (reducedMotion) rememberUpdatedState(targetTabIndex) else animateFloatAsState(
         targetValue = targetTabIndex,
-        animationSpec = if (reducedMotion) snap() else tween(220, easing = FastOutSlowInEasing),
+        animationSpec = spring(dampingRatio = 1f, stiffness = 580f, visibilityThreshold = 0.001f),
         label = "homeNavActivePill"
     )
     // A predictive-back underlay can render Home without owning any separate modal windows.
@@ -251,7 +259,7 @@ fun LandingScreen(
             return
         }
         if (ScreenLinkProtocol.parseRoomEntry(trimmed) == null) {
-            joinLocalError = "Cole um código (ex.: ABC123) ou link de sala válido."
+            joinLocalError = "Cole um código (ex.: ABC234) ou link de sala válido."
             return
         }
         joinLocalError = ""
@@ -316,7 +324,7 @@ fun LandingScreen(
                 }
 
                 IconButton(
-                    onClick = onOpenSettings,
+                    onClick = { speedDialExpanded = false; onOpenSettings() },
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
@@ -331,7 +339,7 @@ fun LandingScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .clickable(role = Role.Button) { profileSheetOpen = true }
+                        .clickable(role = Role.Button) { speedDialExpanded = false; profileSheetOpen = true }
                         .semantics { contentDescription = "Abrir perfil" },
                     contentAlignment = Alignment.Center
                 ) {
@@ -346,36 +354,28 @@ fun LandingScreen(
             HorizontalDivider(color = ScreenLinkColors.HairlineSubtle)
         }
 
-        // Compact update banner pill on Conversas tab
-        AnimatedVisibility(
-            visible = state.homeTab == HomeTab.CHATS &&
-                state.appUpdateState.available != null &&
-                !state.appUpdateState.checking && !state.appUpdateState.updateOfferUnverified &&
-                !state.appUpdateState.dismissed,
-            enter = fadeIn(tween(180)) + expandVertically(tween(200, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing))
-        ) {
-            AppUpdateBanner(
-                updateState = state.appUpdateState,
-                onAction = onDownloadUpdate,
-                onDismiss = onDismissUpdateBanner
-            )
-        }
-
-        // Slide only the incoming page, in sync with the pill. No blank frame,
-        // second inbox tree, lost list position, or invisible tap/focus targets.
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .clipToBounds()
-        ) {
-            Box(Modifier.fillMaxSize().graphicsLayer {
-                val remaining = targetTabIndex - activeFraction.value
-                translationX = tabDirection * remaining * 36.dp.toPx()
-            }) {
-                tabState.SaveableStateProvider(state.homeTab.name) {
-                    when (state.homeTab) {
+        GlassHomePager(
+            selected = state.homeTab, progress = activeFraction,
+            modifier = Modifier.weight(1f).fillMaxWidth()
+        ) { shownTab ->
+            tabState.SaveableStateProvider(shownTab.name) {
+                Column(Modifier.fillMaxSize()) {
+                    if (shownTab == HomeTab.CHATS) {
+                        // The update banner travels as part of Conversations.
+                        AnimatedVisibility(
+                            visible = state.appUpdateState.available != null &&
+                                !state.appUpdateState.checking && !state.appUpdateState.updateOfferUnverified &&
+                                !state.appUpdateState.dismissed,
+                            enter = fadeIn(tween(180)) + expandVertically(tween(200, easing = FastOutSlowInEasing)),
+                            exit = fadeOut(tween(140)) + shrinkVertically(tween(160, easing = FastOutSlowInEasing))
+                        ) {
+                            AppUpdateBanner(
+                                updateState = state.appUpdateState, onAction = onDownloadUpdate,
+                                onDismiss = onDismissUpdateBanner
+                            )
+                        }
+                    }
+                    when (shownTab) {
                         HomeTab.CHATS -> ChatsTabContent(
                             signedIn = state.friendsState.signedIn,
                             incomingRequests = state.friendsState.incomingRequests,
@@ -442,37 +442,12 @@ fun LandingScreen(
         )
     }
 
-    AnimatedVisibility(
-        visible = state.statusNotice.isNotBlank(),
-        enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
-        exit = fadeOut(tween(160)) + slideOutVertically(tween(180)) { it / 2 },
-        modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 82.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .shadow(
-                    elevation = 3.dp,
-                    shape = RoundedCornerShape(999.dp),
-                    ambientColor = Color.Black.copy(alpha = 0.35f),
-                    spotColor = Color.Black.copy(alpha = 0.35f)
-                )
-                .clip(RoundedCornerShape(999.dp))
-                .background(ScreenLinkColors.ControlGraphite)
-                .border(1.dp, ScreenLinkColors.ControlBorder, RoundedCornerShape(999.dp))
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-        ) {
-            Text(
-                text = state.statusNotice,
-                style = MaterialTheme.typography.labelMedium,
-                color = ScreenLinkColors.TextPrimary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
+    GlassEntryNotice(
+        message = state.statusNotice,
+        modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 82.dp),
+        elevated = true
+    )
     }
 
     if (homeInteractive && quickSheetOpen) {
@@ -571,7 +546,12 @@ private fun AppUpdateBanner(
         val path = updateState.downloadedFilePath
         !path.isNullOrBlank() && File(path).let { it.isFile && it.length() > 0L }
     }
-    val percent = (updateState.progress * 100f).roundToInt().coerceIn(0, 100)
+    val reduce = rememberReducedMotionEnabled()
+    val progress = updateState.progress.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+    val visualProgress = animateFloatAsState(progress, if (reduce) snap() else tween(140),
+        label = "verifiedDownloadProgress")
+    val updatePress = remember { MutableInteractionSource() }
+    val percent = (progress * 100f).roundToInt()
     val actionLabel = when {
         updateState.downloading -> "$percent%"
         hasDownloadedFile -> "Instalar"
@@ -634,13 +614,14 @@ private fun AppUpdateBanner(
             }
             Box(
                 modifier = Modifier
-                    .heightIn(min = 34.dp)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(
                         if (updateState.downloading) ScreenLinkColors.SurfaceFloatingHigh
                         else ScreenLinkColors.PrimarySolid
                     )
-                    .clickable(enabled = !updateState.downloading, onClick = onAction)
+                    .clickable(enabled = !updateState.downloading, role = Role.Button, interactionSource = updatePress,
+                        indication = LocalIndication.current, onClick = onAction)
                     .padding(horizontal = 14.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -650,16 +631,17 @@ private fun AppUpdateBanner(
                     fontWeight = FontWeight.SemiBold,
                     color = if (updateState.downloading) ScreenLinkColors.TextPrimary else ScreenLinkColors.PrimarySolidText,
                     maxLines = 1,
-                    softWrap = false
+                    softWrap = false,
+                    modifier = Modifier.glassPressedArtwork(updatePress)
                 )
             }
             if (!updateState.downloading) {
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(ScreenLinkColors.SurfaceFloatingHigh)
-                        .clickable(onClick = onDismiss),
+                        .clickable(role = Role.Button, onClick = onDismiss),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -676,17 +658,18 @@ private fun AppUpdateBanner(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(ScreenLinkColors.SurfaceFloatingHigh)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(updateState.progress.coerceIn(0.02f, 1f))
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(ScreenLinkColors.PrimarySolid)
-                )
-            }
+                    .semantics { progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f) }
+                    .drawWithCache {
+                        val radius = CornerRadius(size.height / 2f)
+                        onDrawBehind {
+                            drawRoundRect(ScreenLinkColors.SurfaceFloatingHigh, cornerRadius = radius)
+                            val width = size.width * visualProgress.value.coerceIn(0f, 1f)
+                            val start = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
+                            if (width > 0f) drawRoundRect(ScreenLinkColors.PrimarySolid, Offset(start, 0f),
+                                Size(width, size.height), CornerRadius(minOf(width, size.height) / 2f))
+                        }
+                    }
+            )
         }
     }
 }
@@ -777,14 +760,14 @@ private fun buildHomeInbox(
 }
 
 private fun filterHomeInbox(items: List<ChatInboxItem>, query: String): List<ChatInboxItem> {
-    val q = query.trim().lowercase()
+    val q = query.trim()
     if (q.isEmpty()) return items
     val handleQuery = q.removePrefix("@")
     return traceHome("ScreenLink.Home.FilterInbox") {
         items.filter {
-            it.displayName.lowercase().contains(q) ||
-                (handleQuery.isNotEmpty() && it.handle.removePrefix("@").lowercase().contains(handleQuery)) ||
-                it.lastMessageText.lowercase().contains(q)
+            it.displayName.contains(q, ignoreCase = true) ||
+                (handleQuery.isNotEmpty() && it.handle.removePrefix("@").contains(handleQuery, ignoreCase = true)) ||
+                it.lastMessageText.contains(q, ignoreCase = true)
         }
     }
 }
@@ -825,6 +808,8 @@ private fun ChatsTabContent(
     onSubmitJoin: () -> Unit
 ) {
     if (!signedIn) {
+        val accountPress = remember { MutableInteractionSource() }
+        val callPress = remember { MutableInteractionSource() }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -844,6 +829,7 @@ private fun ChatsTabContent(
             )
             Button(
                 onClick = onOpenAuth,
+                interactionSource = accountPress,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 50.dp),
@@ -855,6 +841,7 @@ private fun ChatsTabContent(
             ) {
                 Text(
                     text = "Entrar ou criar conta",
+                    modifier = Modifier.glassPressedArtwork(accountPress),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -867,8 +854,13 @@ private fun ChatsTabContent(
                 modifier = Modifier.padding(vertical = 8.dp)
             )
 
+            Text("Para criar ou entrar numa chamada, não precisa de conta.",
+                style = MaterialTheme.typography.bodySmall, color = ScreenLinkColors.TextSecondary,
+                textAlign = TextAlign.Center)
+
             Button(
                 onClick = onCreateRoom,
+                interactionSource = callPress,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp),
@@ -878,7 +870,7 @@ private fun ChatsTabContent(
                     contentColor = ScreenLinkColors.TextPrimary
                 )
             ) {
-                Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(18.dp).glassPressedArtwork(callPress))
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = "Iniciar chamada",
@@ -909,13 +901,7 @@ private fun ChatsTabContent(
                     disabledContentColor = ScreenLinkColors.TextDisabled
                 )
             ) {
-                Text(
-                    text = if (isJoining) "Entrando…" else "Entrar",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                GlassEntryButtonLabel(if (isJoining) "Entrando…" else "Entrar", isJoining)
             }
         }
         return
@@ -1113,7 +1099,8 @@ private fun ChatsTabContent(
                     if (requestsExpanded) {
                         items(
                             items = incomingRequests,
-                            key = { "req_${it.friendshipId}" }
+                            key = { "req_${it.friendshipId}" },
+                            contentType = { "request" }
                         ) { req ->
                             val isLastRequest = req.friendshipId == incomingRequests.last().friendshipId
                             val rowShape = if (isLastRequest) {
@@ -1207,7 +1194,7 @@ private fun ChatsTabContent(
                         }
                     }
                 } else {
-                    itemsIndexed(filteredItems.orEmpty(), key = { _, item -> item.conversationId }) { _, item ->
+                    items(filteredItems.orEmpty(), key = { it.conversationId }, contentType = { "conversation" }) { item ->
                         ChatInboxRow(
                             item = item,
                             peerActivity = peerActivities[item.peerUserId],
@@ -1372,14 +1359,15 @@ private fun CallsTabContent(
     onInviteFriend: (String) -> Unit,
     onOpenAuth: () -> Unit
 ) {
-    val fabRotation by animateFloatAsState(
-        targetValue = if (speedDialExpanded) 45f else 0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "callsFabRotation"
-    )
+    val reduced = rememberReducedMotionEnabled()
+    val menu = updateTransition(speedDialExpanded, label = "callActionsMorph")
+    // One retargetable spring owns both pills, the + glyph and scrim, including reversal.
+    val reveal = menu.animateFloat(
+        transitionSpec = { if (reduced) snap() else spring(dampingRatio = 1f, stiffness = 650f) },
+        label = "sourceToActions"
+    ) { if (it) 1f else 0f }
+    val stillPresent by remember(reveal) { derivedStateOf { reveal.value > 0.001f } }
+    val endRight = LocalLayoutDirection.current == LayoutDirection.Ltr
     val fabInteraction = remember { MutableInteractionSource() }
     val fabFocusRequester = remember { FocusRequester() }
     val firstActionFocusRequester = remember { FocusRequester() }
@@ -1394,9 +1382,9 @@ private fun CallsTabContent(
     }
 
     val fabPressed by fabInteraction.collectIsPressedAsState()
-    val fabScale by animateFloatAsState(
-        targetValue = if (fabPressed) 0.92f else 1f,
-        animationSpec = tween(110, easing = FastOutSlowInEasing),
+    val fabScale = animateFloatAsState(
+        targetValue = if (fabPressed && !reduced) 0.94f else 1f,
+        animationSpec = if (reduced) snap() else spring(dampingRatio = 0.9f, stiffness = 780f),
         label = "callsFabScale"
     )
 
@@ -1505,7 +1493,7 @@ private fun CallsTabContent(
                     )
                 }
             } else {
-                items(friendsState.friends, key = { "friend_${it.friendshipId}" }) { friend ->
+                items(friendsState.friends, key = { "friend_${it.friendshipId}" }, contentType = { "friend" }) { friend ->
                     val inviteStatus = friendsState.roomInviteSendStatus[friend.profile.id]
                     val inviteBusy = inviteStatus == RoomInviteSendStatus.SENDING || inviteStatus == RoomInviteSendStatus.SENT
                     val primaryCta = friend.online && !inviteBusy
@@ -1591,86 +1579,39 @@ private fun CallsTabContent(
             }
         }
 
-        // Subtle dark scrim when speed-dial is expanded
-        AnimatedVisibility(
-            visible = speedDialExpanded,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(140)),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.56f))
-                    .then(
-                        if (speedDialExpanded) {
-                            Modifier.pointerInput(Unit) { detectTapGestures { dismissSpeedDial() } }
-                        } else {
-                            Modifier
-                        }
-                    )
-            )
+        // Draw an inert dim, never a blur or a full-screen transparency layer.
+        if (speedDialExpanded || stillPresent) {
+            Spacer(Modifier.fillMaxSize().drawWithCache {
+                onDrawBehind { drawRect(Color.Black, alpha = 0.52f * reveal.value.coerceIn(0f, 1f)) }
+            }.then(if (speedDialExpanded) Modifier.pointerInput(keyboardInput) {
+                detectTapGestures { dismissActions() }
+            } else Modifier))
         }
 
-        // Bottom-right Speed-Dial actions + rotating '+' FAB
         Column(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = 16.dp),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 16.dp),
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            AnimatedVisibility(
-                visible = speedDialExpanded,
-                enter = slideInVertically(
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMedium
-                    ),
-                    initialOffsetY = { it / 2 }
-                ) + fadeIn(tween(150, delayMillis = 45)),
-                exit = slideOutVertically(
-                    animationSpec = tween(140, easing = FastOutSlowInEasing),
-                    targetOffsetY = { it / 2 }
-                ) + fadeOut(tween(100))
-            ) {
-                LaunchedEffect(speedDialExpanded, keyboardInput) {
-                    if (speedDialExpanded && keyboardInput) firstActionFocusRequester.requestFocus()
+            if (speedDialExpanded || stillPresent) {
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LaunchedEffect(speedDialExpanded, keyboardInput) {
+                        if (speedDialExpanded && keyboardInput) firstActionFocusRequester.requestFocus()
+                    }
+                    SpeedDialActionPill(
+                        label = "Código ou link", icon = Icons.Rounded.Link,
+                        containerColor = ScreenLinkColors.ControlGraphite, contentColor = ScreenLinkColors.TextPrimary,
+                        modifier = Modifier.focusRequester(firstActionFocusRequester)
+                            .menuPillMotion(reveal, endRight, farther = true, enabled = speedDialExpanded),
+                        enabled = speedDialExpanded, outlined = true, onClick = onOpenJoinCodeSheet
+                    )
+                    SpeedDialActionPill(
+                        label = "Nova chamada", icon = Icons.Rounded.Call,
+                        containerColor = ScreenLinkColors.PrimarySolid, contentColor = ScreenLinkColors.PrimarySolidText,
+                        modifier = Modifier.menuPillMotion(reveal, endRight, farther = false, enabled = speedDialExpanded),
+                        enabled = speedDialExpanded, onClick = onCreateRoom
+                    )
                 }
-                SpeedDialActionPill(
-                    label = "Código ou link",
-                    icon = Icons.Rounded.Link,
-                    containerColor = ScreenLinkColors.ControlGraphite,
-                    contentColor = ScreenLinkColors.TextPrimary,
-                    modifier = Modifier.focusRequester(firstActionFocusRequester),
-                    enabled = speedDialExpanded,
-                    outlined = true,
-                    onClick = onOpenJoinCodeSheet
-                )
-            }
-
-            AnimatedVisibility(
-                visible = speedDialExpanded,
-                enter = slideInVertically(
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMedium
-                    ),
-                    initialOffsetY = { it / 2 }
-                ) + fadeIn(tween(150)),
-                exit = slideOutVertically(
-                    animationSpec = tween(120, easing = FastOutSlowInEasing),
-                    targetOffsetY = { it / 2 }
-                ) + fadeOut(tween(90))
-            ) {
-                SpeedDialActionPill(
-                    label = "Nova chamada",
-                    icon = Icons.Rounded.Call,
-                    containerColor = ScreenLinkColors.PrimarySolid,
-                    contentColor = ScreenLinkColors.PrimarySolidText,
-                    enabled = speedDialExpanded,
-                    onClick = onCreateRoom
-                )
             }
 
             val fabFocused by fabInteraction.collectIsFocusedAsState()
@@ -1679,8 +1620,8 @@ private fun CallsTabContent(
                     .size(56.dp)
                     .focusRequester(fabFocusRequester)
                     .graphicsLayer {
-                        scaleX = fabScale
-                        scaleY = fabScale
+                        scaleX = fabScale.value
+                        scaleY = fabScale.value
                     }
                     .clip(CircleShape)
                     .background(ScreenLinkColors.PrimarySolid)
@@ -1705,12 +1646,25 @@ private fun CallsTabContent(
                     tint = ScreenLinkColors.PrimarySolidText,
                     modifier = Modifier
                         .size(26.dp)
-                        .graphicsLayer { rotationZ = fabRotation }
+                        .graphicsLayer { rotationZ = 45f * reveal.value.coerceIn(0f, 1f) }
                 )
             }
         }
     }
 }
+
+private fun Modifier.menuPillMotion(
+    reveal: State<Float>, endRight: Boolean, farther: Boolean, enabled: Boolean
+): Modifier = this.graphicsLayer {
+    val p = GlassNavMotion.materialize(reveal.value, farther)
+    // Use the centre of the 56dp source FAB, mirrored in RTL.
+    val inset = (28.dp.toPx() / size.width.coerceAtLeast(1f)).coerceIn(0f, 0.5f)
+    transformOrigin = TransformOrigin(if (endRight) 1f - inset else inset, 1f)
+    scaleX = 0.35f + 0.65f * p
+    scaleY = 0.65f + 0.35f * p
+    translationY = (1f - p) * (40.dp.toPx() + if (farther) size.height + 12.dp.toPx() else 0f)
+    alpha = p
+}.then(if (enabled) Modifier else Modifier.clearAndSetSemantics { hideFromAccessibility() })
 
 @Composable
 private fun SpeedDialActionPill(
@@ -1783,6 +1737,7 @@ private fun JoinCodeBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { GlassEntrySheetHandle() },
         containerColor = ScreenLinkColors.SurfaceElevated,
         contentColor = ScreenLinkColors.TextPrimary
     ) {
@@ -1821,11 +1776,7 @@ private fun JoinCodeBottomSheet(
                     disabledContentColor = ScreenLinkColors.TextDisabled
                 )
             ) {
-                Text(
-                    text = if (isJoining) "Entrando…" else "Entrar",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
+                GlassEntryButtonLabel(if (isJoining) "Entrando…" else "Entrar", isJoining)
             }
             Spacer(Modifier.height(10.dp))
         }
@@ -1874,20 +1825,7 @@ private fun JoinCodeField(
                 cursorColor = ScreenLinkColors.PrimarySolid
             )
         )
-        AnimatedVisibility(
-            visible = errorMessage.isNotBlank(),
-            enter = fadeIn(tween(160)) + expandVertically(tween(160)),
-            exit = fadeOut(tween(120)) + shrinkVertically(tween(120))
-        ) {
-            Text(
-                text = errorMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = ScreenLinkColors.AccentRed,
-                modifier = Modifier
-                    .padding(horizontal = 4.dp)
-                    .semantics { liveRegion = LiveRegionMode.Polite }
-            )
-        }
+        GlassEntryNotice(message = errorMessage, isError = true)
     }
 }
 
@@ -1964,7 +1902,10 @@ private fun BottomHomeNavBar(
             pill.placeWithLayer(0, 0) {
                 // The only per-frame read is a property of the pill's independent layer.
                 // Tabs, touch targets and the drawing commands above remain stationary.
-                val fraction = activeFraction.value
+                val fraction = activeFraction.value.coerceIn(0f, 1f)
+                val bridge = GlassNavMotion.bridge(fraction)
+                scaleX = 1f + 0.085f * bridge
+                scaleY = 1f - 0.055f * bridge
                 translationX = (if (leftToRight) fraction else 1f - fraction) * travelPx
             }
             tabs.place(0, 0)
@@ -1983,6 +1924,13 @@ private fun BottomNavItem(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
+    val pressed by interactionSource.collectIsPressedAsState()
+    val reduced = rememberReducedMotionEnabled()
+    val press = animateFloatAsState(
+        targetValue = if (pressed && !reduced) 0.9f else 1f,
+        animationSpec = if (reduced) snap() else spring(dampingRatio = 0.9f, stiffness = 780f),
+        label = "tabPress"
+    )
     val contentColor = if (selected) ScreenLinkColors.IconPrimary else ScreenLinkColors.IconSecondary
     val tabDescription = when {
         badgeCount == 1 -> "$label, 1 não lida"
@@ -2020,7 +1968,7 @@ private fun BottomNavItem(
                 imageVector = icon,
                 contentDescription = null,
                 tint = contentColor,
-                modifier = Modifier.size(21.dp)
+                modifier = Modifier.size(21.dp).graphicsLayer { scaleX = press.value; scaleY = press.value }
             )
             if (badgeCount > 0) {
                 Box(
@@ -2072,6 +2020,7 @@ private fun QuickActionsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { GlassEntrySheetHandle() },
         containerColor = ScreenLinkColors.SurfaceElevated,
         contentColor = ScreenLinkColors.TextPrimary
     ) {
@@ -2100,18 +2049,19 @@ private fun QuickActionRow(
     label: String,
     onClick: () -> Unit
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(ScreenLinkColors.Surface)
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, interactionSource = interaction, indication = LocalIndication.current, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Icon(icon, contentDescription = null, tint = ScreenLinkColors.TextPrimary, modifier = Modifier.size(20.dp))
+        Icon(icon, contentDescription = null, tint = ScreenLinkColors.TextPrimary, modifier = Modifier.size(20.dp).glassPressedArtwork(interaction))
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
@@ -2139,6 +2089,7 @@ private fun AddFriendAndAccountSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { GlassEntrySheetHandle() },
         containerColor = ScreenLinkColors.SurfaceElevated,
         contentColor = ScreenLinkColors.TextPrimary
     ) {
@@ -2215,17 +2166,10 @@ private fun AddFriendAndAccountSheet(
                 )
             )
 
-            AnimatedVisibility(
-                visible = friendsState.requestFeedback.isNotBlank(),
-                enter = fadeIn(tween(150)) + expandVertically(tween(150)),
-                exit = fadeOut(tween(120)) + shrinkVertically(tween(120))
-            ) {
-                Text(
-                    text = friendsState.requestFeedback,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (friendsState.requestFeedbackIsError) ScreenLinkColors.AccentRed else ScreenLinkColors.TextSecondary
-                )
-            }
+            GlassEntryNotice(
+                message = friendsState.requestFeedback,
+                isError = friendsState.requestFeedbackIsError
+            )
 
             if (friendsState.outgoingRequests.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2345,21 +2289,18 @@ private fun AddFriendAndAccountSheet(
     }
 }
 
+private val inboxTimeFormat = DateTimeFormatter.ofPattern("HH:mm")
+private val inboxDateFormat = DateTimeFormatter.ofPattern("dd/MM")
+
 private fun formatConversationTime(timestampMs: Long): String {
-    val msgCal = Calendar.getInstance().apply { timeInMillis = timestampMs }
-    val nowCal = Calendar.getInstance()
-    val sameDay = msgCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
-        msgCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
-    if (sameDay) {
-        return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+    val zone = ZoneId.systemDefault()
+    val sent = Instant.ofEpochMilli(timestampMs).atZone(zone)
+    val today = LocalDate.now(zone)
+    return when (sent.toLocalDate()) {
+        today -> sent.format(inboxTimeFormat)
+        today.minusDays(1) -> "Ontem"
+        else -> sent.format(inboxDateFormat)
     }
-    nowCal.add(Calendar.DAY_OF_YEAR, -1)
-    val yesterday = msgCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
-        msgCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
-    if (yesterday) {
-        return "Ontem"
-    }
-    return SimpleDateFormat("dd/MM", Locale.getDefault()).format(Date(timestampMs))
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -2373,6 +2314,7 @@ fun ProfileSheet(
     onRemoveProfilePhoto: () -> Unit = {},
     onSave: (name: String, avatar: String, status: String, serverOrigin: String?) -> Unit
 ) {
+    val reduce = rememberReducedMotionEnabled()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var name by rememberSaveable(profile.name) { mutableStateOf(profile.name) }
     var status by rememberSaveable(profile.status) { mutableStateOf(profile.status) }
@@ -2389,15 +2331,16 @@ fun ProfileSheet(
     }
     val hasCustomPhoto = avatar.startsWith("data:image/", ignoreCase = true)
 
-    val chevronRotation by animateFloatAsState(
+    val chevronRotation = animateFloatAsState(
         targetValue = if (advancedExpanded) 180f else 0f,
-        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        animationSpec = if (reduce) snap() else spring(dampingRatio = 1f, stiffness = 640f),
         label = "advancedChevron"
     )
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        dragHandle = { GlassEntrySheetHandle() },
         containerColor = ScreenLinkColors.SurfaceElevated,
         contentColor = ScreenLinkColors.TextPrimary
     ) {
@@ -2433,7 +2376,7 @@ fun ProfileSheet(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                             )
                         },
-                        modifier = Modifier.heightIn(min = 38.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                         shape = RoundedCornerShape(999.dp),
                         border = BorderStroke(1.dp, ScreenLinkColors.Border),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -2458,7 +2401,7 @@ fun ProfileSheet(
                     if (hasCustomPhoto) {
                         OutlinedButton(
                             onClick = onRemoveProfilePhoto,
-                            modifier = Modifier.heightIn(min = 38.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                             shape = RoundedCornerShape(999.dp),
                             border = BorderStroke(1.dp, ScreenLinkColors.Border),
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -2491,7 +2434,7 @@ fun ProfileSheet(
             }
 
             FlowRow(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -2499,32 +2442,30 @@ fun ProfileSheet(
                     val selected = preset.id == avatar
                     val ringColor by animateColorAsState(
                         targetValue = if (selected) ScreenLinkColors.PrimarySolid else ScreenLinkColors.Border,
-                        animationSpec = tween(180, easing = FastOutSlowInEasing),
+                        animationSpec = if (reduce) snap() else tween(160, easing = FastOutSlowInEasing),
                         label = "presetRing"
                     )
-                    val scale by animateFloatAsState(
-                        targetValue = if (selected) 1.08f else 1f,
-                        animationSpec = tween(180, easing = FastOutSlowInEasing),
+                    val scale = animateFloatAsState(
+                        targetValue = if (selected && !reduce) 1.06f else 1f,
+                        animationSpec = if (reduce) snap() else spring(dampingRatio = 0.95f, stiffness = 700f),
                         label = "presetScale"
                     )
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
-                            .graphicsLayer {
-                                scaleX = scale
-                                scaleY = scale
-                            }
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .selectable(selected = selected, role = Role.RadioButton) { avatar = preset.id }
+                            .semantics { contentDescription = preset.label },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(Modifier.size(42.dp)
+                            .graphicsLayer { scaleX = scale.value; scaleY = scale.value }
                             .clip(CircleShape)
                             .background(Brush.linearGradient(listOf(Color(preset.colorStart), Color(preset.colorEnd))))
                             .border(if (selected) 2.5.dp else 1.dp, ringColor, CircleShape)
-                            .clickable { avatar = preset.id },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = preset.label.take(1),
-                            color = Color(0xFF0D0D0D),
-                            fontWeight = FontWeight.Bold
-                        )
+                            .clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+                            Text(preset.label.take(1), color = Color(0xFF0D0D0D), fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -2573,7 +2514,9 @@ fun ProfileSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable { advancedExpanded = !advancedExpanded }
+                            .heightIn(min = 48.dp)
+                            .clickable(role = Role.Button) { advancedExpanded = !advancedExpanded }
+                            .semantics { stateDescription = if (advancedExpanded) "Expandidas" else "Recolhidas" }
                             .padding(vertical = 6.dp, horizontal = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
@@ -2589,21 +2532,23 @@ fun ProfileSheet(
                             tint = ScreenLinkColors.TextTertiary,
                             modifier = Modifier
                                 .size(18.dp)
-                                .graphicsLayer { rotationZ = chevronRotation }
+                                .graphicsLayer { rotationZ = chevronRotation.value }
                         )
                     }
                     AnimatedVisibility(
                         visible = advancedExpanded,
-                        enter = fadeIn(tween(180)) + expandVertically(tween(200)),
-                        exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
+                        enter = if (reduce) androidx.compose.animation.EnterTransition.None else expandVertically(tween(180)) + fadeIn(tween(140)),
+                        exit = if (reduce) androidx.compose.animation.ExitTransition.None else shrinkVertically(tween(150)) + fadeOut(tween(100))
                     ) {
                         OutlinedTextField(
                             value = server,
+                            enabled = advancedExpanded,
                             onValueChange = { server = it },
                             label = { Text("Servidor personalizado") },
                             placeholder = { Text(ScreenLinkProtocol.DEFAULT_SERVER_ORIGIN) },
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().then(if (advancedExpanded) Modifier
+                                else Modifier.clearAndSetSemantics { hideFromAccessibility() }),
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = ScreenLinkColors.BorderStrong,

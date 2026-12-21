@@ -1,6 +1,7 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { BrandMark, Icon, MotionIcon, type IconName } from './Icons';
 import './OnboardingDialog.css';
+import { SelectionInk } from './SelectionInk';
 
 export const ONBOARDING_STEPS: Array<{ icon: IconName; eyebrow: string; title: string; description: string; points: string[] }> = [
   {
@@ -26,7 +27,7 @@ export const ONBOARDING_STEPS: Array<{ icon: IconName; eyebrow: string; title: s
   }
 ];
 
-const OnboardingPreview = memo(function OnboardingPreview({ step }: { step: number }) {
+const OnboardingPreview = memo(function OnboardingPreview({ step, desktopActions }: { step: number; desktopActions: boolean }) {
   return (
     <div className={`onboarding-preview is-step-${step}`} aria-hidden="true">
       <div className="onboarding-preview-app">
@@ -60,13 +61,16 @@ const OnboardingPreview = memo(function OnboardingPreview({ step }: { step: numb
               <div className="preview-calls-center">
                 <div className="preview-brand-tile"><BrandMark /></div>
                 <strong>Chamadas</strong>
+                {desktopActions && (
+                  <div className="preview-call-actions"><span>Nova chamada</span><span>Código ou link</span></div>
+                )}
                 <span className="preview-preset-chip">1080p · 60 FPS</span>
               </div>
-              <div className="preview-fab-stack">
+              {!desktopActions && <div className="preview-fab-stack">
                 <div className="preview-fab-item"><span>Código ou link</span><b><Icon name="link" /></b></div>
                 <div className="preview-fab-item"><span>Nova chamada</span><b className="is-primary"><Icon name="phone" /></b></div>
                 <div className="preview-fab-main"><Icon name="plus" /></div>
-              </div>
+              </div>}
             </section>
           )}
           {step === 2 && (
@@ -98,6 +102,7 @@ const OnboardingPreview = memo(function OnboardingPreview({ step }: { step: numb
 });
 
 export interface OnboardingDialogProps {
+  desktopActions: boolean;
   open: boolean;
   className: string;
   step: number;
@@ -106,6 +111,7 @@ export interface OnboardingDialogProps {
 }
 
 const OnboardingDialog = memo(function OnboardingDialog({
+  desktopActions,
   open,
   className,
   step,
@@ -114,7 +120,14 @@ const OnboardingDialog = memo(function OnboardingDialog({
 }: OnboardingDialogProps) {
   const dialogRef = useRef<HTMLElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
-  const onboarding = ONBOARDING_STEPS[step] ?? ONBOARDING_STEPS[0];
+  const [lastStep, setLastStep] = useState({ step, direction: 1 });
+  const direction = step === lastStep.step ? lastStep.direction : step > lastStep.step ? 1 : -1;
+  if (lastStep.step !== step) setLastStep({ step, direction });
+  const onboarding = desktopActions && step === 1 ? {
+    ...ONBOARDING_STEPS[1],
+    description: 'Em Chamadas, selecione Nova chamada para criar uma sala. Se recebeu um convite, escolha Código ou link.',
+    points: ['Você pode participar como convidado', 'Convide outras pessoas pela barra superior da sala']
+  } : ONBOARDING_STEPS[step] ?? ONBOARDING_STEPS[0];
 
   useEffect(() => {
     if (!open) return undefined;
@@ -124,6 +137,7 @@ const OnboardingDialog = memo(function OnboardingDialog({
     }
 
     const handleTutorialKeys = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         onFinish();
@@ -139,7 +153,10 @@ const OnboardingDialog = memo(function OnboardingDialog({
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
       const currentActive = document.activeElement;
-      if (event.shiftKey && (currentActive === first || currentActive === dialog)) {
+      if (!dialog.contains(currentActive)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus({ preventScroll: true });
+      } else if (event.shiftKey && (currentActive === first || currentActive === dialog)) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && currentActive === last) {
@@ -163,10 +180,11 @@ const OnboardingDialog = memo(function OnboardingDialog({
   }, [onFinish, onStepChange, open]);
 
   return (
-    <div className={`onboarding-backdrop motion-overlay ${className}`} role="presentation">
+    <div className={`onboarding-backdrop motion-overlay ${className}`} role="presentation" inert={!open}>
       <section
         ref={dialogRef}
         className={`onboarding-dialog t-modal ${className}`}
+        data-step-direction={direction > 0 ? 'forward' : 'backward'}
         role="dialog"
         aria-modal="true"
         aria-labelledby="onboarding-title"
@@ -178,14 +196,15 @@ const OnboardingDialog = memo(function OnboardingDialog({
           <span className="onboarding-counter">{String(step + 1).padStart(2, '0')} / {String(ONBOARDING_STEPS.length).padStart(2, '0')}</span>
           <button type="button" onClick={onFinish} aria-label="Fechar tutorial"><Icon name="close" /></button>
         </header>
-        <OnboardingPreview step={step} />
-        <div className="onboarding-content t-stagger is-shown" key={`copy-${step}`}>
-          <div className="onboarding-step-label t-stagger-line t-stagger-line--1"><Icon name={onboarding.icon} /><span>{onboarding.eyebrow}</span></div>
-          <h2 className="t-stagger-line t-stagger-line--2" id="onboarding-title">{onboarding.title}</h2>
-          <p className="t-stagger-line t-stagger-line--3" id="onboarding-description">{onboarding.description}</p>
-          <div className="onboarding-notes t-stagger-line t-stagger-line--4">{onboarding.points.map(point => <span key={point}><Icon name="check" />{point}</span>)}</div>
+        <OnboardingPreview step={step} desktopActions={desktopActions} key={`preview-${step}`} />
+        <div className="onboarding-content" key={`copy-${step}`}>
+          <div className="onboarding-step-label"><Icon name={onboarding.icon} /><span>{onboarding.eyebrow}</span></div>
+          <h2 id="onboarding-title">{onboarding.title}</h2>
+          <p id="onboarding-description">{onboarding.description}</p>
+          <div className="onboarding-notes">{onboarding.points.map(point => <span key={point}><Icon name="check" />{point}</span>)}</div>
         </div>
-        <nav className="onboarding-progress" aria-label="Progresso do tutorial">
+        <nav className="onboarding-progress sl-glass-selection" aria-label="Progresso do tutorial">
+          <SelectionInk selection={String(step)} selector='[aria-current="step"]' />
           {ONBOARDING_STEPS.map((item, index) => (
             <button
               key={item.title}

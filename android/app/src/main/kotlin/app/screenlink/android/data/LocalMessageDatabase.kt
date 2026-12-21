@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import app.screenlink.android.model.ChatDelivery
 import app.screenlink.android.model.ChatMessage
 import app.screenlink.android.model.ConversationStorageSummary
+import app.screenlink.android.model.FriendEntry
 import app.screenlink.android.model.LocalConversation
 import app.screenlink.android.model.LocalStorageStats
 import app.screenlink.android.model.MediaAttachment
@@ -32,6 +33,8 @@ data class ConversationMeta(
     val avatar: String = "orbit"
 )
 
+data class StoredRoomChat(val messages: List<ChatMessage>, val locallyAuthoredIds: Set<String>)
+
 class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
     DB_NAME,
@@ -46,6 +49,15 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         db.enableWriteAheadLogging()
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        // No version change: existing v4 installs and older APKs ignore the sidecar.
+        if (!db.isReadOnly) {
+            db.execSQL(CREATE_ROOM_CHAT_AUTHORSHIP_SQL)
+            db.execSQL(CREATE_ROOM_CHAT_AUTHORSHIP_DELETE_TRIGGER_SQL)
+        }
     }
 
     private fun createTables(db: SQLiteDatabase) {
@@ -178,6 +190,39 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+
+    /** Presence polling is not conversation activity. Refresh only changed friend metadata. */
+    fun syncFriendConversationMetadata(ownerAccountId: String, friends: List<FriendEntry>) {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (!AccountScopePolicy.isAuthenticatedOwner(owner) || friends.isEmpty()) return
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            for (friend in friends) {
+                val profile = friend.profile
+                if (profile.id.isBlank()) continue
+                upsertConversationInternal(
+                    db = db,
+                    ownerAccountId = owner,
+                    id = AccountScopePolicy.scopedConversationId(owner, profile.id),
+                    meta = ConversationMeta(
+                        kind = "dm",
+                        peerUserId = profile.id,
+                        title = profile.displayName,
+                        handle = profile.username,
+                        avatar = profile.avatar
+                    ),
+                    now = now,
+                    skipUnchangedMetadata = true
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun updateConversationAvatar(ownerAccountId: String, conversationId: String, avatar: String) {
         val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
         if (owner.isEmpty() || conversationId.isBlank()) return
@@ -224,6 +269,57 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         }
         return result
     }
+
+
+    /** Scope and authorship are local only: neither a peer's name nor wire fields are proof. */
+    fun getRoomChatHistory(ownerAccountId: String, roomId: String, limit: Int = 200): StoredRoomChat {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || roomId.isBlank()) return StoredRoomChat(emptyList(), emptySet())
+        val conversationId = AccountScopePolicy.scopedRoomConversationId(owner, roomId)
+        val db = readableDatabase
+        val originColumn = if (!db.isReadOnly || hasRoomAuthorshipTable(db)) {
+            """
+            (SELECT a.authored_locally FROM room_chat_authorship a
+             WHERE a.storage_row_id = m.id AND a.owner_account_id = m.owner_account_id
+                 AND a.conversation_id = m.conversation_id)
+            """.trimIndent()
+        } else {
+            // A pre-provenance database opened read-only can still show its old history.
+            "NULL"
+        }
+        val messages = ArrayList<ChatMessage>()
+        val authors = LinkedHashSet<String>()
+        db.rawQuery(
+            """
+            SELECT $MESSAGE_SELECT_COLUMNS, $originColumn AS local_origin
+            FROM (
+                SELECT $MESSAGE_SELECT_COLUMNS, owner_account_id, conversation_id
+                FROM messages
+                WHERE owner_account_id = ? AND conversation_id = ?
+                ORDER BY sent_at DESC, id DESC
+                LIMIT ?
+            ) m
+            ORDER BY sent_at ASC, id ASC
+            """.trimIndent(),
+            arrayOf(owner, conversationId, limit.coerceIn(1, 1000).toString())
+        ).use { cursor ->
+            val provenanceIdx = cursor.getColumnIndexOrThrow("local_origin")
+            while (cursor.moveToNext()) {
+                val message = parseMessageCursor(cursor)
+                // Only local room outbound writes assigned delivery in older builds. Unknown
+                // legacy solo rows stay unclassified. An explicit inbound marker wins.
+                val authoredHere = if (cursor.isNull(provenanceIdx)) message.delivery != null
+                    else cursor.getInt(provenanceIdx) == 1
+                if (!message.system && authoredHere) authors += message.id
+                messages += message
+            }
+        }
+        return StoredRoomChat(messages, authors)
+    }
+
+    private fun hasRoomAuthorshipTable(db: SQLiteDatabase): Boolean =
+        db.rawQuery("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'room_chat_authorship'", null)
+            .use { it.moveToFirst() }
 
     fun getMessagesPage(
         ownerAccountId: String,
@@ -596,6 +692,32 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         message: ChatMessage,
         incrementUnread: Boolean,
         conversationMeta: ConversationMeta? = null
+    ): Boolean = saveMessageInternal(ownerAccountId, conversationId, message, incrementUnread, conversationMeta)
+
+    /** Room-only sidecar is kept in the same transaction as the persisted message. */
+    fun saveRoomChatMessage(
+        ownerAccountId: String,
+        roomId: String,
+        message: ChatMessage,
+        authoredLocally: Boolean,
+        conversationMeta: ConversationMeta
+    ): Boolean {
+        val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
+        if (owner.isEmpty() || roomId.isBlank() || message.system) return false
+        require(conversationMeta.kind == "room")
+        return saveMessageInternal(
+            owner, AccountScopePolicy.scopedRoomConversationId(owner, roomId),
+            message, false, conversationMeta, roomAuthoredLocally = authoredLocally
+        )
+    }
+
+    private fun saveMessageInternal(
+        ownerAccountId: String,
+        conversationId: String,
+        message: ChatMessage,
+        incrementUnread: Boolean,
+        conversationMeta: ConversationMeta?,
+        roomAuthoredLocally: Boolean? = null
     ): Boolean {
         val owner = AccountScopePolicy.normalizeAccountId(ownerAccountId)
         if (owner.isEmpty() || conversationId.isBlank() || message.id.isBlank()) return false
@@ -645,6 +767,15 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             }
             val rowId = db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_IGNORE)
             inserted = rowId != -1L
+            if (inserted && roomAuthoredLocally != null) {
+                val origin = ContentValues().apply {
+                    put("storage_row_id", rowIdKey)
+                    put("owner_account_id", owner)
+                    put("conversation_id", conversationId)
+                    put("authored_locally", if (roomAuthoredLocally) 1 else 0)
+                }
+                db.insertOrThrow("room_chat_authorship", null, origin)
+            }
 
             if (conversationMeta != null) {
                 upsertConversationInternal(db, owner, conversationId, conversationMeta, now)
@@ -1283,7 +1414,8 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         id: String,
         meta: ConversationMeta,
         now: Long,
-        forceAvatar: Boolean = false
+        forceAvatar: Boolean = false,
+        skipUnchangedMetadata: Boolean = false
     ) {
         val incomingAvatar = meta.avatar.trim().ifBlank { "orbit" }
         val insertValues = ContentValues().apply {
@@ -1320,9 +1452,23 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 if (!shouldPreserveExistingAvatar) {
                     put("avatar", incomingAvatar)
                 }
-                put("updated_at", now)
+
             }
-            db.update("conversations", updateValues, "id = ? AND owner_account_id = ?", arrayOf(id, ownerAccountId))
+            val ownerWhere = "id = ? AND owner_account_id = ?"
+            val ownerArgs = arrayOf(id, ownerAccountId)
+            if (skipUnchangedMetadata) {
+                // Only the effective fields being written are compared. In particular,
+                // a preserved local avatar and a blank incoming handle are not changes.
+                val metadataColumns = updateValues.keySet().sorted()
+                val changed = metadataColumns.joinToString(" OR ") { "$it IS NOT ?" }
+                val metadataArgs = metadataColumns.map { requireNotNull(updateValues.getAsString(it)) }
+                updateValues.put("updated_at", now)
+                db.update("conversations", updateValues, "$ownerWhere AND ($changed)",
+                    ownerArgs + metadataArgs)
+            } else {
+                updateValues.put("updated_at", now)
+                db.update("conversations", updateValues, ownerWhere, ownerArgs)
+            }
         }
     }
 
@@ -1412,6 +1558,29 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 reply_to_text TEXT,
                 reactions_json TEXT
             )
+            """.trimIndent()
+
+
+        private val CREATE_ROOM_CHAT_AUTHORSHIP_SQL =
+            """
+            CREATE TABLE IF NOT EXISTS room_chat_authorship (
+                storage_row_id TEXT PRIMARY KEY,
+                owner_account_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                authored_locally INTEGER NOT NULL CHECK (authored_locally IN (0, 1))
+            )
+            """.trimIndent()
+
+        private val CREATE_ROOM_CHAT_AUTHORSHIP_DELETE_TRIGGER_SQL =
+            """
+            CREATE TRIGGER IF NOT EXISTS room_chat_forget_author_on_delete
+            AFTER DELETE ON messages
+            WHEN OLD.conversation_id LIKE 'acct:%:room:%'
+            BEGIN
+                DELETE FROM room_chat_authorship WHERE storage_row_id = OLD.id
+                    AND owner_account_id = OLD.owner_account_id
+                    AND conversation_id = OLD.conversation_id;
+            END
             """.trimIndent()
 
         internal val INDEX_STATEMENTS: List<String> = listOf(

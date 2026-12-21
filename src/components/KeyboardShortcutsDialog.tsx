@@ -1,72 +1,26 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useRef } from 'react';
+import { useOverlayKeyboard } from './useOverlayKeyboard';
 import { DESKTOP_SHORTCUTS } from '../desktopShortcuts';
 import { Icon } from './Icons';
 
 export interface KeyboardShortcutsDialogProps {
   open: boolean;
+  motionClass: string;
   onClose: () => void;
 }
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
 export const KeyboardShortcutsDialog = memo(function KeyboardShortcutsDialog({
   open,
+  motionClass,
   onClose
 }: KeyboardShortcutsDialogProps) {
   const dialogRef = useRef<HTMLElement>(null);
-  const closeBtnRef = useRef<HTMLButtonElement>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return undefined;
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const frame = window.requestAnimationFrame(() => {
-      closeBtnRef.current?.focus({ preventScroll: true });
-    });
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const dialog = dialogRef.current;
-      if (!dialog) return;
-      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-      if (focusable.length === 0) {
-        event.preventDefault();
-        dialog.focus({ preventScroll: true });
-        return;
-      }
-      const first = focusable[0]!;
-      const last = focusable[focusable.length - 1]!;
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || active === dialog)) {
-        event.preventDefault();
-        last.focus({ preventScroll: true });
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus({ preventScroll: true });
-      }
-    };
-
-    document.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      document.removeEventListener('keydown', handleKeyDown, true);
-      previousFocusRef.current?.focus({ preventScroll: true });
-      previousFocusRef.current = null;
-    };
-  }, [open, onClose]);
-
-  if (!open) return null;
+  useOverlayKeyboard(open, dialogRef, onClose);
 
   return (
     <div
-      className="sl-info-modal-backdrop sl-shortcuts-backdrop"
+      className={`sl-info-modal-backdrop sl-shortcuts-backdrop motion-overlay ${motionClass}`}
+      inert={!open}
       role="presentation"
       onPointerDown={event => {
         if (event.target === event.currentTarget) onClose();
@@ -74,9 +28,10 @@ export const KeyboardShortcutsDialog = memo(function KeyboardShortcutsDialog({
     >
       <section
         ref={dialogRef}
-        className="sl-info-modal sl-shortcuts-modal"
+        className={`sl-info-modal sl-shortcuts-modal t-modal ${motionClass}`}
+        inert={!open}
         role="dialog"
-        aria-modal="true"
+        aria-modal={open || undefined}
         aria-labelledby="shortcuts-dialog-title"
         tabIndex={-1}
       >
@@ -86,7 +41,7 @@ export const KeyboardShortcutsDialog = memo(function KeyboardShortcutsDialog({
             <p>Navegação rápida no desktop</p>
           </div>
           <button
-            ref={closeBtnRef}
+            data-initial-focus
             type="button"
             className="sl-info-modal-close is-inline"
             onClick={onClose}

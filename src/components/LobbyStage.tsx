@@ -1,7 +1,9 @@
-import { memo, useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { motionReduced, sourceTransform } from '../liquidMotion';
 import { AndroidMark, BrandMark, Icon, WindowsMark } from './Icons';
 
 export interface LobbyStageProps {
+  desktopActions?: boolean;
   joinValue: string;
   joinEntryError: boolean;
   invalidEntryMessage: string;
@@ -27,6 +29,7 @@ export interface LobbyStageProps {
 }
 
 export const LobbyStage = memo(function LobbyStage({
+  desktopActions = false,
   joinValue,
   joinEntryError,
   invalidEntryMessage,
@@ -51,6 +54,7 @@ export const LobbyStage = memo(function LobbyStage({
 }: LobbyStageProps) {
   const [speedDialOpen, setSpeedDialOpen] = useState(false);
   const [joinModalOpen, setJoinModalOpen] = useState(false);
+  const [joinModalPresent, setJoinModalPresent] = useState(false);
   const joinInputRef = useRef<HTMLInputElement>(null);
   const joinModalRef = useRef<HTMLDivElement>(null);
   const fabWrapRef = useRef<HTMLDivElement>(null);
@@ -58,6 +62,59 @@ export const LobbyStage = memo(function LobbyStage({
   const fabMenuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const wasJoinModalOpenRef = useRef(false);
+  const joinAnimationRef = useRef<Animation | null>(null);
+
+  useLayoutEffect(() => {
+    const surface = joinModalRef.current;
+    if (!surface) return;
+    if (motionReduced(surface) || !surface.animate) {
+      if (!joinModalOpen) setJoinModalPresent(false);
+      return;
+    }
+    // The persistent join button (or the collapsed +) is the animation origin.
+    // Compute both boxes at rest, but start an interrupted animation where it actually was.
+    const prior = joinAnimationRef.current;
+    const current = prior && prior.playState !== 'finished' ? getComputedStyle(surface) : null;
+    const fromCurrent = current ? { transform: current.transform, opacity: current.opacity } : undefined;
+    prior?.cancel();
+    surface.dataset.sourceEntry = 'true';
+    const transform = sourceTransform(fabMainRef.current, surface) || 'translateY(8px) scale(.95)';
+    const small = { transform, opacity: .12 };
+    const full = { transform: 'none', opacity: 1 };
+    const animation = surface.animate(
+      [fromCurrent ?? (joinModalOpen ? small : full), joinModalOpen ? full : small],
+      {
+        duration: joinModalOpen ? 245 : 180,
+        easing: joinModalOpen ? 'cubic-bezier(.20,.80,.18,1)' : 'cubic-bezier(.55,.15,.82,.45)'
+      }
+    );
+    joinAnimationRef.current = animation;
+    const reduceToClosed = () => {
+      if (!joinModalOpen && joinAnimationRef.current === animation) setJoinModalPresent(false);
+    };
+    const preference = matchMedia('(prefers-reduced-motion: reduce)');
+    const stopIfReduced = () => {
+      if (!motionReduced(surface)) return;
+      animation.cancel();
+      reduceToClosed();
+    };
+    // A hidden or throttled window may not advance the compositor timeline.
+    // Closing releases focus now and always removes the inert tree shortly after.
+    const closeFallback = !joinModalOpen ? window.setTimeout(reduceToClosed, 230) : null;
+    preference.addEventListener('change', stopIfReduced);
+    const observer = new MutationObserver(stopIfReduced);
+    const shell = surface.closest('.sl-shell');
+    if (shell) observer.observe(shell, { attributes: true, attributeFilter: ['class'] });
+    const stopWatching = () => {
+      preference.removeEventListener('change', stopIfReduced); observer.disconnect();
+      if (closeFallback !== null) window.clearTimeout(closeFallback);
+    };
+    animation.finished.then(() => { stopWatching(); reduceToClosed(); }, stopWatching);
+    // Disjoint from the preference watcher so the next render can measure interrupted motion.
+    return stopWatching;
+  }, [joinModalOpen, joinModalPresent]);
+
+  useEffect(() => () => { joinAnimationRef.current?.cancel(); }, []);
 
   const restoreFocusToTrigger = () => {
     const saved = lastFocusedRef.current;
@@ -169,8 +226,9 @@ export const LobbyStage = memo(function LobbyStage({
   const handleOpenJoinModal = () => {
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const isInsideSpeedDialMenu = Boolean(active && fabWrapRef.current?.contains(active));
-    lastFocusedRef.current = isInsideSpeedDialMenu || !active ? fabMainRef.current : active;
+    lastFocusedRef.current = desktopActions || isInsideSpeedDialMenu || !active ? fabMainRef.current : active;
     setSpeedDialOpen(false);
+    setJoinModalPresent(true);
     setJoinModalOpen(true);
   };
 
@@ -181,6 +239,18 @@ export const LobbyStage = memo(function LobbyStage({
           <BrandMark />
         </div>
         <h1 className="sl-calls-title">Chamadas</h1>
+        {desktopActions && (
+          <div className="sl-desktop-call-actions">
+            <button type="button" className="sl-create-call" onClick={handleStartCall}>
+              <Icon name="phone" />
+              Nova chamada
+            </button>
+            <button type="button" className="sl-join-call" ref={fabMainRef} aria-haspopup="dialog" onClick={handleOpenJoinModal}>
+              <Icon name="link" />
+              Código ou link
+            </button>
+          </div>
+        )}
 
         {hasSavedOwnerSession && (
           <button className="sl-calls-resume-pill" type="button" onClick={onResumeOwnerSession}>
@@ -196,7 +266,7 @@ export const LobbyStage = memo(function LobbyStage({
           </span>
         </button>
 
-        {!signedIn && (
+        {!signedIn && !desktopActions && (
           <p className="sl-lobby-guest-note">
             Modo convidado ·{' '}
             <button type="button" className="sl-lobby-guest-link" onClick={onOpenAuth}>
@@ -235,63 +305,69 @@ export const LobbyStage = memo(function LobbyStage({
         </footer>
       )}
 
-      {/* Speed-Dial Scrim */}
-      <div
-        className={`sl-fab-scrim ${speedDialOpen ? 'is-open' : ''}`}
-        aria-hidden={!speedDialOpen}
-        onClick={() => setSpeedDialOpen(false)}
-      />
+      {!desktopActions && (
+        <>
+          <div
+            className={`sl-fab-scrim ${speedDialOpen ? 'is-open' : ''}`}
+            aria-hidden={!speedDialOpen}
+            onClick={() => setSpeedDialOpen(false)}
+          />
 
-      {/* Bottom-Right Speed-Dial + FAB */}
-      <div ref={fabWrapRef} className={`sl-fab-wrap ${speedDialOpen ? 'is-open' : ''}`}>
-        <div className="sl-fab-actions" role="menu" aria-label="Ações de chamada">
-          <button
-            ref={el => { fabMenuItemRefs.current[0] = el; }}
-            type="button"
-            role="menuitem"
-            className="sl-fab-action is-second"
-            tabIndex={speedDialOpen ? 0 : -1}
-            onClick={handleOpenJoinModal}
-          >
-            <span className="sl-fab-action-label">Código ou link</span>
-            <span className="sl-fab-action-icon" aria-hidden="true">
-              <Icon name="link" />
-            </span>
-          </button>
+          {/* Bottom-Right Speed-Dial + FAB */}
+          <div ref={fabWrapRef} className={`sl-fab-wrap ${speedDialOpen ? 'is-open' : ''}`}>
+            <div className="sl-fab-actions" inert={!speedDialOpen} role="menu" aria-label="Ações de chamada">
+              <button
+                ref={el => { fabMenuItemRefs.current[0] = el; }}
+                type="button"
+                role="menuitem"
+                className="sl-fab-action is-second"
+                tabIndex={speedDialOpen ? 0 : -1}
+                onClick={handleOpenJoinModal}
+              >
+                <span className="sl-fab-action-label">Código ou link</span>
+                <span className="sl-fab-action-icon" aria-hidden="true">
+                  <Icon name="link" />
+                </span>
+              </button>
 
-          <button
-            ref={el => { fabMenuItemRefs.current[1] = el; }}
-            type="button"
-            role="menuitem"
-            className="sl-fab-action is-first"
-            tabIndex={speedDialOpen ? 0 : -1}
-            onClick={handleStartCall}
-          >
-            <span className="sl-fab-action-label">Nova chamada</span>
-            <span className="sl-fab-action-icon is-primary" aria-hidden="true">
-              <Icon name="phone" />
-            </span>
-          </button>
-        </div>
+              <button
+                ref={el => { fabMenuItemRefs.current[1] = el; }}
+                type="button"
+                role="menuitem"
+                className="sl-fab-action is-first"
+                tabIndex={speedDialOpen ? 0 : -1}
+                onClick={handleStartCall}
+              >
+                <span className="sl-fab-action-label">Nova chamada</span>
+                <span className="sl-fab-action-icon is-primary" aria-hidden="true">
+                  <Icon name="phone" />
+                </span>
+              </button>
+            </div>
 
-        <button
-          ref={fabMainRef}
-          type="button"
-          className={`sl-fab-main ${speedDialOpen ? 'is-open' : ''}`}
-          onClick={() => setSpeedDialOpen(open => !open)}
-          aria-expanded={speedDialOpen}
-          aria-haspopup="menu"
-          aria-label={speedDialOpen ? 'Fechar ações' : 'Nova chamada ou entrar por código'}
-          title={speedDialOpen ? 'Fechar' : 'Iniciar ou entrar em chamada'}
-        >
-          <Icon name="plus" />
-        </button>
-      </div>
+            <button
+              ref={fabMainRef}
+              type="button"
+              className={`sl-fab-main ${speedDialOpen ? 'is-open' : ''}`}
+              onClick={() => setSpeedDialOpen(open => !open)}
+              aria-expanded={speedDialOpen}
+              aria-haspopup="menu"
+              aria-label={speedDialOpen ? 'Fechar ações' : 'Nova chamada ou entrar por código'}
+              title={speedDialOpen ? 'Fechar' : 'Iniciar ou entrar em chamada'}
+            >
+              <Icon name="plus" />
+            </button>
+          </div>
+        </>
+      )}
 
       {/* Centered Minimalist Join Modal */}
-      {joinModalOpen && (
+      {joinModalPresent && (
         <div
           className="sl-join-modal-backdrop"
+          data-expanded={joinModalOpen}
+          inert={!joinModalOpen}
+          aria-hidden={!joinModalOpen}
           role="dialog"
           aria-modal="true"
           aria-label="Entrar com código ou link"
@@ -337,7 +413,7 @@ export const LobbyStage = memo(function LobbyStage({
                 </button>
               </div>
               <p id="join-room-error" className="t-error-msg" role="alert" aria-live="assertive">
-                {joinEntryError ? invalidEntryMessage : ''}
+                {joinEntryError && <span className="sl-shell-alert-copy" key={invalidEntryMessage}>{invalidEntryMessage}</span>}
               </p>
             </form>
           </div>

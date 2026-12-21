@@ -9,6 +9,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -79,6 +81,8 @@ import app.screenlink.android.protocol.ScreenLinkProtocol
 import app.screenlink.android.protocol.ServerEvent
 import app.screenlink.android.service.CallForegroundService
 import app.screenlink.android.webrtc.SignalingClient
+import app.screenlink.android.webrtc.CaptureStartResult
+import app.screenlink.android.webrtc.DefaultNetworkRecovery
 import app.screenlink.android.webrtc.WebRtcManager
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
@@ -143,6 +147,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private val participantsMap = LinkedHashMap<String, RoomParticipant>()
     private val roomChatTracker = RoomChatDeliveryTracker()
+    private var roomChatHistoryRevision = 0L
     private val roomChatTimeoutJobs = ConcurrentHashMap<String, Job>()
     private val roomChatWriteJobs = ConcurrentHashMap<String, Job>()
     private val directReadVisibility = DirectReadVisibility()
@@ -278,7 +283,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         context = appContext,
         scope = viewModelScope,
         onLocalOffer = { peerId, sdp ->
-            signalingClient.send(ScreenLinkProtocol.buildPeerSdpSignal(peerId, "offer", sdp))
+            _uiState.value.signalingConnected && signalingClient.send(ScreenLinkProtocol.buildPeerSdpSignal(peerId, "offer", sdp))
         },
         onLocalAnswer = { peerId, sdp ->
             signalingClient.send(ScreenLinkProtocol.buildPeerSdpSignal(peerId, "answer", sdp))
@@ -317,7 +322,29 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     val remoteScreenTracks: StateFlow<Map<String, VideoTrack>> get() = webRtcManager.remoteScreenTracks
     val currentAccountUserId: String? get() = supabaseRepo.currentUserId
 
+    private val defaultNetworkManager = appContext.getSystemService(ConnectivityManager::class.java)
+    private val defaultNetworkRecovery = DefaultNetworkRecovery<Network>()
+    private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLost(network: Network) {
+            viewModelScope.launch(Dispatchers.Main.immediate) { defaultNetworkRecovery.lost(network) }
+        }
+
+        override fun onAvailable(network: Network) {
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                if (!defaultNetworkRecovery.available(network)) return@launch
+                val state = _uiState.value
+                if (!hasJoinedRoom || state.session == null || state.mode != RoomMode.CONNECTED) return@launch
+                if (failExpiredRoomConnection()) return@launch
+                // Do not wait for an old TCP socket to notice a changed/dead default route.
+                // Existing session credentials and the logical recovery budget remain unchanged.
+                handleRoomTransportDisconnected()
+                openRoomSignaling(replaceSocket = true)
+            }
+        }
+    }
+
     init {
+        runCatching { defaultNetworkManager?.registerDefaultNetworkCallback(defaultNetworkCallback) }
         webRtcManager.setOutputVolume(initialAudioSettings.outputVolume)
         webRtcManager.updateVoiceProcessing(
             echoCancellation = initialAudioSettings.echoCancellation,
@@ -349,6 +376,13 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         AccountScopePolicy.resolveRoomOwnerScope(currentAccountScope())
 
     private fun resetAccountScopedUiState(nextAccountId: String?) {
+        val ownerChanged = AccountScopePolicy.shouldResetAccountSession(lastActiveAccountScope, nextAccountId)
+        if (ownerChanged) {
+            roomChatHistoryRevision++
+            roomChatTracker.clear()
+            roomChatTimeoutJobs.values.forEach { it.cancel() }
+            roomChatTimeoutJobs.clear()
+        }
         socialAlerts.clearAll()
         directReadVisibility.clearViewport()
         directComposerDrafts.clear()
@@ -386,6 +420,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { state ->
             state.copy(
                 conversations = emptyList(),
+                chatMessages = if (ownerChanged) emptyList() else state.chatMessages,
+                locallyAuthoredRoomMessageIds = if (ownerChanged) emptySet() else state.locallyAuthoredRoomMessageIds,
+                unreadMessages = if (ownerChanged) 0 else state.unreadMessages,
                 activeDmConversationId = null,
                 activeDmMessages = emptyList(),
                 directHasOlderMessages = false,
@@ -2900,6 +2937,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearAllLocalData() {
         val ownerId = currentAccountScope() ?: return
+        roomChatHistoryRevision++
         viewModelScope.launch {
             incomingMediaBuffers.clear()
             mediaMetaById.clear()
@@ -2909,6 +2947,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             roomChatTimeoutJobs.values.forEach { it.cancel() }
             roomChatTimeoutJobs.clear()
             roomChatTracker.clear()
+            val acceptedRoomWrites = roomChatWriteJobs.values.toList()
+            acceptedRoomWrites.forEach { it.join() }
             val (convs, stats) = withContext(Dispatchers.IO) {
                 localDb.clearAllLocalData(ownerId)
                 localDb.listConversations(ownerId) to localDb.getStorageStats(ownerId)
@@ -2918,6 +2958,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { state ->
                 state.copy(
                     conversations = convs,
+                    chatMessages = emptyList(),
+                    locallyAuthoredRoomMessageIds = emptySet(),
+                    unreadMessages = 0,
                     storageStats = stats,
                     activeDmConversationId = null,
                     activeDmMessages = emptyList(),
@@ -3255,17 +3298,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val syncedConversations = withContext(Dispatchers.IO) {
-            for (friend in snap.friends) {
-                localDb.upsertConversation(
-                    ownerAccountId = ownerId,
-                    id = AccountScopePolicy.scopedConversationId(ownerId, friend.profile.id),
-                    kind = "dm",
-                    peerUserId = friend.profile.id,
-                    title = friend.profile.displayName,
-                    handle = friend.profile.username,
-                    avatar = friend.profile.avatar
-                )
-            }
+            localDb.syncFriendConversationMetadata(ownerId, snap.friends)
             localDb.listConversations(ownerId)
         }
         if (!isInviteAccountCurrent(ownerId, epoch)) return
@@ -3751,7 +3784,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     fun joinRoom(rawEntry: String): Boolean {
         val entry = ScreenLinkProtocol.parseRoomEntry(rawEntry)
         if (entry == null) {
-            _uiState.update { it.copy(errorMessage = "Cole um código (ex.: ABC123) ou link de sala válido.") }
+            _uiState.update { it.copy(errorMessage = "Cole um código (ex.: ABC234) ou link de sala válido.") }
             return false
         }
         when (entry) {
@@ -3819,6 +3852,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 signalingConnected = false,
                 connectedPeerCount = 0,
                 chatMessages = emptyList(),
+                locallyAuthoredRoomMessageIds = emptySet(),
                 unreadMessages = 0,
                 focusedScreenPeerId = null,
                 isFullscreen = false,
@@ -3895,6 +3929,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         beginRoomConnectionDeadline(
             if (hasJoinedRoom) RoomConnectionDeadline.Phase.RECOVERING else RoomConnectionDeadline.Phase.JOINING
         )
+        webRtcManager.onRoomSignalingUnavailable()
         val recoveringIds = roomChatTracker.onSignalingDisconnected()
         for (msgId in recoveringIds) updateChatDelivery(msgId, ChatDelivery.RECOVERING)
         if (!hasJoinedRoom) cancelScreenSharePreparationInternal()
@@ -4019,6 +4054,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 sharingScreen = false,
                 screenSharePending = false,
                 chatMessages = emptyList(),
+                locallyAuthoredRoomMessageIds = emptySet(),
                 unreadMessages = 0,
                 focusedScreenPeerId = null,
                 isFullscreen = false,
@@ -4152,6 +4188,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.value.mode == RoomMode.CONNECTED && hasJoinedRoom && currentRoomSessionId() != null
 
     fun beginScreenSharePreparation(): Long? {
+        if (screenShareGuard.isPending() || _uiState.value.sharingScreen) return null
         screenShareStartJob?.cancel()
         screenShareStartJob = null
         val token = screenShareGuard.beginPreparation(
@@ -4189,23 +4226,10 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun markScreenSharePending(pending: Boolean) {
-        if (pending) {
-            beginScreenSharePreparation()
-        } else {
-            cancelScreenSharePreparation()
-        }
-    }
-
-    fun startScreenShareWithProjection(resultData: Intent, token: Long? = null) {
-        val effectiveToken = if (token != null) {
-            if (!validateScreenShareConsent(token)) {
-                cancelScreenSharePreparationInternal(token)
-                return
-            }
-            token
-        } else {
-            beginScreenSharePreparation() ?: return
+    fun startScreenShareWithProjection(resultData: Intent, effectiveToken: Long) {
+        if (!validateScreenShareConsent(effectiveToken)) {
+            cancelScreenSharePreparationInternal(effectiveToken)
+            return
         }
         _uiState.update { it.copy(screenSharePending = true, errorMessage = "") }
 
@@ -4233,7 +4257,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                val started = webRtcManager.startScreenShare(resultData, foregroundAttempt.id)
+                val result = webRtcManager.startScreenShare(resultData, foregroundAttempt.id)
                 if (!validateScreenShareConsent(effectiveToken) ||
                     !CallForegroundService.isCurrentProjectionAttempt(foregroundAttempt)
                 ) {
@@ -4242,17 +4266,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 screenShareGuard.cancelPreparation(effectiveToken)
-                if (started) {
+                if (result is CaptureStartResult.Started) {
                     keepProjectionForeground = true
                     playCue(CallSoundCue.SCREEN_STARTED)
                     _uiState.update { it.copy(sharingScreen = true, screenSharePending = false) }
                     updateSelfParticipantState(sharing = true)
-                } else {
+                } else if (result is CaptureStartResult.Failure) {
                     _uiState.update {
                         it.copy(
                             sharingScreen = false,
                             screenSharePending = false,
-                            errorMessage = "Não foi possível iniciar a captura de tela neste dispositivo."
+                            errorMessage = "Não foi possível iniciar a captura de tela neste dispositivo. Código: ${result.diagnosticCode}."
                         )
                     }
                 }
@@ -4341,7 +4365,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         )
         val initialDelivery = roomChatTracker.trackOutgoing(message, recipients.toSet())
         // trackOutgoing registered the ID to reject echoes; append the local bubble exactly once.
-        appendAcceptedRoomChatMessage(message.copy(delivery = initialDelivery))
+        appendAcceptedRoomChatMessage(message.copy(delivery = initialDelivery), authoredLocally = true)
 
         if (recipients.isNotEmpty()) {
             scheduleRoomChatConfirmationTimeout(message.id)
@@ -4526,7 +4550,17 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     val roomOwnerId = currentRoomOwnerScope()
                     val roomConvId = AccountScopePolicy.scopedRoomConversationId(roomOwnerId, roomId)
                     val roomTitle = if (event.joinCode.isNotBlank()) "Sala ${event.joinCode.uppercase()}" else "Sala"
+                    val generation = activeSessionGeneration
+                    val historyRevision = roomChatHistoryRevision
+                    val writesAlreadyAccepted = roomChatWriteJobs.values.toList()
+                    fun canRestoreRoomChat() = generation == activeSessionGeneration &&
+                        historyRevision == roomChatHistoryRevision && currentRoomOwnerScope() == roomOwnerId &&
+                        hasJoinedRoom && _uiState.value.session?.invite?.roomId == roomId
                     viewModelScope.launch {
+                        // A quick leave/rejoin can happen while the previous local append
+                        // is still in the persistence queue.
+                        writesAlreadyAccepted.forEach { it.join() }
+                        if (!canRestoreRoomChat()) return@launch
                         val stored = withContext(Dispatchers.IO) {
                             localDb.upsertConversation(
                                 ownerAccountId = roomOwnerId,
@@ -4537,38 +4571,35 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                                 handle = event.joinCode.uppercase(),
                                 avatar = "orbit"
                             )
-                            localDb.getMessages(roomOwnerId, roomConvId)
+                            localDb.getRoomChatHistory(roomOwnerId, roomId)
                         }
-                        if (stored.isNotEmpty() && _uiState.value.session?.invite?.roomId == roomId) {
-                            val fresh = stored.filter { roomChatTracker.recordKnownId(it.id) }
-                            if (fresh.isNotEmpty()) {
-                                _uiState.update { state ->
-                                    val merged = (state.chatMessages + fresh)
-                                        .sortedWith(compareBy<ChatMessage> { it.sentAt }.thenBy { it.id })
-                                        .takeLast(ScreenLinkProtocol.CHAT_LIMIT)
-                                    state.copy(chatMessages = merged)
-                                }
+                        if (!canRestoreRoomChat()) return@launch
+                        val fresh = stored.messages.filter { roomChatTracker.recordKnownId(it.id) }
+                        if (fresh.isNotEmpty()) {
+                            _uiState.update { state ->
+                                val merged = (state.chatMessages + fresh)
+                                    .sortedWith(compareBy<ChatMessage> { it.sentAt }.thenBy { it.id })
+                                    .takeLast(ScreenLinkProtocol.CHAT_LIMIT)
+                                val restoredAuthors = fresh.filter { it.id in stored.locallyAuthoredIds }.map { it.id }
+                                val visibleIds = merged.mapTo(HashSet()) { it.id }
+                                state.copy(chatMessages = merged, locallyAuthoredRoomMessageIds =
+                                    (state.locallyAuthoredRoomMessageIds + restoredAuthors).intersect(visibleIds))
                             }
                         }
                     }
                 }
 
+                val activeRemoteIds = event.participants
+                    .filter { it.id != event.selfId && it.connected }
+                    .map { it.id }
+                    .toSet()
+                webRtcManager.onRoomSignalingReady(activeRemoteIds, event.resumed)
                 if (event.resumed) {
-                    val activeRemoteIds = event.participants
-                        .filter { it.id != event.selfId && it.connected }
-                        .map { it.id }
-                        .toSet()
                     webRtcManager.prunePeers(activeRemoteIds)
                     retryRecoveringRoomMessages(activeRemoteIds)
                 }
-
-                for (participant in event.participants) {
-                    if (participant.id != event.selfId && participant.connected) {
-                        webRtcManager.createPeer(participant.id, initiator = true)
-                    }
-                }
-                if (event.resumed) {
-                    webRtcManager.restartDisconnectedPeers()
+                for (peerId in activeRemoteIds) {
+                    webRtcManager.createPeer(peerId, initiator = true)
                 }
                 val queuedInvites = pendingInviteQueue.consumeForRoomReady(
                     generation = activeSessionGeneration,
@@ -4597,6 +4628,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
             is ServerEvent.ParticipantJoined -> {
                 participantsMap[event.participant.id] = event.participant
+                webRtcManager.onRoomPeerAvailability(event.participant.id, event.participant.connected)
                 publishParticipants()
                 playCue(CallSoundCue.PARTICIPANT_JOINED)
                 appendSystemMessage("${event.participant.name} entrou na chamada.")
@@ -4604,6 +4636,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
             is ServerEvent.ParticipantLeft -> {
                 val removed = participantsMap.remove(event.peerId)
+                webRtcManager.onRoomPeerAvailability(event.peerId, connected = false)
                 webRtcManager.destroyPeer(event.peerId)
                 val disconnectResult = roomChatTracker.onPeerDisconnected(event.peerId)
                 for (id in disconnectResult.deliveredIds) {
@@ -4633,6 +4666,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             is ServerEvent.ParticipantState -> {
                 val previous = participantsMap[event.participant.id]
                 participantsMap[event.participant.id] = event.participant
+                if (event.participant.id != _uiState.value.selfId) {
+                    webRtcManager.onRoomPeerAvailability(event.participant.id, event.participant.connected, recoverMissing = true)
+                }
                 publishParticipants()
                 if (event.participant.id != _uiState.value.selfId && previous != null && previous.sharing != event.participant.sharing) {
                     playCue(if (event.participant.sharing) CallSoundCue.SCREEN_STARTED else CallSoundCue.SCREEN_STOPPED)
@@ -4791,8 +4827,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         appendAcceptedRoomChatMessage(message)
     }
 
-    private fun appendAcceptedRoomChatMessage(message: ChatMessage) {
-        val isOwn = message.senderId == _uiState.value.selfId
+    private fun appendAcceptedRoomChatMessage(message: ChatMessage, authoredLocally: Boolean = false) {
+        val isOwn = authoredLocally
         val activeSession = _uiState.value.session
         _uiState.update { state ->
             val nextMessages = (state.chatMessages + message)
@@ -4803,25 +4839,28 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 state.unreadMessages
             }
-            state.copy(chatMessages = nextMessages, unreadMessages = nextUnread)
+            val authoredIds = if (authoredLocally) state.locallyAuthoredRoomMessageIds + message.id
+                else state.locallyAuthoredRoomMessageIds
+            state.copy(chatMessages = nextMessages, unreadMessages = nextUnread,
+                locallyAuthoredRoomMessageIds = authoredIds.intersect(nextMessages.mapTo(HashSet()) { it.id }))
         }
         val roomId = activeSession?.invite?.roomId
         if (!roomId.isNullOrBlank() && !message.system) {
             val roomOwnerId = currentRoomOwnerScope()
-            val roomConvId = AccountScopePolicy.scopedRoomConversationId(roomOwnerId, roomId)
             val roomTitle = activeSession.joinCode.uppercase().takeIf { it.isNotBlank() }?.let { "Sala $it" } ?: "Sala"
-            // After exit/restart there is no live ACK wait to restore; allow retry with the same ID.
+            // After exit/restart there is no live ACK wait to restore. Persist failure;
+            // manual retry still requires the current signaling participant to own the row.
             val persisted = if (isOwn && message.delivery == ChatDelivery.PENDING) {
                 message.copy(delivery = ChatDelivery.FAILED)
             } else {
                 message
             }
             queueRoomChatWrite(message.id) {
-                localDb.saveMessage(
+                localDb.saveRoomChatMessage(
                     ownerAccountId = roomOwnerId,
-                    conversationId = roomConvId,
+                    roomId = roomId,
                     message = persisted,
-                    incrementUnread = false,
+                    authoredLocally = authoredLocally,
                     conversationMeta = ConversationMeta(
                         kind = "room",
                         peerUserId = null,
@@ -4876,6 +4915,7 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        runCatching { defaultNetworkManager?.unregisterNetworkCallback(defaultNetworkCallback) }
         clearRoomConnectionDeadline()
         friendsPollingJob?.cancel()
         screenShareStartJob?.cancel()

@@ -18,7 +18,7 @@ const read = rel => readFileSync(path.join(ROOT, rel), 'utf8');
   assert.match(lobby, /lastFocusedRef/, 'Join modal must save and restore focus to trigger');
   assert.match(lobby, /aria-describedby=\{joinEntryError \? 'join-room-error' : undefined\}/, 'Join input must link error message conditionally');
   assert.match(lobby, /id="join-room-error"[^>]*role="alert"[^>]*aria-live="assertive"/, 'Join error must be an assertive alert region');
-  assert.match(lobby, /joinEntryError \? invalidEntryMessage : ''/, 'Join error text must only render during error state');
+  assert.match(lobby, /joinEntryError && <span[^>]*>\{invalidEntryMessage\}<\/span>/, 'Join error text must only render during error state');
 }
 
 // 2. OnboardingDialog: 3 truthful steps, preserved screen sharing promise, focus return, neutral charcoal CSS

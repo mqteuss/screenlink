@@ -497,9 +497,12 @@ function assertStrictlySortedDesc(list, label) {
 
   const shortcutsDialog = read('src/components/KeyboardShortcutsDialog.tsx');
   assert.match(shortcutsDialog, /role="dialog"/);
-  assert.match(shortcutsDialog, /aria-modal="true"/);
-  assert.match(shortcutsDialog, /event\.key !== 'Tab'/);
-  assert.match(shortcutsDialog, /previousFocusRef/);
+  assert.match(shortcutsDialog, /aria-modal=\{open \|\| undefined\}/);
+  assert.match(shortcutsDialog, /inert=\{!open\}/);
+  assert.match(shortcutsDialog, /useOverlayKeyboard\(open, dialogRef, onClose\)/);
+  const keyboard = read('src/components/useOverlayKeyboard.ts');
+  assert.match(keyboard, /event\.key === 'Tab'/);
+  assert.match(keyboard, /previous\.focus\(/);
 
   const settings = read('src/components/SettingsModal.tsx');
   assert.match(settings, /Atalhos de teclado/, 'SettingsModal Interface tab must expose Atalhos de teclado');

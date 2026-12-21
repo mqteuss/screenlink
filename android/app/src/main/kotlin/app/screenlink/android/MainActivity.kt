@@ -7,7 +7,6 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
-import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
@@ -65,27 +64,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val notificationPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { _ ->
-        val token = pendingScreenShareToken
-        if (!viewModel.validateScreenShareConsent(token)) {
-            pendingScreenShareToken = null
-            viewModel.cancelScreenSharePreparation(token)
-            return@registerForActivityResult
-        }
-        launchMediaProjectionPrompt(token!!)
-    }
-
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val token = pendingScreenShareToken
         pendingScreenShareToken = null
         val data = result.data
-        if (result.resultCode == Activity.RESULT_OK && data != null && viewModel.validateScreenShareConsent(token)) {
-            viewModel.startScreenShareWithProjection(data, token)
-        } else {
+        if (token != null && viewModel.validateScreenShareConsent(token)) {
+            if (result.resultCode == Activity.RESULT_OK && data != null) {
+                viewModel.startScreenShareWithProjection(data, token)
+            } else {
+                viewModel.cancelScreenSharePreparation(token)
+                Toast.makeText(this, "Compartilhamento não iniciado. Autorize a captura de tela para tentar novamente.", Toast.LENGTH_SHORT).show()
+            }
+        } else if (token != null) {
             viewModel.cancelScreenSharePreparation(token)
         }
     }
@@ -524,15 +516,11 @@ class MainActivity : ComponentActivity() {
             viewModel.stopScreenShare()
             return
         }
+        // Ignore a rapid second tap while the single ActivityResult belongs to this prompt.
+        if (pendingScreenShareToken != null) return
         val token = viewModel.beginScreenSharePreparation() ?: return
         pendingScreenShareToken = token
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val hasNotif = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-            if (!hasNotif) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return
-            }
-        }
+        // Social notification permission is independent of the mandatory system screen-consent prompt.
         launchMediaProjectionPrompt(token)
     }
 

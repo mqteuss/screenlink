@@ -1,14 +1,12 @@
 package app.screenlink.android.ui.motion
 
-import android.provider.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.MotionDurationScale
-import androidx.compose.ui.platform.LocalContext
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -17,16 +15,9 @@ import kotlin.coroutines.coroutineContext
  */
 @Composable
 fun rememberReducedMotionEnabled(): Boolean {
-    val context = LocalContext.current
-    return remember(context) {
-        runCatching {
-            Settings.Global.getFloat(
-                context.contentResolver,
-                Settings.Global.ANIMATOR_DURATION_SCALE,
-                1f
-            ) == 0f
-        }.getOrDefault(false)
-    }
+    // Window recomposer observes changes while the activity is alive and supplies
+    // MotionDurationScale for the current window (including its test override).
+    return rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor == 0f
 }
 
 /**

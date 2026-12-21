@@ -1,3 +1,4 @@
+import { SelectionInk } from './SelectionInk';
 import { PasswordField } from './PasswordField';
 import { memo, useCallback, useEffect, useRef, useState, type CSSProperties, type ChangeEvent, type FormEvent } from 'react';
 import { TrayResidenceControl } from './TrayResidenceControl';
@@ -303,7 +304,8 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
               <Icon name="close" />
             </button>
           </div>
-          <div className="settings-nav-list" role="tablist" aria-orientation="vertical">
+          <div className="settings-nav-list sl-glass-selection" role="tablist" aria-orientation="vertical">
+            <SelectionInk selection={activeTab} />
             {NAV_ITEMS.map(item => {
               const selected = item.id === activeTab;
               const showDot =
@@ -330,10 +332,10 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
           </div>
         </aside>
 
-        <div className="settings-modal-body" role="tabpanel">
+        <div className="settings-modal-body" role="tabpanel" data-settings-tab={activeTab}>
           <header className="settings-content-header">
             <div>
-              <h3>{activeNav.label}</h3>
+              <h3 className="sl-settings-section-heading" key={activeTab}>{activeNav.label}</h3>
               <small>{headerSubtitle}</small>
             </div>
             <button
@@ -485,7 +487,8 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                     </div>
                   ) : (
                     <div className="settings-auth-box">
-                      <div className="sl-auth-tabs" role="tablist">
+                      <div className="sl-auth-tabs sl-glass-selection" role="tablist" aria-label="Conta">
+                        <SelectionInk selection={authTab} />
                         <button
                           type="button"
                           role="tab"
@@ -507,7 +510,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                       </div>
                       <form className="sl-auth-form" onSubmit={event => void handleAuthSubmit(event)}>
                         {authTab === 'signup' && (
-                          <label className="settings-field">
+                          <label className="settings-field sl-auth-extra-field">
                             <span>@usuario</span>
                             <input
                               type="text"
@@ -536,7 +539,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                         </div>
                         {props.authError && <p className="sl-auth-error" role="alert">{props.authError}</p>}
                         {props.authNotice && <p className="sl-auth-notice" role="status">{props.authNotice}</p>}
-                        <button className="sl-auth-submit" type="submit" disabled={props.authBusy}>
+                        <button className="sl-auth-submit" type="submit" disabled={props.authBusy} aria-busy={props.authBusy}>
                           {props.authBusy ? 'Aguarde…' : authTab === 'signin' ? 'Entrar na conta' : 'Criar conta'}
                         </button>
                       </form>
@@ -801,14 +804,14 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
               return (
                 <div className="settings-stack sl-storage-stack">
                   <section className="settings-group">
-                    <div className="sl-storage-summary">
+                    <div className="sl-storage-summary" aria-busy={storageLoading}>
                       <div className="sl-storage-summary-top">
                         <div>
                           <span className="sl-storage-total">{stats ? formatBytes(totalBytes) : '—'}</span>
                           <small className="sl-storage-subtitle">
                             {stats
                               ? `${stats.conversationCount} ${stats.conversationCount === 1 ? 'conversa' : 'conversas'} · ${stats.messageCount} ${stats.messageCount === 1 ? 'mensagem' : 'mensagens'}`
-                              : 'Calculando uso local…'}
+                              : storageLoading ? 'Calculando uso local…' : 'Uso local indisponível'}
                           </small>
                         </div>
                         <button
@@ -912,7 +915,7 @@ export const SettingsModal = memo(function SettingsModal(props: SettingsModalPro
                     </div>
 
                     {conversationsWithData.length === 0 ? (
-                      <p className="sl-storage-empty">
+                      <p className="sl-storage-empty" data-loading={storageLoading} role="status">
                         {storageLoading ? 'Carregando conversas…' : 'Nenhum histórico salvo neste dispositivo.'}
                       </p>
                     ) : (

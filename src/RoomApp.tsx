@@ -2,7 +2,7 @@ import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, u
 import { appIsForeground, claimIncomingAlert, clearSystemAlerts, freshIncoming, freshInvite, showSystemAlert, type IncomingAlertKind } from './incomingAlerts';
 import { playInterfaceSound as playCallSound, setInterfaceSoundOutputDevice, unlockInterfaceSounds, type InterfaceSoundName } from './callSounds';
 import type { NoiseSuppressorPipeline } from './audioNoiseSuppression';
-import { canStartRoom, isConfirmedInviteJoin, isTerminalRoomFailure, RoomConnectionWindow, type IncomingInviteJoin } from './roomConnectionPolicy';
+import { canStartRoom, isConfirmedInviteJoin, isTerminalRoomFailure, RoomConnectionWindow, type IncomingInviteJoin, isCurrentPeerAnswer, shouldWaitForPeerAnswer, PEER_OFFER_ANSWER_MS, remotePeerInstanceChanged } from './roomConnectionPolicy';
 import { createPrivateRoom, parseInvite, signalUrl, type IceServerConfig, type Invite, type RoomParticipant, type RoomProfile, type SessionDescription } from './protocol';
 import { loadStoredProfile, prepareAvatar, saveStoredProfile, type DesktopDisplaySource, type DesktopUpdateState } from './profileStore';
 import { BrandMark, Icon, MotionIcon } from './components/Icons';
@@ -12,6 +12,9 @@ import { LobbyStage } from './components/LobbyStage';
 import { DirectChatPane, type SendDmOptions } from './components/DirectChatPane';
 import { createDmComposerStore } from './dmComposerState';
 import { KeyboardShortcutsDialog } from './components/KeyboardShortcutsDialog';
+import { useOverlayKeyboard } from './components/useOverlayKeyboard';
+import { preferredScroll } from './liquidMotion';
+import './liquid-room-overlays.css';
 import { MessagingSidebar, type ActiveAppView, type MergedConversationItem } from './components/MessagingSidebar';
 import { HomeNavigation } from './components/HomeNavigation';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
@@ -189,13 +192,19 @@ type PeerRecord = {
   recoveryTimer: number | null;
   syncMediaTimer: number | null;
   recoveryAttempts: number;
+  recoveryExhausted: boolean;
+  replaceCurrentInstance: () => PeerRecord | null;
+  offerTimer: number | null;
+  offerSentAt: number | null;
+  offerSocket: WebSocket | null;
+  answerSentAt: number | null;
+  everConnected: boolean;
+  signalWork: Promise<void>;
   networkLevel: number;
   poorNetworkSamples: number;
   healthyNetworkSamples: number;
   lastNetworkSnapshot: PeerNetworkSnapshot | null;
   configuredPeerCount: number;
-  makingOffer: boolean;
-  ignoreOffer: boolean;
   polite: boolean;
 };
 
@@ -236,6 +245,9 @@ const CHAT_LIMIT = 160;
 const CHAT_CHANNEL_PAYLOAD_LIMIT = 64_000;
 const CHAT_HISTORY_PAYLOAD_LIMIT = 48_000;
 const CHAT_BUFFER_LIMIT = 512_000;
+const MAX_PEER_ICE_RESTARTS = 3;
+const INITIAL_RESPONDER_GRACE_MS = PEER_OFFER_ANSWER_MS + 1_000;
+const PEER_RECOVERY_EXHAUSTED = 'A conexão P2P não foi retomada. Tente reconectar sem sair da sala.';
 const CHAT_RETRY_INTERVAL_MS = 1_750;
 const CHAT_FAILURE_TIMEOUT_MS = 12_000;
 
@@ -1320,6 +1332,12 @@ export default function RoomApp() {
   const [activeDmState, setActiveDmState] = useState<ActiveDmState>(EMPTY_ACTIVE_DM_STATE);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [sidebarSearchFocusTrigger, setSidebarSearchFocusTrigger] = useState(0);
+  const sidebarSearchRef = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (!sidebarSearchFocusTrigger) return;
+    sidebarSearchRef.current?.focus();
+    sidebarSearchRef.current?.select();
+  }, [sidebarSearchFocusTrigger]);
   const [dmSearchTrigger, setDmSearchTrigger] = useState(0);
   const [dmComposerFocusTrigger, setDmComposerFocusTrigger] = useState(0);
   const [clearingHistoryScopes, setClearingHistoryScopes] = useState<Set<string>>(() => new Set());
@@ -1469,6 +1487,7 @@ export default function RoomApp() {
   const socketRef = useRef<WebSocket | null>(null);
   const iceServersRef = useRef<IceServerConfig[]>([]);
   const peersRef = useRef(new Map<string, PeerRecord>());
+  const readySignalSocketRef = useRef<WebSocket | null>(null);
   const localMicrophoneStreamRef = useRef<MediaStream | null>(null);
   const localMicrophoneTrackRef = useRef<MediaStreamTrack | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
@@ -1500,6 +1519,8 @@ export default function RoomApp() {
   const chatSettingsRef = useRef<HTMLDivElement>(null);
   const chatSettingsPopoverRef = useRef<HTMLElement>(null);
   const desktopDisplayDialogRef = useRef<HTMLElement>(null);
+  const qrDialogRef = useRef<HTMLElement>(null);
+  const qrOriginRef = useRef<HTMLElement | null>(null);
   const joinInputShellRef = useRef<HTMLDivElement>(null);
   const callErrorTextRef = useRef('');
   const reconnectTimerRef = useRef<number | null>(null);
@@ -1648,39 +1669,6 @@ export default function RoomApp() {
       setDesktopDisplayPickerOpen(true);
     });
   }, []);
-  useEffect(() => {
-    if (!desktopDisplayPickerOpen) return;
-    const dialog = desktopDisplayDialogRef.current;
-    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusFrame = window.requestAnimationFrame(() => {
-      dialog?.querySelector<HTMLElement>('.desktop-display-source')?.focus({ preventScroll: true });
-    });
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        void window.screenLinkDesktop?.cancelDisplayPicker?.();
-        return;
-      }
-      if (event.key !== 'Tab' || !dialog) return;
-      const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex]:not([tabindex="-1"])')];
-      if (!focusable.length) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.cancelAnimationFrame(focusFrame);
-      document.removeEventListener('keydown', onKeyDown);
-      previouslyFocused?.focus({ preventScroll: true });
-    };
-  }, [desktopDisplayPickerOpen]);
   useEffect(() => {
     setFocusedScreenId(current => {
       if (!current) return null;
@@ -1876,6 +1864,7 @@ export default function RoomApp() {
   useEffect(() => {
     const dismissOverlays = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key === ',' && !event.altKey) {
+        if (event.defaultPrevented || document.querySelector('.sl-shortcuts-modal:not([inert]), .qr-modal:not([inert]), .desktop-display-picker:not([inert])')) return;
         event.preventDefault();
         setSettingsOpen(open => !open);
         return;
@@ -1924,7 +1913,7 @@ export default function RoomApp() {
     const log = chatLogRef.current;
     if (!log) return;
     chatStickToBottomRef.current = true;
-    log.scrollTo({ top: log.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    log.scrollTo({ top: log.scrollHeight, behavior: smooth ? preferredScroll(log) : 'instant' });
     setNewMessagesBelow(0);
   }, []);
 
@@ -2262,6 +2251,7 @@ export default function RoomApp() {
     failedScreenVideoPeersRef.current.delete(peerId);
     failedScreenAudioPeersRef.current.delete(peerId);
     if (record.recoveryTimer !== null) window.clearTimeout(record.recoveryTimer);
+    if (record.offerTimer !== null) window.clearTimeout(record.offerTimer);
     if (record.syncMediaTimer !== null) window.clearTimeout(record.syncMediaTimer);
     record.syncMediaTimer = null;
     record.chatChannel?.close();
@@ -2304,27 +2294,95 @@ export default function RoomApp() {
     setError('O navegador bloqueou o áudio automático. Clique em Áudio para ouvir a chamada.');
   }, []);
 
-  const restartPeerIce = useCallback(async (record: PeerRecord) => {
-    if (record.makingOffer || record.pc.connectionState === 'closed' || record.pc.signalingState !== 'stable') return;
+  const isCurrentPeer = useCallback((record: PeerRecord) =>
+    peersRef.current.get(record.id) === record && !!sessionRef.current &&
+    hasJoinedRoomRef.current && !endingCallRef.current && record.pc.signalingState !== 'closed', []);
+
+  const readySocket = useCallback(() => {
     const socket = socketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
-    record.makingOffer = true;
-    record.recoveryAttempts += 1;
-    try {
-      record.pc.restartIce();
-      const offer = await record.pc.createOffer({ iceRestart: true });
-      await setEnhancedLocalDescription(record.pc, offer);
-      send(socket, { type: 'peer-signal', targetId: record.id, kind: 'offer', sdp: record.pc.localDescription ?? offer });
-    } catch {
-      if (record.recoveryAttempts >= 2 && socketRef.current?.readyState === WebSocket.OPEN) {
-        socketRef.current.close(4101, 'Recreate peer connection');
-      }
-    } finally {
-      record.makingOffer = false;
-    }
+    return socket === readySignalSocketRef.current && socket?.readyState === WebSocket.OPEN ? socket : null;
   }, []);
 
+  const clearPeerOffer = useCallback((record: PeerRecord) => {
+    if (record.offerTimer !== null) window.clearTimeout(record.offerTimer);
+    record.offerTimer = null;
+    record.offerSentAt = null;
+    record.offerSocket = null;
+  }, []);
+
+  const withPeerSignal = useCallback((record: PeerRecord, work: () => Promise<void>) => {
+    // Only the same remote's SDP operations are serialized; other peers/media keep running.
+    const next = record.signalWork.then(() => isCurrentPeer(record) ? work() : undefined);
+    record.signalWork = next.catch(() => undefined);
+    return next;
+  }, [isCurrentPeer]);
+
+  const requestPeerOffer = useCallback(function requestOffer(record: PeerRecord, restart: boolean): Promise<void> {
+    const socket = readySocket();
+    if (!socket || !isCurrentPeer(record)) return Promise.resolve();
+    const current = () => isCurrentPeer(record) && readySocket() === socket;
+    return withPeerSignal(record, async () => {
+      if (!current()) return;
+      if (restart && record.recoveryAttempts >= MAX_PEER_ICE_RESTARTS) {
+        if (record.pc.connectionState !== 'connected' && !record.recoveryExhausted) {
+          record.recoveryExhausted = true;
+          setError(PEER_RECOVERY_EXHAUSTED);
+        }
+        return;
+      }
+      const pc = record.pc;
+      if (pc.signalingState === 'have-local-offer') {
+        // A new socket cannot receive the previous socket's lost answer. On the same
+        // socket let a live offer complete instead of rolling it back on roster updates.
+        if (shouldWaitForPeerAnswer(record.offerSocket, socket, record.offerSentAt, performance.now())) return;
+        await pc.setLocalDescription({ type: 'rollback' });
+        clearPeerOffer(record);
+      }
+      if (!current() || pc.signalingState !== 'stable') return;
+      if (!pc.getTransceivers().length) {
+        const call = pc.addTransceiver(localMicrophoneTrackRef.current ?? 'audio', { direction: 'sendrecv' });
+        const video = pc.addTransceiver(localScreenStreamRef.current?.getVideoTracks()[0] ?? 'video', { direction: 'sendrecv' });
+        const audio = pc.addTransceiver(localScreenStreamRef.current?.getAudioTracks()[0] ?? 'audio', { direction: 'sendrecv' });
+        preferScreenVideoCodecs(video);
+        record.callAudioSender = call.sender;
+        record.callAudioReceiver = call.receiver;
+        record.screenVideoSender = video.sender;
+        record.screenVideoReceiver = video.receiver;
+        record.screenAudioSender = audio.sender;
+        record.screenAudioReceiver = audio.receiver;
+      }
+      if (!record.chatChannel) attachChatChannel(record, pc.createDataChannel('room-chat', { ordered: true }));
+      if (restart) record.recoveryAttempts += 1;
+      const offer = await pc.createOffer(restart ? { iceRestart: true } : undefined);
+      if (!current()) return;
+      await setEnhancedLocalDescription(pc, offer);
+      if (!current() || !send(socket, {
+        type: 'peer-signal', targetId: record.id, kind: 'offer', sdp: pc.localDescription ?? offer
+      })) {
+        if (isCurrentPeer(record) && pc.localDescription?.type === 'offer') await pc.setLocalDescription({ type: 'rollback' });
+        return;
+      }
+      record.offerSocket = socket;
+      const sentAt = performance.now();
+      record.offerSentAt = sentAt;
+      record.offerTimer = window.setTimeout(() => {
+        record.offerTimer = null;
+        // Let an answer already queued on this socket settle before expiring it.
+        void withPeerSignal(record, async () => {
+          if (!current() || record.offerSocket !== socket || record.offerSentAt !== sentAt) return;
+          // If initial negotiation never finished, start a clean peer. Once a
+          // connection has been live, keep the peer and restart only ICE.
+          const target = !record.everConnected && record.recoveryAttempts < MAX_PEER_ICE_RESTARTS
+            ? record.replaceCurrentInstance()
+            : record;
+          if (target) void requestOffer(target, true).catch(() => undefined);
+        }).catch(() => undefined);
+      }, PEER_OFFER_ANSWER_MS + 25);
+    });
+  }, [attachChatChannel, clearPeerOffer, isCurrentPeer, readySocket, withPeerSignal]);
+
   const syncPeerMedia = useCallback(async (record: PeerRecord) => {
+    if (!isCurrentPeer(record)) return;
     if (record.syncMediaTimer !== null) {
       window.clearTimeout(record.syncMediaTimer);
       record.syncMediaTimer = null;
@@ -2364,8 +2422,10 @@ export default function RoomApp() {
       replaceTrackIfChanged(screenVideo.sender, desiredScreenVideoTrack, failedScreenVideoPeersRef.current),
       replaceTrackIfChanged(screenAudio.sender, desiredScreenAudioTrack, failedScreenAudioPeersRef.current)
     ]);
+    if (!isCurrentPeer(record)) return;
     if (sharingRef.current) refreshScreenDeliveryState();
     await configureScreenAudioSender(screenAudio.sender);
+    if (!isCurrentPeer(record)) return;
     const activeResolution = automaticQualityRef.current ? 720 : resolutionRef.current;
     const activeFps = automaticQualityRef.current ? 30 : fpsRef.current;
     const activePeers = [...peersRef.current.values()].filter(peer => peer.pc.connectionState !== 'closed' && peer.pc.connectionState !== 'failed');
@@ -2377,6 +2437,7 @@ export default function RoomApp() {
       await configureScreenSender(peer.screenVideoSender, activeResolution, activeFps, adaptiveBitrateRef.current, bitrateMbpsRef.current, peerCount, adaptiveBitrateRef.current ? peer.networkLevel : 0);
       peer.configuredPeerCount = peerCount;
     }));
+    if (!isCurrentPeer(record)) return;
     const callTrack = call.receiver.track;
     if (!record.callAudio || !(record.callAudio.srcObject instanceof MediaStream) || record.callAudio.srcObject.getAudioTracks()[0]?.id !== callTrack.id) {
       record.callAudio?.remove();
@@ -2413,19 +2474,19 @@ export default function RoomApp() {
     screenVideoTrack.onunmute = () => setPeerVersion(version => version + 1);
     screenVideoTrack.onmute = () => setPeerVersion(version => version + 1);
     setPeerVersion(version => version + 1);
-  }, [markPlaybackBlocked, refreshScreenDeliveryState]);
+  }, [isCurrentPeer, markPlaybackBlocked, refreshScreenDeliveryState]);
 
   const scheduleSyncPeerMedia = useCallback((record: PeerRecord) => {
     if (record.syncMediaTimer !== null) return;
     record.syncMediaTimer = window.setTimeout(() => {
       record.syncMediaTimer = null;
-      void syncPeerMedia(record);
+      void syncPeerMedia(record).catch(() => undefined);
     }, 0);
   }, [syncPeerMedia]);
 
-  const createPeer = useCallback(async (peerId: string, initiator: boolean) => {
+  const createPeer = useCallback(function makePeer(peerId: string, replaceExisting = false): PeerRecord {
     const existing = peersRef.current.get(peerId);
-    if (existing && existing.pc.connectionState !== 'closed' && existing.pc.connectionState !== 'failed') return existing;
+    if (existing && existing.pc.connectionState !== 'closed' && !replaceExisting) return existing;
     if (existing) destroyPeer(peerId);
     const pc = new RTCPeerConnection({ iceServers: iceServersRef.current as RTCIceServer[], bundlePolicy: 'max-bundle', iceCandidatePoolSize: 2 });
     const record: PeerRecord = {
@@ -2445,69 +2506,92 @@ export default function RoomApp() {
       recoveryTimer: null,
       syncMediaTimer: null,
       recoveryAttempts: 0,
+      recoveryExhausted: false,
+      replaceCurrentInstance: () => {
+        if (!isCurrentPeer(record)) return null;
+        const replacement = makePeer(peerId, true);
+        replacement.recoveryAttempts = record.recoveryAttempts;
+        return replacement;
+      },
+      offerTimer: null,
+      offerSentAt: null,
+      offerSocket: null,
+      answerSentAt: null,
+      everConnected: false,
+      signalWork: Promise.resolve(),
       networkLevel: 0,
       poorNetworkSamples: 0,
       healthyNetworkSamples: 0,
       lastNetworkSnapshot: null,
       configuredPeerCount: 0,
-      makingOffer: false,
-      ignoreOffer: false,
       polite: selfIdRef.current.localeCompare(peerId) > 0
     };
     peersRef.current.set(peerId, record);
     pc.onicecandidate = event => {
-      if (event.candidate) send(socketRef.current, { type: 'peer-signal', targetId: peerId, kind: 'ice-candidate', candidate: event.candidate.toJSON() });
+      if (event.candidate && isCurrentPeer(record)) send(readySocket(), { type: 'peer-signal', targetId: peerId, kind: 'ice-candidate', candidate: event.candidate.toJSON() });
     };
     pc.ontrack = () => { scheduleSyncPeerMedia(record); };
     pc.ondatachannel = event => { if (event.channel.label === 'room-chat') attachChatChannel(record, event.channel); };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
+        record.everConnected = true;
         if (record.recoveryTimer !== null) window.clearTimeout(record.recoveryTimer);
         record.recoveryTimer = null;
         record.recoveryAttempts = 0;
+        record.recoveryExhausted = false;
+        setError(error => error === PEER_RECOVERY_EXHAUSTED || error === 'O outro participante está temporariamente offline.' ? '' : error);
       } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
         if (record.recoveryTimer !== null) window.clearTimeout(record.recoveryTimer);
         const preferredInitiator = selfIdRef.current.localeCompare(peerId) < 0;
         const delay = pc.connectionState === 'failed'
           ? (preferredInitiator ? 0 : 1_400)
           : (preferredInitiator ? 2_200 : 4_200);
-        record.recoveryTimer = window.setTimeout(() => {
+        const retry = () => {
           record.recoveryTimer = null;
-          void restartPeerIce(record);
-        }, delay);
+          if (!isCurrentPeer(record) || pc.connectionState === 'connected') return;
+          // The initial answer may have been lost. Give the offerer time to replace
+          // its own pending offer before an unseen answer turns into a second offer.
+          const responderWait = !record.everConnected && record.answerSentAt !== null
+            ? INITIAL_RESPONDER_GRACE_MS - (performance.now() - record.answerSentAt)
+            : 0;
+          if (responderWait > 0) {
+            record.recoveryTimer = window.setTimeout(retry, responderWait);
+            return;
+          }
+          void requestPeerOffer(record, true).catch(() => undefined);
+        };
+        record.recoveryTimer = window.setTimeout(retry, delay);
       } else if (pc.connectionState === 'closed') {
         destroyPeer(peerId);
       }
       if (sharingRef.current) refreshScreenDeliveryState();
       setPeerVersion(version => version + 1);
     };
-    if (initiator) {
-      const microphone = localMicrophoneTrackRef.current;
-      const screenVideo = localScreenStreamRef.current?.getVideoTracks()[0] ?? null;
-      const screenAudio = localScreenStreamRef.current?.getAudioTracks()[0] ?? null;
-      const callTransceiver = pc.addTransceiver(microphone ?? 'audio', { direction: 'sendrecv' });
-      const videoTransceiver = pc.addTransceiver(screenVideo ?? 'video', { direction: 'sendrecv' });
-      preferScreenVideoCodecs(videoTransceiver);
-      const screenAudioTransceiver = pc.addTransceiver(screenAudio ?? 'audio', { direction: 'sendrecv' });
-      record.callAudioSender = callTransceiver.sender;
-      record.callAudioReceiver = callTransceiver.receiver;
-      record.screenVideoSender = videoTransceiver.sender;
-      record.screenVideoReceiver = videoTransceiver.receiver;
-      record.screenAudioSender = screenAudioTransceiver.sender;
-      record.screenAudioReceiver = screenAudioTransceiver.receiver;
-      attachChatChannel(record, pc.createDataChannel('room-chat', { ordered: true }));
-      record.makingOffer = true;
-      try {
-        const offer = await pc.createOffer();
-        await setEnhancedLocalDescription(pc, offer);
-        send(socketRef.current, { type: 'peer-signal', targetId: peerId, kind: 'offer', sdp: pc.localDescription ?? offer });
-      } finally {
-        record.makingOffer = false;
-      }
-    }
     setPeerVersion(version => version + 1);
     return record;
-  }, [attachChatChannel, destroyPeer, refreshScreenDeliveryState, restartPeerIce, scheduleSyncPeerMedia]);
+  }, [attachChatChannel, destroyPeer, isCurrentPeer, readySocket, refreshScreenDeliveryState, requestPeerOffer, scheduleSyncPeerMedia]);
+
+  const repairPeer = useCallback((peerId: string, localResume = false) => {
+    if (!readySocket() || peerId === selfIdRef.current || !participantsRef.current[peerId]?.connected) return;
+    const existing = peersRef.current.get(peerId);
+    if (!existing || existing.pc.connectionState === 'closed') {
+      // The endpoint that received room-ready opens new pairs; state updates alone do
+      // not proactively offer to a new participant that is already making an offer.
+      if (localResume) void requestPeerOffer(createPeer(peerId), false).catch(() => undefined);
+      return;
+    }
+    if (existing.pc.connectionState === 'connected') return;
+    if (!localResume && !existing.everConnected && existing.answerSentAt !== null &&
+        performance.now() - existing.answerSentAt < INITIAL_RESPONDER_GRACE_MS) return;
+    const unhealthy = existing.pc.connectionState === 'failed' || existing.pc.connectionState === 'disconnected';
+    const unanswered = existing.offerSentAt !== null &&
+      (existing.offerSocket !== readySocket() || performance.now() - existing.offerSentAt >= PEER_OFFER_ANSWER_MS);
+    if (localResume) {
+      existing.recoveryAttempts = 0;
+      existing.recoveryExhausted = false;
+    }
+    if (unhealthy || unanswered || localResume) void requestPeerOffer(existing, true).catch(() => undefined);
+  }, [createPeer, readySocket, requestPeerOffer]);
 
   const sendConfirmedFriendRoomInvite = useCallback(async (
     ownerId: string,
@@ -2548,9 +2632,10 @@ export default function RoomApp() {
   }, []);
 
   const handleRoomMessage = useCallback(async (message: RoomMessage, source: WebSocket, generation: number) => {
-    const isCurrent = () => socketRef.current === source && roomGenerationRef.current === generation && !!sessionRef.current;
+    const isCurrent = () => socketRef.current === source && roomGenerationRef.current === generation && !!sessionRef.current && !endingCallRef.current;
     if (!isCurrent()) return;
     if (message.type === 'room-ready') {
+      readySignalSocketRef.current = source;
       iceServersRef.current = message.iceServers;
       setTurnAvailable(hasTurnServer(message.iceServers));
       if (message.resumed) {
@@ -2629,13 +2714,9 @@ export default function RoomApp() {
           void sendConfirmedFriendRoomInvite(queued.ownerId, recipientId, generation, message.invite, message.joinCode);
         }
       }
-      await Promise.all(message.participants
-        .filter(participant => participant.id !== message.selfId && participant.connected)
-        .map(async participant => {
-          if (!isCurrent()) return;
-          const peer = await createPeer(participant.id, true);
-          if (isCurrent() && message.resumed && peer.pc.connectionState === 'disconnected') await restartPeerIce(peer);
-        }));
+      for (const participant of message.participants) {
+        if (participant.id !== message.selfId && participant.connected) repairPeer(participant.id, true);
+      }
       if (!isCurrent()) return;
       updateSelfMediaState();
       flushPendingChat();
@@ -2679,6 +2760,7 @@ export default function RoomApp() {
       if (message.participant.id !== selfIdRef.current && previous && previous.sharing !== message.participant.sharing) {
         playSound(message.participant.sharing ? 'screenStarted' : 'screenStopped');
       }
+      repairPeer(message.participant.id);
       return;
     }
     if (message.type === 'leader-changed') {
@@ -2688,35 +2770,71 @@ export default function RoomApp() {
       return;
     }
     if (message.type === 'peer-signal') {
-      let record = peersRef.current.get(message.fromId);
-      if (message.kind === 'offer') {
-        if (!record || record.pc.connectionState === 'closed' || record.pc.connectionState === 'failed') record = await createPeer(message.fromId, false);
-        const offerCollision = record.makingOffer || record.pc.signalingState !== 'stable';
-        record.ignoreOffer = !record.polite && offerCollision;
-        if (record.ignoreOffer) return;
-        if (offerCollision) await record.pc.setLocalDescription({ type: 'rollback' });
-        await setEnhancedRemoteDescription(record.pc, message.sdp);
-        record.ignoreOffer = false;
-        await syncPeerMedia(record);
-        for (const candidate of record.queuedCandidates.splice(0)) await record.pc.addIceCandidate(candidate).catch(() => undefined);
-        const answer = await record.pc.createAnswer();
-        await setEnhancedLocalDescription(record.pc, answer);
-        send(socketRef.current, { type: 'peer-signal', targetId: message.fromId, kind: 'answer', sdp: record.pc.localDescription ?? answer });
-        return;
-      }
-      if (message.kind === 'answer') {
-        if (!record) return;
-        if (record.pc.signalingState !== 'have-local-offer') return;
-        record.ignoreOffer = false;
-        await setEnhancedRemoteDescription(record.pc, message.sdp);
-        await syncPeerMedia(record);
-        for (const candidate of record.queuedCandidates.splice(0)) await record.pc.addIceCandidate(candidate).catch(() => undefined);
-        return;
-      }
-      if (!record) record = await createPeer(message.fromId, false);
-      if (record.ignoreOffer) return;
-      if (record.pc.remoteDescription) await record.pc.addIceCandidate(message.candidate).catch(() => undefined);
-      else if (record.queuedCandidates.length < 128) record.queuedCandidates.push(message.candidate);
+      if (readySocket() !== source) return;
+      const existing = peersRef.current.get(message.fromId);
+      if (message.kind === 'answer' && !existing) return;
+      const replaceExisting = !!existing && message.kind === 'offer' &&
+        (existing.pc.connectionState === 'failed' || (
+          existing.pc.signalingState === 'stable' &&
+          remotePeerInstanceChanged(existing.pc.remoteDescription?.sdp, message.sdp.sdp)
+        ));
+      const record = replaceExisting || !existing ? createPeer(message.fromId, replaceExisting) : existing;
+      await withPeerSignal(record, async () => {
+        const current = () => isCurrent() && readySocket() === source && isCurrentPeer(record);
+        if (!current()) return;
+        const pc = record.pc;
+        if (message.kind === 'offer') {
+          const collision = pc.signalingState === 'have-local-offer';
+          // A current offer respects the existing role; an offer from a lost socket
+          // cannot safely wait for an answer, so even the non-yielding side rolls it back.
+          const orphaned = collision && record.offerSocket !== source;
+          if (collision && !orphaned && !record.polite) return;
+          if (collision) {
+            await pc.setLocalDescription({ type: 'rollback' });
+            clearPeerOffer(record);
+          }
+          if (!current() || pc.signalingState !== 'stable') return;
+          await setEnhancedRemoteDescription(pc, message.sdp);
+          if (!current()) {
+            if (isCurrentPeer(record) && pc.remoteDescription?.type === 'offer') await pc.setRemoteDescription({ type: 'rollback' });
+            return;
+          }
+          await syncPeerMedia(record);
+          for (const candidate of record.queuedCandidates.splice(0)) {
+            if (!current()) break;
+            await pc.addIceCandidate(candidate).catch(() => undefined);
+          }
+          // Complete the local answer even if the wire died mid-operation, so the next
+          // room-ready is not forever blocked in HAVE_REMOTE_OFFER on this connection.
+          if (!isCurrentPeer(record) || pc.remoteDescription?.type !== 'offer') return;
+          const answer = await pc.createAnswer();
+          if (!isCurrentPeer(record)) return;
+          await setEnhancedLocalDescription(pc, answer);
+          if (current() && send(source, { type: 'peer-signal', targetId: record.id, kind: 'answer', sdp: pc.localDescription ?? answer })) {
+            record.answerSentAt = performance.now();
+          }
+          return;
+        }
+        if (message.kind === 'answer') {
+          if (!isCurrentPeerAnswer(pc.signalingState, record.offerSocket, source)) return;
+          await setEnhancedRemoteDescription(pc, message.sdp);
+          clearPeerOffer(record);
+          if (!current()) return;
+          await syncPeerMedia(record);
+          for (const candidate of record.queuedCandidates.splice(0)) {
+            if (!current()) break;
+            await pc.addIceCandidate(candidate).catch(() => undefined);
+          }
+          return;
+        }
+        if (pc.remoteDescription && pc.signalingState !== 'have-local-offer') {
+          await pc.addIceCandidate(message.candidate).catch(() => undefined);
+        } else if (record.queuedCandidates.length < 128) {
+          record.queuedCandidates.push(message.candidate);
+        }
+      }).catch(() => {
+        if (isCurrent() && isCurrentPeer(record)) void requestPeerOffer(record, true).catch(() => undefined);
+      });
       return;
     }
     if (message.type === 'chat-fallback') {
@@ -2767,7 +2885,7 @@ export default function RoomApp() {
         }
       }
     }
-  }, [acknowledgeChatDelivery, appendMessage, createPeer, destroyPeer, failPendingChat, flushPendingChat, playSound, restartPeerIce, sendConfirmedFriendRoomInvite, settleDepartedChatRecipient, syncPeerMedia, systemMessage, updateParticipant, updateSelfMediaState]);
+  }, [acknowledgeChatDelivery, appendMessage, createPeer, destroyPeer, clearPeerOffer, failPendingChat, flushPendingChat, isCurrentPeer, playSound, readySocket, repairPeer, requestPeerOffer, sendConfirmedFriendRoomInvite, settleDepartedChatRecipient, syncPeerMedia, systemMessage, updateParticipant, updateSelfMediaState, withPeerSignal]);
 
   const handleRoomMessageRef = useRef(handleRoomMessage);
   useEffect(() => { handleRoomMessageRef.current = handleRoomMessage; }, [handleRoomMessage]);
@@ -2901,6 +3019,7 @@ export default function RoomApp() {
       };
       socket.onclose = () => {
         if (socketRef.current === socket) socketRef.current = null;
+        if (readySignalSocketRef.current === socket) readySignalSocketRef.current = null;
         if (currentSocket !== socket) return;
         currentSocket = null;
         if (pingTimer !== null) window.clearInterval(pingTimer);
@@ -2937,6 +3056,7 @@ export default function RoomApp() {
       clearTimers();
       currentSocket?.close(1000, 'Session changed');
       if (socketRef.current === currentSocket) socketRef.current = null;
+      if (readySignalSocketRef.current === currentSocket) readySignalSocketRef.current = null;
     };
   // A room-ready can enrich the invitation with a token/participant ID without replacing the socket.
   }, [Boolean(session), roomGeneration, profileStorageReady]);
@@ -2946,7 +3066,7 @@ export default function RoomApp() {
     const recover = () => {
       reconnectNowRef.current?.();
       for (const peer of peersRef.current.values()) {
-        if (peer.pc.connectionState === 'disconnected' || peer.pc.connectionState === 'failed') void restartPeerIce(peer);
+        repairPeer(peer.id);
       }
     };
     const recoverWhenVisible = () => { if (document.visibilityState === 'visible') recover(); };
@@ -2956,7 +3076,7 @@ export default function RoomApp() {
       window.removeEventListener('online', recover);
       document.removeEventListener('visibilitychange', recoverWhenVisible);
     };
-  }, [restartPeerIce, session]);
+  }, [repairPeer, session]);
 
   useEffect(() => {
     if (!session || mode !== 'connected') {
@@ -5001,6 +5121,11 @@ export default function RoomApp() {
   }, [refreshLocalConversations]);
 
   const handleOpenLobby = useCallback(() => {
+    if (sessionRef.current) {
+      setActiveView('room');
+      setMobileCallsOpen(false);
+      return;
+    }
     setActiveView('lobby');
     setMobileCallsOpen(true);
   }, []);
@@ -6154,7 +6279,7 @@ export default function RoomApp() {
     : !signalingConnected ? 'Reconectando'
     : connectedPeerCount
       ? mediaLatency === null ? 'P2P' : `${latencyLabel} ms`
-      : remoteParticipantCount ? 'Conectando P2P' : 'P2P';
+      : remoteParticipantCount ? (error === PEER_RECOVERY_EXHAUSTED ? 'P2P indisponível' : 'Conectando P2P') : 'P2P';
   const desktopApp = Boolean(window.screenLinkDesktop?.isDesktop);
   const showWindowsDownload = !desktopApp && !phone && /Windows/i.test(navigator.userAgent);
   const showAndroidDownload = !desktopApp && !/iPhone|iPad|iPod/i.test(navigator.userAgent);
@@ -6164,6 +6289,7 @@ export default function RoomApp() {
   if (callErrorVisible) callErrorTextRef.current = error;
   const connectionRetryAvailable = Boolean(session && (
     (mode === 'error' && callErrorTextRef.current !== 'O criador encerrou a sala.') ||
+    callErrorTextRef.current === PEER_RECOVERY_EXHAUSTED ||
     /servidor|sincronizar a chamada|conexão será refeita/i.test(callErrorTextRef.current)
   ));
   const savedOwnerSession = useMemo(() => (session ? null : loadOwnerSession()), [session, mode]);
@@ -6241,7 +6367,49 @@ export default function RoomApp() {
   const chatSettingsPresence = useMotionPresence(!phone && chatSettingsOpen, '--dropdown-close-dur', 150, animationsEnabled);
   const settingsPresence = useMotionPresence(settingsOpen, '--modal-close-dur', 150, animationsEnabled);
   const qrPresence = useMotionPresence(!phone && qrOpen, '--modal-close-dur', 150, animationsEnabled);
+  const shortcutsPresence = useMotionPresence(!phone && shortcutsOpen, '--modal-close-dur', 150, animationsEnabled);
+  const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
   const desktopDisplayPickerPresence = useMotionPresence(desktopDisplayPickerOpen, '--modal-close-dur', 150, animationsEnabled);
+  // The animated host mounts after open flips; capture the dialog only once it exists.
+  useEffect(() => {
+    if (!desktopDisplayPickerOpen || !desktopDisplayPickerPresence.present) return;
+    const dialog = desktopDisplayDialogRef.current;
+    if (!dialog) return;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusFrame = window.requestAnimationFrame(() => {
+      const first = dialog.querySelector<HTMLElement>('.desktop-display-source:not(:disabled)')
+        ?? dialog.querySelector<HTMLElement>('button:not(:disabled)');
+      first?.focus({ preventScroll: true });
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        void window.screenLinkDesktop?.cancelDisplayPicker?.();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!dialog.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(focusFrame);
+      document.removeEventListener('keydown', onKeyDown);
+      previouslyFocused?.focus({ preventScroll: true });
+    };
+  }, [desktopDisplayPickerOpen, desktopDisplayPickerPresence.present]);
   const onboardingPresence = useMotionPresence(onboardingOpen, '--modal-close-dur', 150, animationsEnabled);
   const updatePresence = useMotionPresence(updateNoticeVisible, '--toast-close', 250, animationsEnabled);
   const callErrorPresence = useMotionPresence(callErrorVisible, '--toast-close', 250, animationsEnabled);
@@ -6280,6 +6448,15 @@ export default function RoomApp() {
   const [chatSettingsSheetGesture, dismissChatSettingsSheet] = useBottomSheetGesture(phone && chatSettingsOpen, () => setChatSettingsOpen(false));
   const [emojiSheetGesture, dismissEmojiSheet] = useBottomSheetGesture(phone && emojiOpen, () => setEmojiOpen(false));
   const [qrSheetGesture, dismissQrSheet] = useBottomSheetGesture(phone && qrOpen, () => setQrOpen(false));
+  useOverlayKeyboard(qrOpen && (phone || qrPresence.present), qrDialogRef, dismissQrSheet, qrOriginRef);
+  useLayoutEffect(() => {
+    const dialog = qrDialogRef.current;
+    const source = qrOriginRef.current;
+    if (!qrOpen || phone || !qrPresence.present || !animationsEnabled || reducedInterfaceMotion() || !dialog || !source?.isConnected) return;
+    const anchor = source.getBoundingClientRect();
+    const box = dialog.getBoundingClientRect();
+    dialog.style.setProperty('--sl-qr-origin', (anchor.x + anchor.width / 2 - box.x) + 'px ' + (anchor.y + anchor.height / 2 - box.y) + 'px');
+  }, [qrOpen, phone, qrPresence.present, animationsEnabled]);
   dismissMobileOverlayRef.current = () => {
     if (mobileOverlayKey === 'qr') dismissQrSheet();
     else if (mobileOverlayKey === 'chat-settings') dismissChatSettingsSheet();
@@ -7103,7 +7280,10 @@ export default function RoomApp() {
               <Icon name="link" />
               <MotionText value={copied === 'link' ? 'Link copiado' : 'Copiar link'} enabled={animationsEnabled} />
             </button>
-            <button type="button" onClick={() => setQrOpen(true)} disabled={!session.invite.token}>
+            <button type="button" onClick={event => {
+              qrOriginRef.current = event.currentTarget;
+              setQrOpen(true);
+            }} disabled={!session.invite.token}>
               <Icon name="qr" />
               QR Code
             </button>
@@ -7651,7 +7831,7 @@ export default function RoomApp() {
         qrOpen ||
         desktopDisplayPickerOpen ||
         shortcutsOpen ||
-        document.querySelector('[role="dialog"][aria-modal="true"]')
+        document.querySelector('[role="dialog"][aria-modal="true"]:not([inert])')
       );
       const action = resolveDesktopShortcutAction(
         event.target as EventTarget & { tagName?: string; isContentEditable?: boolean; getAttribute?: (name: string) => string | null },
@@ -7735,7 +7915,7 @@ export default function RoomApp() {
           speaking={speakingIds.has(selfId)}
           isLeader={Boolean(selfId && selfId === leaderId)}
           desktopApp={desktopApp}
-          searchFocusTrigger={sidebarSearchFocusTrigger}
+          searchInputRef={sidebarSearchRef}
           onOrderedItemsChange={handleOrderedSidebarItemsChange}
           onSelectLobby={handleOpenLobby}
           onSelectDm={handleSelectDm}
@@ -7966,11 +8146,12 @@ export default function RoomApp() {
           <main className="sl-home-conversations" aria-labelledby="sl-home-conversations-heading">
             <Icon name="chat" />
             <h1 id="sl-home-conversations-heading">Conversas</h1>
-            <p>Selecione uma conversa na lista.</p>
+            <p>{authUserId ? 'Selecione uma conversa na lista.' : 'Entre na sua conta para conversar com amigos.'}</p>
           </main>
         ) : (
           <main className="sl-lobby-pane">
             <LobbyStage
+              desktopActions={desktopApp && !phone}
               joinValue={joinValue}
               joinEntryError={joinEntryError}
               invalidEntryMessage={INVALID_ROOM_ENTRY_ERROR}
@@ -8144,6 +8325,7 @@ export default function RoomApp() {
       {desktopDisplayPickerPresence.present && (
         <div
           className={`desktop-display-picker-backdrop motion-overlay ${desktopDisplayPickerPresence.className}`}
+          inert={!desktopDisplayPickerOpen}
           role="presentation"
           onPointerDown={event => {
             if (event.target === event.currentTarget) void cancelDesktopDisplayPicker();
@@ -8152,8 +8334,9 @@ export default function RoomApp() {
           <section
             ref={desktopDisplayDialogRef}
             className={`desktop-display-picker t-modal ${desktopDisplayPickerPresence.className}`}
+            inert={!desktopDisplayPickerOpen}
             role="dialog"
-            aria-modal="true"
+            aria-modal={desktopDisplayPickerOpen || undefined}
             aria-labelledby="desktop-display-picker-title"
             aria-describedby="desktop-display-picker-description"
           >
@@ -8239,16 +8422,20 @@ export default function RoomApp() {
 
       {(phone ? qrOpen : qrPresence.present) && (
         <div
-          className={`modal-backdrop ${phone ? '' : `motion-overlay ${qrPresence.className}`}`}
+          className={`modal-backdrop sl-qr-backdrop ${phone ? '' : `motion-overlay ${qrPresence.className}`}`}
+          inert={!qrOpen}
           role="presentation"
           onPointerDown={event => {
             if (event.target === event.currentTarget) dismissQrSheet();
           }}
         >
           <section
+            ref={qrDialogRef}
             className={`qr-modal ${phone ? '' : `t-modal ${qrPresence.className}`}`}
+            inert={!qrOpen}
             role="dialog"
-            aria-modal="true"
+            aria-modal={qrOpen || undefined}
+            tabIndex={-1}
             aria-labelledby="room-qr-title"
             {...qrSheetGesture}
           >
@@ -8329,6 +8516,7 @@ export default function RoomApp() {
       {onboardingPresence.present && (
         <Suspense fallback={null}>
           <OnboardingDialog
+            desktopActions={desktopApp && !phone}
             open={onboardingOpen}
             className={onboardingPresence.className}
             step={onboardingStep}
@@ -8338,10 +8526,11 @@ export default function RoomApp() {
         </Suspense>
       )}
 
-      {!phone && (
+      {shortcutsPresence.present && (
         <KeyboardShortcutsDialog
-          open={shortcutsOpen}
-          onClose={() => setShortcutsOpen(false)}
+          open={shortcutsOpen && !phone}
+          motionClass={shortcutsPresence.className}
+          onClose={closeShortcuts}
         />
       )}
 

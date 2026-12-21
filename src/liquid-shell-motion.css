@@ -1,0 +1,185 @@
+/* Native-feeling shell transitions. No renderer-wide filters or animation loops
+   on a call: video stays crisp and only the small control/surface moves. */
+.sl-shell .sl-selection-ink:not([data-current]) { opacity: 0; }
+.sl-shell .topbar-nav .sl-selection-ink,
+.sl-shell .sl-auth-tabs > .sl-selection-ink { border-radius: var(--radius-md); }
+.sl-shell .sl-auth-tabs.sl-glass-selection::before { content: none; }
+.sl-shell .sl-auth-tabs.sl-glass-selection > button.is-active,
+.sl-shell .topbar-nav.sl-glass-selection > button.is-active,
+.sl-shell .onboarding-progress.sl-glass-selection > button.is-current {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.sl-shell .onboarding-progress > .sl-selection-ink { border-radius: var(--radius-sm); }
+.sl-shell .sl-glass-popover {
+  visibility: hidden; opacity: 0; pointer-events: none;
+  transform-origin: 50% 0%;
+}
+.sl-shell .sl-glass-popover[data-expanded="true"] {
+  visibility: visible; opacity: 1; pointer-events: auto;
+}
+.sl-shell.animations-disabled .sl-glass-popover { transition-property: none; }
+@media (prefers-reduced-motion: reduce) {
+  .sl-shell .sl-glass-popover { transition-property: none; }
+}
+.sl-shell .sl-join-modal-backdrop {
+  opacity: 1; animation: none;
+}
+.sl-shell .sl-join-modal-backdrop[data-expanded="false"] { opacity: 0; pointer-events: none; }
+.sl-shell .sl-friend-invite-check {
+  display: inline-grid; place-items: center; vertical-align: middle; margin-inline-end: 4px;
+}
+.sl-shell .sl-friend-invite-check > .icon { width: 12px; height: 12px; }
+.sl-shell .host-call-dock button[aria-busy="true"] { opacity: .82; }
+.sl-shell .host-call-dock button[aria-busy="true"]::before {
+  content: ''; position: absolute; top: 5px; right: 5px; width: 5px; height: 5px;
+  border-radius: 50%; background: currentColor;
+}
+
+/* Compose (translate, scale) rather than replacing centered/positioned transforms
+   from the base styles; focus, video and icon geometry do not jump. */
+@media (prefers-reduced-motion: no-preference) {
+  .sl-shell:not(.animations-disabled) .sl-glass-popover {
+    translate: 0 -5px; scale: .94 .84;
+    transition: scale 155ms var(--sl-glass-return), translate 155ms var(--sl-glass-return),
+      opacity 125ms ease, visibility 0s 155ms;
+  }
+  .sl-shell:not(.animations-disabled) .sl-glass-popover[data-expanded="true"] {
+    scale: 1; translate: 0 0;
+    transition: scale 242ms var(--sl-glass-settle), translate 242ms var(--sl-glass-settle),
+      opacity 140ms ease-out, visibility 0s;
+  }
+  .sl-shell:not(.animations-disabled) .sl-selection-ink[data-ready] {
+    transition-property: transform, width, height, opacity;
+    transition-duration: var(--sl-glass-follow), 200ms, 200ms, 110ms;
+  }
+  .sl-shell:not(.animations-disabled) .sl-join-modal-backdrop { transition: opacity 175ms ease-out; }
+  @starting-style {
+    .sl-shell:not(.animations-disabled) .sl-join-modal-backdrop[data-expanded="true"] { opacity: 0; }
+  }
+  .sl-shell:not(.animations-disabled) :is(.topbar-icon-btn,.topbar-profile-btn,.topbar-nav-btn,
+    .topbar-menu-item,.topbar-invite-btn,.topbar-connection-pill,.lobby-preset-pill,.sl-calls-resume-pill,
+    .lobby-download-chip,.drawer-header-icon-btn,.drawer-close-btn,.screen-tile-focus)
+    > :is(.icon,.t-icon-swap) {
+    scale: 1; transition: scale 205ms var(--sl-glass-return);
+  }
+  .sl-shell:not(.animations-disabled) :is(.topbar-icon-btn,.topbar-profile-btn,.topbar-nav-btn,
+    .topbar-menu-item,.topbar-invite-btn,.topbar-connection-pill,.lobby-preset-pill,.sl-calls-resume-pill,
+    .lobby-download-chip,.drawer-header-icon-btn,.drawer-close-btn,.screen-tile-focus):not(:disabled):active
+    > :is(.icon,.t-icon-swap) { scale: .88; transition-duration: var(--sl-glass-press); }
+
+  .sl-shell:not(.animations-disabled) :is(.topbar-badge,.topbar-update-dot,.topbar-sidebar-badge) {
+    animation: sl-shell-chip 210ms var(--sl-glass-settle) backwards;
+  }
+  .sl-shell:not(.animations-disabled) :is(.topbar-connection-pill > i,.topbar-connection-popover-head > i,.sl-screen-delivery-dot) {
+    transition: background-color 165ms ease;
+  }
+  .sl-shell:not(.animations-disabled) :is(.sl-shell-alert-copy,.sl-auth-error,.sl-auth-notice,.sl-storage-feedback,.sl-friend-invite-check) {
+    animation: sl-shell-feedback 180ms var(--sl-glass-settle) backwards;
+  }
+
+  .sl-shell:not(.animations-disabled) .unified-call-dock button > .t-icon-swap {
+    transition: scale 205ms var(--sl-glass-return); transform: none;
+  }
+  .sl-shell:not(.animations-disabled) .unified-call-dock button:not(:disabled):active > .t-icon-swap {
+    scale: .89; transition-duration: var(--sl-glass-press);
+  }
+  .sl-shell:not(.animations-disabled) .unified-call-dock .t-dropdown.dock-popover {
+    scale: .96 .90; translate: 0 5px; transform: none;
+    transition: scale var(--dropdown-close-dur) var(--sl-glass-return), translate var(--dropdown-close-dur) var(--sl-glass-return),
+      opacity var(--dropdown-close-dur) ease;
+  }
+  .sl-shell:not(.animations-disabled) .unified-call-dock .t-dropdown.dock-popover.is-open {
+    scale: 1; translate: 0 0;
+    transition-duration: 240ms, 240ms, 145ms;
+    transition-timing-function: var(--sl-glass-settle), var(--sl-glass-settle), ease;
+  }
+  .sl-shell:not(.animations-disabled) .host-call-dock button[aria-busy="true"]::before {
+    animation: sl-shell-chip 195ms var(--sl-glass-settle) backwards;
+  }
+
+  .sl-shell:not(.animations-disabled) .stage-status-view,
+  .sl-shell:not(.animations-disabled) .stage-voice-stage,
+  .sl-shell:not(.animations-disabled) .stage-dock-slot,
+  .sl-shell:not(.animations-disabled) .sl-calls-resume-pill,
+  .sl-shell:not(.animations-disabled) .sl-friends-empty-card {
+    animation: sl-shell-materialize 235ms var(--sl-glass-settle) backwards;
+  }
+  .sl-shell:not(.animations-disabled) :is(.sl-screen-delivery-chip,.fullscreen-reveal-button,.fullscreen-exit-button) {
+    animation: sl-shell-feedback 180ms var(--sl-glass-settle) backwards;
+  }
+  .sl-shell:not(.animations-disabled) .unified-screen-focus-main > .screen-tile,
+  .sl-shell:not(.animations-disabled) .unified-screens-grid > .screen-tile {
+    /* Do not animate scale or layout of live screen video. */
+    animation: sl-shell-screen-reveal 170ms ease-out backwards;
+  }
+  .sl-shell:not(.animations-disabled) .screen-tile :is(.screen-tile-label,.screen-tile-focus) {
+    transition: background-color 145ms ease, color 145ms ease, opacity 145ms ease;
+  }
+  .sl-shell:not(.animations-disabled) .app-drawer.is-open .app-drawer-content > * {
+    animation: sl-shell-drawer 215ms var(--sl-glass-settle) backwards;
+  }
+  .sl-shell:not(.animations-disabled) .sl-invite-toast {
+    animation: sl-shell-materialize 230ms var(--sl-glass-settle) backwards;
+  }
+
+  .sl-shell:not(.animations-disabled) .settings-content-scroll > .settings-stack {
+    animation: sl-shell-materialize 205ms var(--sl-glass-settle) backwards;
+  }
+  .sl-shell:not(.animations-disabled) .sl-settings-section-heading,
+  .sl-shell:not(.animations-disabled) .sl-auth-extra-field {
+    animation: sl-shell-feedback 180ms var(--sl-glass-settle) backwards;
+  }
+  .sl-shell:not(.animations-disabled) :is(.sl-auth-submit,.sl-add-friend-form button)[aria-busy="true"] {
+    cursor: progress;
+  }
+  .sl-shell:not(.animations-disabled) .sl-storage-summary[aria-busy="true"] .sl-storage-icon-btn > .icon {
+    animation: sl-shell-refresh 520ms var(--sl-glass-return) 2;
+  }
+  .sl-shell:not(.animations-disabled) .sl-storage-empty:not([data-loading="true"]) {
+    animation: sl-shell-feedback 180ms var(--sl-glass-settle) backwards;
+  }
+
+  .sl-shell:not(.animations-disabled) .onboarding-dialog {
+    --sl-step-shift: 10px; transform-origin: 50% 61%;
+  }
+  .sl-shell:not(.animations-disabled) .onboarding-dialog[data-step-direction="backward"] { --sl-step-shift: -10px; }
+  .sl-shell:not(.animations-disabled) .onboarding-preview { animation: sl-shell-tutorial 240ms var(--sl-glass-settle) backwards; }
+  .sl-shell:not(.animations-disabled) .onboarding-content { animation: sl-shell-tutorial 220ms var(--sl-glass-settle) 23ms backwards; }
+}
+
+@keyframes sl-shell-materialize {
+  from { opacity: .35; translate: 0 6px; scale: .983; }
+  to { opacity: 1; translate: 0 0; scale: 1; }
+}
+@keyframes sl-shell-chip {
+  from { opacity: .35; scale: .7; }
+  to { opacity: 1; scale: 1; }
+}
+@keyframes sl-shell-feedback {
+  from { opacity: .25; translate: 0 4px; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes sl-shell-drawer {
+  from { opacity: .5; translate: 7px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes sl-shell-tutorial {
+  from { opacity: .25; translate: var(--sl-step-shift, 10px) 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes sl-shell-screen-reveal {
+  from { opacity: .78; }
+  to { opacity: 1; }
+}
+@keyframes sl-shell-refresh {
+  to { rotate: 360deg; }
+}
+
+@media (forced-colors: active) {
+  .sl-shell .topbar-nav.sl-glass-selection > button[aria-pressed="true"],
+  .sl-shell .onboarding-progress.sl-glass-selection > button[aria-current="step"] {
+    outline: 1px solid Highlight; outline-offset: -2px;
+  }
+}

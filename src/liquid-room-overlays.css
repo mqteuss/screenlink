@@ -1,0 +1,36 @@
+/* Small overlay surfaces only. The canvas and in-call media stay unfiltered. */
+.sl-qr-backdrop .qr-modal {
+  transform-origin: var(--sl-qr-origin, 50% 60%);
+}
+.sl-shortcuts-backdrop {
+  backdrop-filter: none;
+}
+.sl-shell :is(.sl-qr-backdrop, .sl-shortcuts-backdrop, .desktop-display-picker-backdrop)[inert] {
+  pointer-events: none;
+}
+
+.sl-shell :is(.desktop-display-picker-tabs, .invite-actions, .desktop-update-actions)
+  button:not(:disabled):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sl-shell:not(.animations-disabled) .desktop-display-picker-tabs::before {
+    transition: transform var(--sl-glass-follow, 266ms) var(--sl-glass-settle, ease-out);
+  }
+  .sl-shell:not(.animations-disabled) :is(.desktop-display-picker-tabs button > span,
+      .invite-actions .icon, .desktop-update-actions .icon, .call-error-dismiss .icon) {
+    transition: scale 180ms var(--sl-glass-return, ease-out);
+  }
+  .sl-shell:not(.animations-disabled) :is(.desktop-display-picker-tabs button:active > span,
+      .invite-actions button:not(:disabled):active .icon, .desktop-update-actions button:active .icon,
+      .call-error-dismiss:active .icon) {
+    scale: .9;
+    transition-duration: 74ms;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sl-shell .desktop-display-picker-tabs::before { transition: none; }
+}
+.sl-shell.animations-disabled .desktop-display-picker-tabs::before { transition: none; }

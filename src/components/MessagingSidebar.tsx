@@ -1,4 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import '../liquid-chat-motion.css';
+import { memo, useEffect, useId, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
 import { Avatar } from './Avatar';
 import { BrandMark, Icon } from './Icons';
 import type { LocalConversation } from '../localMessageStore';
@@ -57,7 +58,7 @@ export interface MessagingSidebarProps {
   speaking: boolean;
   isLeader: boolean;
   desktopApp: boolean;
-  searchFocusTrigger?: number;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
   className?: string;
   onOrderedItemsChange?: (items: MergedConversationItem[]) => void;
   onSelectLobby: () => void;
@@ -90,7 +91,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
   speaking,
   isLeader,
   desktopApp,
-  searchFocusTrigger = 0,
+  searchInputRef,
   className = '',
   onOrderedItemsChange,
   onSelectLobby,
@@ -108,8 +109,8 @@ export const MessagingSidebar = memo(function MessagingSidebar({
   const [friendHandle, setFriendHandle] = useState('');
   const [addingFriend, setAddingFriend] = useState(false);
   const [requestFeedback, setRequestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const lastSearchFocusRef = useRef(searchFocusTrigger);
+  const addFriendButtonRef = useRef<HTMLButtonElement>(null);
+  const addFriendPanelId = useId();
 
   const sortedItems = useMemo<MergedConversationItem[]>(() => {
     const byId = new Map<string, MergedConversationItem>();
@@ -172,15 +173,6 @@ export const MessagingSidebar = memo(function MessagingSidebar({
     onOrderedItemsChange?.(mergedItems);
   }, [mergedItems, onOrderedItemsChange]);
 
-  useEffect(() => {
-    if (searchFocusTrigger === lastSearchFocusRef.current) return;
-    lastSearchFocusRef.current = searchFocusTrigger;
-    window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
-    });
-  }, [searchFocusTrigger]);
-
   const handleToggleAddFriend = () => {
     if (!signedIn) {
       onOpenAuth();
@@ -211,6 +203,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
     <aside
       className={`sl-sidebar ${desktopApp ? 'is-electron' : ''} ${className}`}
       aria-label="Conversas e amigos"
+      data-glass-conversations
     >
       <header className="sl-sidebar-header">
         <button
@@ -223,19 +216,23 @@ export const MessagingSidebar = memo(function MessagingSidebar({
           <span>ScreenLink</span>
         </button>
         <div className="sl-sidebar-header-actions">
-          <button
-            type="button"
-            className={`sl-sidebar-icon-btn ${activeView === 'lobby' ? 'is-active' : ''}`}
-            onClick={onSelectLobby}
-            aria-label="Nova chamada ou entrar por código"
-            title="Nova chamada ou entrar por código"
-          >
-            <Icon name="plus" />
-          </button>
+          {!desktopApp && !inRoom && (
+            <button
+              type="button"
+              className="sl-sidebar-icon-btn"
+              onClick={onSelectLobby}
+              aria-label="Nova chamada ou entrar por código"
+              title="Nova chamada ou entrar por código"
+            >
+              <Icon name="plus" />
+            </button>
+          )}
           <button
             type="button"
             className={`sl-sidebar-icon-btn ${addFriendOpen ? 'is-active' : ''}`}
+            ref={addFriendButtonRef}
             onClick={handleToggleAddFriend}
+            aria-controls={signedIn && addFriendOpen ? addFriendPanelId : undefined}
             aria-label="Adicionar amigo"
             aria-expanded={signedIn ? addFriendOpen : undefined}
             title="Adicionar amigo (@usuario)"
@@ -279,7 +276,18 @@ export const MessagingSidebar = memo(function MessagingSidebar({
         </label>
 
         {addFriendOpen && signedIn && (
-          <div className="sl-sidebar-add-wrap">
+          <div
+            className="sl-sidebar-add-wrap"
+            id={addFriendPanelId}
+            onKeyDown={event => {
+              if (event.key !== 'Escape') return;
+              event.preventDefault();
+              event.stopPropagation();
+              setAddFriendOpen(false);
+              setRequestFeedback(null);
+              addFriendButtonRef.current?.focus({ preventScroll: true });
+            }}
+          >
             <form className="sl-sidebar-add-form" onSubmit={event => void handleAddFriendSubmit(event)}>
               <input
                 type="text"
@@ -352,7 +360,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
             </button>
           </div>
         ) : mergedItems.length === 0 ? (
-          <div className="sl-sidebar-empty">
+          <div className="sl-sidebar-empty" key={searchQuery.trim() ? 'no-results' : 'empty'}>
             <p>{searchQuery.trim() ? 'Nenhuma conversa encontrada' : 'Nenhuma conversa ainda'}</p>
           </div>
         ) : (
@@ -378,6 +386,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
                     aria-current={isSelected ? 'true' : undefined}
                     onClick={() => onSelectDm(item)}
                   >
+                    {isSelected && <span className="sl-chat-current-rim" aria-hidden="true" />}
                     <span className="sl-conv-avatar">
                       <Avatar
                         avatar={item.avatar}
@@ -463,7 +472,7 @@ export const MessagingSidebar = memo(function MessagingSidebar({
         </button>
 
         <div className="sl-user-bar-actions">
-          {!signedIn && (
+          {!signedIn && !desktopApp && (
             <button type="button" className="sl-user-login-btn" onClick={onOpenAuth}>
               Entrar
             </button>

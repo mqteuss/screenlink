@@ -27,6 +27,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -230,6 +231,7 @@ internal fun <S : Any> ScreenLinkBackTransition(
         orderedPanes.forEach { rendered ->
             key(rendered) {
                 val active = rendered == destination
+                val acceptsActions = active && panel == null && !regular
                 val warm = !regular && panel == null && !active
                 val outgoing = panel?.source == rendered || (regular && regularBack && !active)
                 val incoming = regular && !regularBack && active
@@ -237,6 +239,11 @@ internal fun <S : Any> ScreenLinkBackTransition(
                 Box(
                     Modifier.fillMaxSize()
                         .graphicsLayer {
+                            // Recede the visible target slightly as the real outgoing page
+                            // follows the finger. No blur or alpha compositing of that page.
+                            val depth = if (shadeUnderlay) GlassNavMotion.underlayRecede(offset.fraction) else 1f
+                            scaleX = depth
+                            scaleY = depth
                             alpha = if (warm) 0f else 1f
                             translationX = size.width * when {
                                 panel != null && outgoing -> offset.fraction
@@ -251,13 +258,14 @@ internal fun <S : Any> ScreenLinkBackTransition(
                             drawRect(Color.Black, alpha = 0.15f * (1f - abs(offset.fraction).coerceAtMost(1f)))
                         } else Modifier)
                         .then(
-                            if (active) Modifier else Modifier
+                            if (acceptsActions) Modifier else Modifier
+                                .onPreviewKeyEvent { true }
                                 .clearAndSetSemantics { hideFromAccessibility() }
                                 .focusProperties { onEnter = { cancelFocusChange() } }
                                 .focusGroup()
                         )
                 ) {
-                    CompositionLocalProvider(LocalScreenBackEnabled provides active) {
+                    CompositionLocalProvider(LocalScreenBackEnabled provides acceptsActions) {
                         savedScreens.SaveableStateProvider(rendered.toString()) { content(rendered) }
                         if (!active) BackPaneInputShield()
                     }
