@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -119,7 +120,7 @@ internal fun PickerToolbar(
                                 indication = androidx.compose.foundation.LocalIndication.current, onClick = { onTab(tab) })
                             .then(if (focused) Modifier.border(2.dp, C.FocusRing, CircleShape) else Modifier),
                             contentAlignment = Alignment.Center) {
-                            Icon(if (tab) Icons.Rounded.StickyNote2 else Icons.Rounded.SentimentSatisfiedAlt,
+                            Icon(if (tab) Icons.AutoMirrored.Rounded.StickyNote2 else Icons.Rounded.SentimentSatisfiedAlt,
                                 if (tab) "Figurinhas" else "Emojis",
                                 tint = if (stickers == tab) C.IconPrimary else C.IconSecondary, modifier = Modifier.size(23.dp))
                         }

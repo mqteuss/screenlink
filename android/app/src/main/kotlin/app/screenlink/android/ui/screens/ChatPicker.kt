@@ -39,14 +39,10 @@ import androidx.compose.ui.unit.sp
 import app.screenlink.android.data.*
 import kotlinx.coroutines.*
 import java.io.File
-import java.text.Normalizer
 
 private val groups = listOf("Carinhas e emoções", "Pessoas e corpo", "Componentes", "Animais e natureza",
     "Comida e bebida", "Viagens e lugares", "Atividades", "Objetos", "Símbolos", "Bandeiras")
-private val marks = Regex("\\p{M}")
-private fun normalize(s: String) = Normalizer.normalize(s, Normalizer.Form.NFD).replace(marks, "").lowercase().trim()
-private data class Emoji(val group: Int, val glyph: String, val title: String, val search: String)
-private data class Catalog(val rows: List<Emoji>, val font: FontFamily)
+private data class Catalog(val rows: List<PickerEmoji>, val font: FontFamily)
 @Volatile private var cachedCatalog: Catalog? = null
 
 private fun loadCatalog(context: Context): Catalog {
@@ -54,7 +50,7 @@ private fun loadCatalog(context: Context): Catalog {
     val rows = context.assets.open("emoji.tsv").bufferedReader().useLines { lines ->
         lines.filter { it.isNotEmpty() }.map { line ->
             val cells = line.split('\t')
-            Emoji(cells[0].toInt(), cells[1], cells[2], normalize(cells.drop(1).joinToString(" ")))
+            PickerEmoji(cells[0].toInt(), cells[1], cells[2], pickerSearchTerm(cells.drop(1).joinToString(" ")))
         }.toList()
     }
     return Catalog(rows, FontFamily(Typeface.createFromAsset(context.assets, "NotoColorEmoji.ttf")))
@@ -77,7 +73,13 @@ internal fun ChatPicker(
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = C.SurfaceElevated, contentColor = C.TextPrimary, tonalElevation = 0.dp,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), dragHandle = { GlassSheetHandle() }) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(if (compact || searchOpen) .86f else .56f)) {
+        // Four dense emoji rows on a typical portrait phone; search/editor keep their own space.
+        val extent = when {
+            compact || searchOpen -> Modifier.fillMaxHeight(.86f)
+            stickers -> Modifier.fillMaxHeight(.56f)
+            else -> Modifier.heightIn(max = 320.dp).fillMaxHeight()
+        }
+        Column(Modifier.fillMaxWidth().then(extent)) {
             PickerToolbar(stickers, searchOpen, query, { query = it },
                 onSearch = { open -> searchOpen = open; if (!open) query = "" },
                 onTab = { next -> if (next != stickers) { stickers = next; query = ""; searchOpen = false } },
@@ -103,15 +105,9 @@ private fun ColumnScope.EmojiTab(owner: String?, query: String, onCategory: () -
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     var group by remember { mutableIntStateOf(0) }
-    val term = normalize(query)
+    val term = pickerSearchTerm(query)
     val grid = rememberLazyGridState()
-    val rows = remember(data, group, term) {
-        when {
-            term.isNotEmpty() -> data.rows.filter { term in it.search }
-            group < 0 -> recent.mapNotNull { glyph -> data.rows.firstOrNull { it.glyph == glyph } }
-            else -> data.rows.filter { it.group == group }
-        }
-    }
+    val rows = remember(data, group, term, recent) { pickerRows(data.rows, group, term, recent) }
     LaunchedEffect(group, term) { grid.scrollToItem(0) }
     PickerHeading(if (term.isNotEmpty()) "Resultados da busca" else if (group < 0) "Recentes" else groups[group])
     if (rows.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -121,7 +117,7 @@ private fun ColumnScope.EmojiTab(owner: String?, query: String, onCategory: () -
         modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
         items(rows, key = { it.glyph }) { row ->
             Box(Modifier.height(48.dp).clickable(onClickLabel = row.title) {
-                prefs.edit().putString(key, (listOf(row.glyph) + recent).distinct().take(36).joinToString(" ")).apply()
+                prefs.edit().putString(key, updatedRecentEmoji(row.glyph, recent).joinToString(" ")).apply()
                 onPick(row.glyph)
             }, contentAlignment = Alignment.Center) {
                 Text(row.glyph, modifier = Modifier.clearAndSetSemantics { contentDescription = row.title }, fontFamily = data.font, fontSize = 26.sp, lineHeight = 36.sp, maxLines = 1)
