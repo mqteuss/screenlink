@@ -30,8 +30,8 @@ android {
     applicationId = "app.screenlink.android"
     minSdk = 26
     targetSdk = 35
-    versionCode = 26
-    versionName = "1.0.26"
+    versionCode = 27
+    versionName = "1.0.27"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -133,6 +133,11 @@ dependencies {
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.okhttp)
   implementation(libs.stream.webrtc.android)
+  implementation("androidx.exifinterface:exifinterface:1.3.6")
+  implementation("androidx.media3:media3-transformer:1.11.1")
+  implementation("androidx.media3:media3-effect:1.11.1")
+  implementation("androidx.media3:media3-exoplayer:1.11.1")
+  implementation("androidx.media3:media3-ui:1.11.1")
 
   // Tooling
   debugImplementation(libs.androidx.compose.ui.tooling)

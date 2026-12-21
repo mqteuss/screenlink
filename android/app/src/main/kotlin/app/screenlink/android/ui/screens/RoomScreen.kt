@@ -2089,11 +2089,8 @@ internal fun ChatBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by rememberSaveable { mutableStateOf("") }
     var pickerOpen by remember(roomCode) { mutableStateOf(false) }
-    if (pickerOpen) ChatPicker(
-        onDismiss = { pickerOpen = false },
-        onEmoji = { if (draft.length + it.length <= 1_000) draft += it },
-        onRoomSticker = onSend
-    )
+    val chatKeyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    androidx.activity.compose.BackHandler(pickerOpen) { pickerOpen = false }
     val compactHeight = LocalConfiguration.current.screenHeightDp in 1..420
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = messages.lastIndex.coerceAtLeast(0))
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -2316,9 +2313,9 @@ internal fun ChatBottomSheet(
                 val sendEnabled = canSend && draft.isNotBlank()
                 OutlinedTextField(
                     value = draft,
-                    onValueChange = { draft = it.take(1_000) },
+                    onValueChange = { pickerOpen = false; draft = it.take(1_000) },
                     leadingIcon = {
-                        IconButton(onClick = { pickerOpen = true }, enabled = canSend) {
+                        IconButton(onClick = { pickerOpen = !pickerOpen; if (pickerOpen) chatKeyboard?.hide() else chatKeyboard?.show() }, enabled = canSend) {
                             Icon(Icons.Rounded.EmojiEmotions, "Emojis e figurinhas")
                         }
                     },
@@ -2371,6 +2368,12 @@ internal fun ChatBottomSheet(
                     )
                 }
             }
+            if (pickerOpen) ChatPicker(
+                embedded = true,
+                onDismiss = { pickerOpen = false },
+                onEmoji = { if (draft.length + it.length <= 1_000) draft += it },
+                onRoomSticker = onSend
+            )
         }
     }
 }

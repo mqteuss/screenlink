@@ -13,8 +13,11 @@ import kotlin.coroutines.coroutineContext
  * Detects reduced-motion / zero animation scale from Android global animator
  * settings (and remains safe in Compose Preview / non-Android runtimes).
  */
+internal val appReduceMotion = androidx.compose.runtime.mutableStateOf(false)
+
 @Composable
 fun rememberReducedMotionEnabled(): Boolean {
+    if (appReduceMotion.value) return true
     // Window recomposer observes changes while the activity is alive and supplies
     // MotionDurationScale for the current window (including its test override).
     return rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor == 0f
@@ -24,6 +27,7 @@ fun rememberReducedMotionEnabled(): Boolean {
  * Suspend helper that also honors Compose coroutineContext[MotionDurationScale].
  */
 suspend fun isCoroutineMotionReduced(): Boolean {
+    if (appReduceMotion.value) return true
     val scale = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
     return scale == 0f
 }

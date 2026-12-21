@@ -15,6 +15,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -421,6 +422,7 @@ internal fun FriendProfileDialog(
                     .widthIn(max = 360.dp)
                     .fillMaxWidth()
                     .glassPanelArrival(reduced)
+                    .then(if (reduced) Modifier else Modifier.animateContentSize(tween(170)))
                     .shadow(
                         elevation = 22.dp,
                         shape = RoundedCornerShape(24.dp),
@@ -468,7 +470,7 @@ internal fun FriendProfileDialog(
                         fontWeight = FontWeight.SemiBold,
                         color = ScreenLinkColors.TextPrimary,
                         textAlign = TextAlign.Center,
-                        maxLines = 2,
+                            maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
 
@@ -549,6 +551,7 @@ internal fun FriendProfileDialog(
                 ) {
                     Text(
                         text = storageSummary,
+                        minLines = 2,
                         style = MaterialTheme.typography.labelMedium,
                         color = ScreenLinkColors.TextSecondary,
                         textAlign = TextAlign.Center,
@@ -585,6 +588,7 @@ internal fun FriendProfileDialog(
                         label = if (isMuted) "Ativar som" else "Silenciar",
                         onClick = onToggleMute
                     )
+                    if (stats == null) Spacer(Modifier.fillMaxWidth().height(48.dp))
                     if (stats?.hasLocalMedia == true) {
                         ProfileActionPill(
                             icon = Icons.Rounded.CleaningServices,

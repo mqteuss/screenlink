@@ -95,6 +95,8 @@ class MainActivity : ComponentActivity() {
 
         viewModel.handleIncomingDeepLink(intent?.dataString)
 
+        app.screenlink.android.ui.motion.appReduceMotion.value =
+            getSharedPreferences("appearance", MODE_PRIVATE).getBoolean("reduce_motion", false)
         setContent {
             ScreenLinkTheme {
                 val state by viewModel.uiState.collectAsStateWithLifecycle()

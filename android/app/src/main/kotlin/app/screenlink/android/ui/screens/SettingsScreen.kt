@@ -38,6 +38,7 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -145,6 +146,19 @@ private sealed interface StorageConfirmAction {
     data object ClearAllData : StorageConfirmAction
 }
 
+private enum class PreferencePage(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
+    Profile("Perfil", Icons.Rounded.Person),
+    Account("Conta", Icons.Rounded.AccountCircle),
+    Notifications("Notificações", Icons.Rounded.Notifications),
+    Appearance("Aparência", Icons.Rounded.Palette),
+    Audio("Áudio", Icons.Rounded.Mic),
+    Calls("Chamadas", Icons.Rounded.Call),
+    Video("Vídeo e compartilhamento", Icons.Rounded.Videocam),
+    Storage("Armazenamento", Icons.Rounded.Storage),
+    Server("Servidor", Icons.Rounded.Dns),
+    Updates("Atualizações", Icons.Rounded.SystemUpdate)
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -188,9 +202,12 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val settingsActive = LocalScreenBackEnabled.current
+    var page by rememberSaveable { mutableStateOf<PreferencePage?>(null) }
+    val rootScroll = rememberScrollState()
     var profileSheetOpen by rememberSaveable { mutableStateOf(false) }
     var authSheetOpen by rememberSaveable { mutableStateOf(false) }
     var confirmAction by remember { mutableStateOf<StorageConfirmAction?>(null) }
+    androidx.activity.compose.BackHandler(settingsActive && page != null && !profileSheetOpen && !authSheetOpen && confirmAction == null) { page = null }
     var serverDraft by rememberSaveable(state.serverOrigin) { mutableStateOf(state.serverOrigin) }
     val profilePhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -226,7 +243,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     IconButton(
-                        onClick = onBack,
+                        onClick = { if (page == null) onBack() else page = null },
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
@@ -236,7 +253,7 @@ fun SettingsScreen(
                         )
                     }
                     Text(
-                        text = "Configurações",
+                        text = page?.label ?: "Configurações",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = ScreenLinkColors.TextPrimary,
@@ -271,18 +288,41 @@ fun SettingsScreen(
                     .fillMaxWidth(),
                 contentAlignment = Alignment.TopCenter
             ) {
+                androidx.compose.runtime.key(page) {
                 Column(
                     modifier = Modifier
                         .widthIn(max = 680.dp)
                         .fillMaxWidth()
                         .imePadding()
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(if (page == null) rootScroll else rememberScrollState())
+                        .glassPanelArrival(rememberReducedMotionEnabled())
                         .padding(horizontal = 16.dp, vertical = 16.dp)
                         .navigationBarsPadding(),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    // Section 1 — Perfil e conta
-                    SettingsSectionCard(title = "Perfil e conta") {
+                    val audio = state.audioSettings
+                    when (page) {
+                    null -> Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(ScreenLinkColors.ControlGraphite)) {
+                        PreferencePage.entries.forEachIndexed { index, entry ->
+                            if (index != 0) HorizontalDivider(Modifier.padding(start = 56.dp), color = ScreenLinkColors.HairlineSubtle)
+                            Row(Modifier.fillMaxWidth().clickable(role = androidx.compose.ui.semantics.Role.Button) { page = entry }
+                                .padding(horizontal = 16.dp, vertical = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                Icon(entry.icon, null, tint = ScreenLinkColors.IconSecondary, modifier = Modifier.size(22.dp))
+                                Text(entry.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = ScreenLinkColors.TextPrimary)
+                                Icon(Icons.Rounded.ChevronRight, null, tint = ScreenLinkColors.TextTertiary)
+                            }
+                        }
+                    }
+                    PreferencePage.Appearance -> SettingsSectionCard("Aparência") {
+                        val option = app.screenlink.android.ui.motion.appReduceMotion
+                        InlineSwitchRow(title = "Reduzir movimento", subtitle = "O ajuste de acessibilidade do Android também é respeitado",
+                            checked = option.value, onCheckedChange = {
+                                option.value = it
+                                context.getSharedPreferences("appearance", 0).edit().putBoolean("reduce_motion", it).apply()
+                            })
+                    }
+                    PreferencePage.Profile, PreferencePage.Account -> SettingsSectionCard(title = page?.label.orEmpty()) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -332,6 +372,7 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            if (page == PreferencePage.Profile) {
                             CompactPillButton(
                                 icon = Icons.Rounded.PhotoCamera,
                                 label = "Escolher foto",
@@ -353,7 +394,7 @@ fun SettingsScreen(
                                 label = "Editar perfil",
                                 onClick = { profileSheetOpen = true }
                             )
-                            if (state.friendsState.signedIn) {
+                            } else if (state.friendsState.signedIn) {
                                 CompactPillButton(
                                     icon = Icons.AutoMirrored.Rounded.Logout,
                                     label = "Sair",
@@ -373,8 +414,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    // Section 2 — Armazenamento local
-                    StorageSectionCard(
+                    PreferencePage.Storage -> StorageSectionCard(
                         stats = state.storageStats,
                         onRefresh = onRefreshStorage,
                         onOpenFolder = {
@@ -399,11 +439,8 @@ fun SettingsScreen(
                         }
                     )
 
-                    // Section 3 — Áudio e chamadas
-                    SettingsSectionCard(title = "Notificações") { SocialAlertPreferences() }
-
-                    val audio = state.audioSettings
-                    SettingsSectionCard(title = "Áudio e chamadas") {
+                    PreferencePage.Notifications -> SettingsSectionCard(title = "Notificações") { SocialAlertPreferences() }
+                    PreferencePage.Audio -> SettingsSectionCard(title = "Áudio") {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth().clearAndSetSemantics {},
@@ -558,7 +595,8 @@ fun SettingsScreen(
                                 contentDescription = "Sons da interface"
                             )
                         }
-                        HorizontalDivider(color = ScreenLinkColors.BorderSubtle)
+                    }
+                    PreferencePage.Calls -> SettingsSectionCard(title = "Chamadas") {
                         InlineSwitchRow(
                             title = "Manter tela ligada",
                             subtitle = "Evita bloqueio durante chamadas",
@@ -576,7 +614,7 @@ fun SettingsScreen(
                         )
                     }
 
-                    // Section 4 — Vídeo e compartilhamento
+                    PreferencePage.Video -> {
                     val screen = state.screenSettings
                     val activeRes = screen.effectiveResolution
                     val activeFps = screen.effectiveFps
@@ -740,8 +778,8 @@ fun SettingsScreen(
                         }
                     }
 
-                    // Section 5 — Servidor
-                    SettingsSectionCard(title = "Servidor") {
+                    }
+                    PreferencePage.Server -> SettingsSectionCard(title = "Servidor") {
                         TextField(
                             value = serverDraft,
                             onValueChange = { serverDraft = it },
@@ -804,14 +842,14 @@ fun SettingsScreen(
                         }
                     }
 
-                    // Section 6 — Atualizações
-                    AppUpdatesSectionCard(
+                    PreferencePage.Updates -> AppUpdatesSectionCard(
                         updateState = state.appUpdateState,
                         onCheckForUpdate = onCheckForUpdate,
                         onDownloadUpdate = onDownloadUpdate
                     )
-
+                    }
                     Spacer(Modifier.height(24.dp))
+                }
                 }
             }
         }

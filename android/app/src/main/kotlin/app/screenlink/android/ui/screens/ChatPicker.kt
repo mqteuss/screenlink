@@ -13,7 +13,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.draw.clip
+import app.screenlink.android.ui.motion.rememberReducedMotionEnabled
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import app.screenlink.android.ui.components.GlassSheetHandle
@@ -64,34 +68,53 @@ internal fun ChatPicker(
     onEmoji: (String) -> Unit,
     owner: String? = null,
     onSticker: (suspend (Uri) -> Boolean)? = null,
-    onRoomSticker: ((String) -> Boolean)? = null
+    onRoomSticker: ((String) -> Boolean)? = null,
+    embedded: Boolean = false,
+    returningToKeyboard: Boolean = false
 ) {
     var stickers by remember { mutableStateOf(false) }
     var searchOpen by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
-    val compact = LocalConfiguration.current.screenHeightDp < 520
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = C.SurfaceElevated, contentColor = C.TextPrimary, tonalElevation = 0.dp,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), dragHandle = { GlassSheetHandle() }) {
-        // Four dense emoji rows on a typical portrait phone; search/editor keep their own space.
-        val extent = when {
-            compact || searchOpen -> Modifier.fillMaxHeight(.86f)
-            stickers -> Modifier.fillMaxHeight(.56f)
-            else -> Modifier.heightIn(max = 320.dp).fillMaxHeight()
+    val reduced = rememberReducedMotionEnabled()
+    val maxHeight = LocalConfiguration.current.screenHeightDp.dp
+    val body: @Composable () -> Unit = {
+        val height = minOf(320.dp, maxHeight * .40f)
+        val ime = WindowInsets.ime
+        val nav = WindowInsets.navigationBars
+        val tray = Modifier.layout { measurable, constraints ->
+            // The parent consumes IME insets. Reserve only the remainder during keyboard handoff.
+            val occupied = (ime.getBottom(this) - nav.getBottom(this)).coerceAtLeast(0)
+            val desired = if (searchOpen && !returningToKeyboard) minOf(height.roundToPx(), 206.dp.roundToPx())
+                else (height.roundToPx() - occupied).coerceAtLeast(0)
+            val full = minOf(if (searchOpen && !returningToKeyboard) desired else height.roundToPx(), constraints.maxHeight)
+            val child = measurable.measure(constraints.copy(minHeight = full, maxHeight = full))
+            layout(child.width, minOf(desired, full)) { child.place(0, 0) }
         }
-        Column(Modifier.fillMaxWidth().then(extent)) {
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).then(tray).background(C.SurfaceElevated)) {
             PickerToolbar(stickers, searchOpen, query, { query = it },
                 onSearch = { open -> searchOpen = open; if (!open) query = "" },
                 onTab = { next -> if (next != stickers) { stickers = next; query = ""; searchOpen = false } },
                 onDismiss = onDismiss)
-            if (stickers) Column(Modifier.padding(horizontal = 12.dp)) { StickerTab(owner, onSticker, onRoomSticker, onDismiss) }
-            else EmojiTab(owner, query, { query = ""; searchOpen = false }) { onEmoji(it); onDismiss() }
+            androidx.compose.animation.Crossfade(stickers, animationSpec = if (reduced) androidx.compose.animation.core.snap()
+                else androidx.compose.animation.core.tween(135), label = "pickerTab") { stickerTab ->
+                Column(Modifier.fillMaxSize()) {
+                    if (stickerTab) Column(Modifier.padding(horizontal = 10.dp)) { StickerTab(owner, onSticker, onRoomSticker, onDismiss) }
+                    else EmojiTab(owner, query, { query = ""; searchOpen = false }) {
+                        onEmoji(it)
+                        if (!embedded) onDismiss()
+                    }
+                }
+            }
         }
     }
+    if (embedded) body()
+    else ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = C.SurfaceElevated, contentColor = C.TextPrimary, tonalElevation = 0.dp,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), dragHandle = { GlassSheetHandle() }) { body() }
 }
 
 @Composable
-private fun ColumnScope.EmojiTab(owner: String?, query: String, onCategory: () -> Unit, onPick: (String) -> Unit) {
+internal fun ColumnScope.EmojiTab(owner: String?, query: String, onCategory: () -> Unit, onPick: (String) -> Unit) {
     val context = LocalContext.current.applicationContext
     val catalog by produceState(initialValue = cachedCatalog) {
         value = withContext(Dispatchers.IO) { loadCatalog(context) }
@@ -108,13 +131,21 @@ private fun ColumnScope.EmojiTab(owner: String?, query: String, onCategory: () -
     val term = pickerSearchTerm(query)
     val grid = rememberLazyGridState()
     val rows = remember(data, group, term, recent) { pickerRows(data.rows, group, term, recent) }
-    LaunchedEffect(group, term) { grid.scrollToItem(0) }
+    val opacity = remember { androidx.compose.animation.core.Animatable(1f) }
+    val reduced = rememberReducedMotionEnabled()
+    LaunchedEffect(group, term) {
+        grid.scrollToItem(0)
+        if (!reduced && term.isBlank()) {
+            opacity.snapTo(.55f)
+            opacity.animateTo(1f, androidx.compose.animation.core.tween(135))
+        } else opacity.snapTo(1f)
+    }
     PickerHeading(if (term.isNotEmpty()) "Resultados da busca" else if (group < 0) "Recentes" else groups[group])
     if (rows.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
         Text(if (group < 0 && term.isEmpty()) "Nenhum emoji recente." else "Nenhum emoji encontrado.",
             color = C.TextSecondary, style = MaterialTheme.typography.bodyMedium)
-    } else LazyVerticalGrid(GridCells.Adaptive(48.dp), state = grid,
-        modifier = Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+    } else LazyVerticalGrid(GridCells.Adaptive(44.dp), state = grid,
+        modifier = Modifier.weight(1f).fillMaxWidth().graphicsLayer { alpha = opacity.value }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
         items(rows, key = { it.glyph }) { row ->
             Box(Modifier.height(48.dp).clickable(onClickLabel = row.title) {
                 prefs.edit().putString(key, updatedRecentEmoji(row.glyph, recent).joinToString(" ")).apply()
@@ -126,7 +157,9 @@ private fun ColumnScope.EmojiTab(owner: String?, query: String, onCategory: () -
     }
     HorizontalDivider(color = C.HairlineSubtle)
     PickerCategories(groups, if (term.isEmpty()) group else null) {
-        group = it; keyboard?.hide(); focus.clearFocus(); onCategory()
+        group = it
+        if (query.isNotEmpty()) { keyboard?.hide(); focus.clearFocus() }
+        onCategory()
     }
 }
 

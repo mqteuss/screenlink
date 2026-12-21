@@ -20,6 +20,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performClick
 import app.screenlink.android.model.AudioSettings
 import app.screenlink.android.model.RoomUiState
 import app.screenlink.android.ui.components.ScreenLinkSlider
@@ -102,6 +103,7 @@ class SettingsAccessibilityTest {
                 )
             }
         }
+        compose.onNodeWithText("Áudio").performClick()
         val slider = compose.onNodeWithContentDescription("Volume de sa\u00edda")
         fun assertVolume(value: Int) {
             slider.assert(hasRangeValue(value.toFloat(), 0f..150f, 149))

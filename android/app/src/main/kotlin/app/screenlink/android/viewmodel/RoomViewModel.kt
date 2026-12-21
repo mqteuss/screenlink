@@ -2610,7 +2610,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
         dataUrl
     }
 
-    private fun prepareMediaFromUri(uri: Uri): Result<PreparedMedia> = runCatching {
+    private fun prepareMediaFromUri(selected: Uri): Result<PreparedMedia> = runCatching {
+        val original = selected.fragment == "sl-original"
+        val uri = if (original) selected.buildUpon().fragment(null).build() else selected
         if (uri.scheme == "file" && uri.lastPathSegment?.endsWith(".webp") == true) {
             val file = File(checkNotNull(uri.path)).canonicalFile
             val directory = stickerDirectory(appContext, checkNotNull(currentAccountScope()))
@@ -2661,6 +2663,8 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                     durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                     width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                     height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                    val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull()
+                    if (rotation == 90 || rotation == 270) width = height.also { height = width }
                     val frame = retriever.getFrameAtTime(0L)
                     if (frame != null) {
                         val thumb = scaleDownBitmap(frame, THUMB_MAX_DIM)
@@ -2701,12 +2705,27 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
             val rotated = rotateBitmapIfNeeded(uri, decoded)
             val scaled = scaleDownBitmap(rotated, IMAGE_MAX_DIM)
-            val outWidth = scaled.width
-            val outHeight = scaled.height
+            val keep = original && rawMime in setOf("image/jpeg", "image/png", "image/webp")
+            val swapped = rotated.width == decoded.height && rotated.height == decoded.width && decoded.width != decoded.height
+            val outWidth = if (keep) (if (swapped) srcH else srcW) else scaled.width
+            val outHeight = if (keep) (if (swapped) srcW else srcH) else scaled.height
 
-            val jpegStream = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, IMAGE_JPEG_QUALITY, jpegStream)
-            val jpegBytes = jpegStream.toByteArray()
+            val photoBytes = if (keep) {
+                checkNotNull(resolver.openInputStream(uri)).use { input ->
+                    val bytes = ByteArrayOutputStream()
+                    val buffer = ByteArray(16384)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        require(bytes.size() + read <= MAX_VIDEO_BYTES) { "Foto acima de 12 MB. Selecione qualidade reduzida." }
+                        bytes.write(buffer, 0, read)
+                    }
+                    bytes.toByteArray()
+                }
+            } else ByteArrayOutputStream().use {
+                check(scaled.compress(Bitmap.CompressFormat.JPEG, IMAGE_JPEG_QUALITY, it))
+                it.toByteArray()
+            }
 
             val thumb = scaleDownBitmap(scaled, THUMB_MAX_DIM)
             val thumbDataUrl = encodeBitmapThumbDataUrl(thumb)
@@ -2718,9 +2737,9 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
             PreparedMedia(
                 kind = MediaKind.IMAGE,
-                mime = "image/jpeg",
-                name = displayName.ifBlank { "foto.jpg" }.substringBeforeLast('.') + ".jpg",
-                bytes = jpegBytes,
+                mime = if (keep) rawMime else "image/jpeg",
+                name = if (keep) displayName else displayName.ifBlank { "foto.jpg" }.substringBeforeLast('.') + ".jpg",
+                bytes = photoBytes,
                 width = outWidth,
                 height = outHeight,
                 durationMs = 0L,

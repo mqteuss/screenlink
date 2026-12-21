@@ -3,4 +3,5 @@
     <cache-path
         name="updates"
         path="updates/" />
+    <cache-path name="composer" path="composer/" />
 </paths>
