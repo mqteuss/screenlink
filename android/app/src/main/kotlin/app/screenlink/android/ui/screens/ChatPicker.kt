@@ -124,13 +124,16 @@ internal fun ColumnScope.EmojiTab(owner: String?, query: String, onCategory: () 
     }
     val prefs = remember { context.getSharedPreferences("recent-emoji", Context.MODE_PRIVATE) }
     val key = owner ?: "room"
-    val recent = remember(key) { prefs.getString(key, "").orEmpty().split(' ').filter { it.isNotEmpty() } }
+    var recent by remember(key) {
+        mutableStateOf(prefs.getString(key, "").orEmpty().split(' ').filter { it.isNotEmpty() })
+    }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     var group by remember { mutableIntStateOf(0) }
     val term = pickerSearchTerm(query)
     val grid = rememberLazyGridState()
-    val rows = remember(data, group, term, recent) { pickerRows(data.rows, group, term, recent) }
+    val visibleRecent = if (group < 0 && term.isEmpty()) recent else emptyList()
+    val rows = remember(data, group, term, visibleRecent) { pickerRows(data.rows, group, term, visibleRecent) }
     val opacity = remember { androidx.compose.animation.core.Animatable(1f) }
     val reduced = rememberReducedMotionEnabled()
     LaunchedEffect(group, term) {
@@ -148,7 +151,9 @@ internal fun ColumnScope.EmojiTab(owner: String?, query: String, onCategory: () 
         modifier = Modifier.weight(1f).fillMaxWidth().graphicsLayer { alpha = opacity.value }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
         items(rows, key = { it.glyph }) { row ->
             Box(Modifier.height(48.dp).clickable(onClickLabel = row.title) {
-                prefs.edit().putString(key, updatedRecentEmoji(row.glyph, recent).joinToString(" ")).apply()
+                // The embedded tray stays open across picks, including during search.
+                recent = updatedRecentEmoji(row.glyph, recent)
+                prefs.edit().putString(key, recent.joinToString(" ")).apply()
                 onPick(row.glyph)
             }, contentAlignment = Alignment.Center) {
                 Text(row.glyph, modifier = Modifier.clearAndSetSemantics { contentDescription = row.title }, fontFamily = data.font, fontSize = 26.sp, lineHeight = 36.sp, maxLines = 1)

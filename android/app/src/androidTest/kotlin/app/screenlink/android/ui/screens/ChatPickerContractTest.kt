@@ -55,12 +55,18 @@ class ChatPickerContractTest {
         waitForLabel("rosto risonho")
         ui.onNodeWithContentDescription("rosto risonho").performClick()
         ui.onNodeWithText(initial + "😀").assertExists()
+        ui.onNodeWithContentDescription("rosto risonho com olhos bem abertos").performClick()
+        ui.onNodeWithContentDescription("Recentes").performClick().assertIsSelected()
+        ui.onNodeWithContentDescription("rosto risonho").assertExists()
+        ui.onNodeWithContentDescription("rosto risonho com olhos bem abertos").assertExists()
+        ui.onNodeWithContentDescription("Fechar").performClick()
         ui.onNodeWithTag("dm-emoji").performClick()
         waitForLabel("Recentes")
         ui.onNodeWithContentDescription("Recentes").performClick().assertIsSelected()
         ui.onNodeWithContentDescription("rosto risonho").assertExists()
+        ui.onNodeWithContentDescription("rosto risonho com olhos bem abertos").assertExists()
         ui.onNodeWithContentDescription("Fechar").performClick()
-        ui.onNodeWithText(initial + "😀").assertExists()
+        ui.onNodeWithText(initial + "😀😃").assertExists()
         ui.runOnIdle { assertTrue(sent.isEmpty()); assertTrue(attachments.isEmpty()) }
     }
 
