@@ -960,12 +960,20 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         val rowIdKey = AccountScopePolicy.scopedMessageRowId(owner, messageId)
         val db = writableDatabase
         val values = ContentValues().apply { put("delivery", delivery.name) }
-        val whereClause = if (delivery == ChatDelivery.DELIVERED) {
-            MESSAGE_OWNER_LOOKUP_WHERE
-        } else {
-            "($MESSAGE_OWNER_LOOKUP_WHERE) AND (delivery IS NULL OR delivery != '${ChatDelivery.DELIVERED.name}')"
+        val whereClause = when (delivery) {
+            ChatDelivery.READ -> MESSAGE_OWNER_LOOKUP_WHERE
+            ChatDelivery.DELIVERED -> "($MESSAGE_OWNER_LOOKUP_WHERE) AND COALESCE(delivery,'') != 'READ'"
+            else -> "($MESSAGE_OWNER_LOOKUP_WHERE) AND COALESCE(delivery,'') NOT IN ('READ','DELIVERED')"
         }
         db.update("messages", values, whereClause, arrayOf(owner, rowIdKey, messageId))
+    }
+
+    fun applyReadReceipt(owner: String, conversationId: String, ids: List<String>) {
+        if (ids.isEmpty() || ids.size > 64 || owner.isBlank()) return
+        val placeholders = ids.joinToString(",") { "?" }
+        writableDatabase.update("messages", ContentValues().apply { put("delivery", ChatDelivery.READ.name) },
+            "owner_account_id = ? AND conversation_id = ? AND sender_id = ? AND COALESCE(protocol_id,id) IN ($placeholders)",
+            arrayOf(owner, conversationId, owner, *ids.toTypedArray()))
     }
 
     fun markConversationRead(ownerAccountId: String, conversationId: String) {
@@ -991,7 +999,7 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
             values,
             """
             owner_account_id = ? AND id = ? AND unread_count = ? AND
-            (SELECT id FROM messages
+            (SELECT COALESCE(protocol_id, id) FROM messages
              WHERE owner_account_id = ? AND conversation_id = ? AND is_system = 0
              ORDER BY sent_at DESC, id DESC LIMIT 1) = ?
             """.trimIndent(),
@@ -1378,7 +1386,7 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
         var previewAt = 0L
         db.rawQuery(
             """
-            SELECT text, sent_at, media_kind, media_id
+            SELECT text, sent_at, media_kind, media_id, media_name
             FROM messages
             WHERE owner_account_id = ? AND conversation_id = ? AND is_system = 0
             ORDER BY sent_at DESC, id DESC
@@ -1395,6 +1403,7 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                     text.isNotBlank() -> text
                     !mediaId.isNullOrBlank() && kindRaw.equals("VIDEO", ignoreCase = true) -> "🎬 Vídeo"
                     !mediaId.isNullOrBlank() && kindRaw.equals("AUDIO", ignoreCase = true) -> "🎤 Áudio"
+                    cursor.getString(4) == STICKER_NAME -> "Figurinha"
                     !mediaId.isNullOrBlank() -> "📷 Foto"
                     else -> ""
                 }
@@ -1653,6 +1662,7 @@ class LocalMessageDatabase(context: Context) : SQLiteOpenHelper(
                 text.isNotBlank() -> text
                 media?.kind == MediaKind.VIDEO -> "🎬 Vídeo"
                 media?.kind == MediaKind.AUDIO -> "🎤 Áudio"
+                media?.name == STICKER_NAME -> "Figurinha"
                 media != null -> "📷 Foto"
                 else -> ""
             }

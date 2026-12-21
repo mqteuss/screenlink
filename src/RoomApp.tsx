@@ -10,6 +10,7 @@ import { AVATARS, Avatar, normalizeAvatar } from './components/Avatar';
 import { FriendsPanel, IncomingInviteBanner } from './components/FriendsPanel';
 import { LobbyStage } from './components/LobbyStage';
 import { DirectChatPane, type SendDmOptions } from './components/DirectChatPane';
+import { prepareSticker, roomStickerIndex } from './chatStickers';
 import { createDmComposerStore } from './dmComposerState';
 import { KeyboardShortcutsDialog } from './components/KeyboardShortcutsDialog';
 import { useOverlayKeyboard } from './components/useOverlayKeyboard';
@@ -37,6 +38,7 @@ import {
   getMessagesPage,
   listConversations,
   markRead,
+  applyReadReceipt,
   readLocalMediaBytes,
   roomConversationId,
   saveLocalMedia,
@@ -570,6 +572,8 @@ function sendChatHistory(channel: RTCDataChannel, messages: ChatMessage[], sende
 }
 
 function renderChatText(text: string) {
+  const sticker = roomStickerIndex(text);
+  if (sticker >= 0) return <img width="150" height="150" src={`/chat/cat-${sticker}.webp`} alt={text} />;
   return text.split(/(https?:\/\/[^\s<>"']+)/gi).map((part, index) => /^https?:\/\//i.test(part)
     ? <a key={`${part}-${index}`} href={part} target="_blank" rel="noreferrer noopener">{part}</a>
     : part
@@ -2353,7 +2357,10 @@ export default function RoomApp() {
       }
       if (!record.chatChannel) attachChatChannel(record, pc.createDataChannel('room-chat', { ordered: true }));
       if (restart) record.recoveryAttempts += 1;
-      const offer = await pc.createOffer(restart ? { iceRestart: true } : undefined);
+      // A replacement peer already has fresh ICE credentials. Restarting its first
+      // offer can make pooled candidates refer to a different ICE generation.
+      const restartExistingIce = restart && pc.currentLocalDescription !== null;
+      const offer = await pc.createOffer(restartExistingIce ? { iceRestart: true } : undefined);
       if (!current()) return;
       await setEnhancedLocalDescription(pc, offer);
       if (!current() || !send(socket, {
@@ -2661,7 +2668,7 @@ export default function RoomApp() {
               senderName: item.senderName,
               text: item.text,
               sentAt: item.sentAt,
-              delivery: item.delivery ?? undefined
+              delivery: item.delivery === 'read' ? 'delivered' : item.delivery ?? undefined
             }));
           if (hydrated.length) mergeChatHistory(hydrated);
         })
@@ -3731,9 +3738,12 @@ export default function RoomApp() {
     });
   }, []);
 
+  const inboxRevision = useRef(0);
   const refreshLocalConversations = useCallback(async () => {
+    const revision = ++inboxRevision.current;
     try {
       const list = await listConversations();
+      if (revision !== inboxRevision.current) return;
       localConversationsRef.current = list;
       setLocalConversations(list);
     } catch {
@@ -4084,13 +4094,20 @@ export default function RoomApp() {
         void handleIncomingDm(payload, true);
       },
       onAck: ack => {
-        if (!ack.messageId) return;
+        if (!ack.messageId || ack.recipientId !== authUserId || !ack.senderId || authUserIdRef.current !== authUserId) return;
         const ackScopeKey = ack.senderId ? makeDmScopeKey(authUserId, dmConversationId(ack.senderId)) : null;
+        if (ack.readIds?.length) {
+          const ids = new Set(ack.readIds);
+          void applyReadReceipt(dmConversationId(ack.senderId), authUserId, [...ids]).catch(() => undefined);
+          updateScopedDmMessages(ackScopeKey, prev => prev.map(item =>
+            item.senderId === authUserId && ids.has(item.id) ? { ...item, delivery: 'read' as const } : item));
+          return;
+        }
         void writeDmDelivery(authUserId, ack.messageId, 'delivered');
         updateScopedDmMessages(ackScopeKey, prev => {
           let changed = false;
           const next = prev.map(item => {
-            if (item.id !== ack.messageId || item.delivery === 'delivered') return item;
+            if (item.id !== ack.messageId || item.delivery === 'delivered' || item.delivery === 'read') return item;
             changed = true;
             return { ...item, delivery: 'delivered' as LocalMessageDelivery };
           });
@@ -4393,15 +4410,11 @@ export default function RoomApp() {
     if (!eligible() || dmReadRef.current.get(scope) === messageId) return;
     dmReadRef.current.set(scope, messageId);
     try {
-      const local = await getMessagesPage(convId, { limit: 1 });
-      // Verify the actual durable latest row, not a stale search/history snapshot.
-      if (!eligible() || local.messages.at(-1)?.id !== messageId) {
-        if (dmReadRef.current.get(scope) === messageId) dmReadRef.current.delete(scope);
-        return;
-      }
-      await markRead(convId);
-      if (eligible()) await refreshLocalConversations();
+      // Compare and clear in one transaction, so a later arrival stays unread.
+      if (await markRead(convId, messageId) && authUserIdRef.current === owner) await refreshLocalConversations();
     } catch {
+      // A later viewport report can retry a failed write.
+    } finally {
       if (dmReadRef.current.get(scope) === messageId) dmReadRef.current.delete(scope);
     }
   }, [refreshLocalConversations]);
@@ -4593,7 +4606,9 @@ export default function RoomApp() {
           ? options?.audioDurationMs === undefined
             ? await prepareAudioFileForSend(mediaFile)
             : await prepareAudioForSend(mediaFile, options.audioDurationMs)
-          : await preparePhotoForSend(mediaFile, mediaFile.name);
+          : options?.sticker
+            ? await prepareSticker(mediaFile)
+            : await preparePhotoForSend(mediaFile, mediaFile.name);
       const mediaKind: 'image' | 'video' | 'audio' = isVideo ? 'video' : isAudio ? 'audio' : 'image';
       const mediaId = `m_${Date.now()}_${randomSecret(6).replace(/[^a-zA-Z0-9_-]/g, '')}`;
       if (!stillComposing()) return false;
@@ -4670,7 +4685,7 @@ export default function RoomApp() {
     const setFinalDelivery = (delivery: 'sent' | 'failed') => {
       if (authUserIdRef.current !== uid) return;
       updateScopedDmMessages(originScopeKey, prev => prev.map(message =>
-        message.id === id && message.delivery !== 'delivered' ? { ...message, delivery } : message));
+        message.id === id && message.delivery !== 'delivered' && message.delivery !== 'read' ? { ...message, delivery } : message));
       void writeDmDelivery(uid, id, delivery);
     };
     const previous = directDmDispatchLanesRef.current.get(originScopeKey) ?? Promise.resolve();
@@ -4817,7 +4832,7 @@ export default function RoomApp() {
         updateScopedDmMessages(targetScopeKey, prev =>
           prev.map(m => {
             if (m.id !== message.id) return m;
-            if (m.delivery === 'delivered') {
+            if (m.delivery === 'delivered' || m.delivery === 'read') {
               alreadyDelivered = true;
               return m;
             }
@@ -4826,13 +4841,13 @@ export default function RoomApp() {
         );
         if (!alreadyDelivered) void writeDmDelivery(uid, message.id, 'sent');
       } else {
-        updateScopedDmMessages(targetScopeKey, prev => prev.map(m => (m.id === message.id && m.delivery !== 'delivered' ? { ...m, delivery: 'failed' } : m)));
+        updateScopedDmMessages(targetScopeKey, prev => prev.map(m => (m.id === message.id && m.delivery !== 'delivered' && m.delivery !== 'read' ? { ...m, delivery: 'failed' } : m)));
         void writeDmDelivery(uid, message.id, 'failed');
       }
     })().catch(error => {
       if (authUserIdRef.current !== uid) return;
       updateScopedDmMessages(targetScopeKey, prev => prev.map(item =>
-        item.id === message.id && item.delivery !== 'delivered' ? { ...item, delivery: 'failed' } : item));
+        item.id === message.id && item.delivery !== 'delivered' && item.delivery !== 'read' ? { ...item, delivery: 'failed' } : item));
       void writeDmDelivery(uid, message.id, 'failed');
       showDmNotice(error instanceof Error ? error.message : 'Não foi possível reenviar.', targetScopeKey);
     }).finally(() => activeDmRetriesRef.current.delete(retryKey));
@@ -5316,17 +5331,23 @@ export default function RoomApp() {
 
   async function handleInviteFriend(friendId: string) {
     const ownerId = authUserIdRef.current;
-    if (!ownerId || !friendId.trim() || invitedFriendIds.has(friendId)) return;
+    if (!ownerId) { handleOpenAuth(); return; }
+    if (!friendId.trim() || friendId === ownerId) {
+      showDmNotice('Contato indisponível para chamada.');
+      return;
+    }
     const active = sessionRef.current;
     const generation = roomGenerationRef.current;
     if (!active) {
       await createRoom({ ownerId, recipientId: friendId });
       return;
     }
+    // Also return to the call for repeated clicks and pending invitations.
+    setActiveView('room');
+    setMobileCallsOpen(false);
+    if (invitedFriendIds.has(friendId)) return;
     if (hasJoinedRoomRef.current && active.invite.token && signalingConnected &&
       socketRef.current?.readyState === WebSocket.OPEN && !endingCallRef.current) {
-      setActiveView('room');
-      setMobileCallsOpen(false);
       await sendConfirmedFriendRoomInvite(ownerId, friendId, generation, active.invite, active.joinCode || '');
       return;
     }
@@ -6760,6 +6781,7 @@ export default function RoomApp() {
             phone={phone}
             sheetProps={emojiSheetGesture}
             onSelect={insertEmoji}
+            onRoomSticker={sendChatText}
           />
         </Suspense>
       )}
@@ -7731,7 +7753,9 @@ export default function RoomApp() {
             </div>
             {connectedParticipants.length === 1 && (
               <div className="stage-alone-prompt">
-                <span>Aguardando outras pessoas entrarem na sala {roomLabel}</span>
+                <span role="status">{invitedFriendIds.size
+                  ? 'Convite enviado. Aguardando resposta…'
+                  : `Aguardando outras pessoas entrarem na sala ${roomLabel}`}</span>
                 <button
                   type="button"
                   className="secondary-action stage-alone-copy"
@@ -8114,6 +8138,8 @@ export default function RoomApp() {
             onJumpToLatest={handleJumpToLatestDmMessages}
             onJumpToMessage={handleJumpToDmMessage}
             onLatestVisibleMessage={handleLatestVisibleDmMessage}
+            readBlocked={settingsOpen || shortcutsOpen || onboardingOpen || qrOpen || desktopDisplayPickerOpen}
+            onMessagesRead={sendDirectMessageAck}
             preferredMicDeviceId={audioSettings.inputDeviceId}
             audioDevices={audioDevices}
             searchTrigger={dmSearchTrigger}

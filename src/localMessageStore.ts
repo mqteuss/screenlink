@@ -48,7 +48,7 @@ export type MessagesAroundOptions = {
 
 export type LocalConversationKind = 'dm' | 'room';
 
-export type LocalMessageDelivery = 'pending' | 'sent' | 'delivered' | 'failed';
+export type LocalMessageDelivery = 'pending' | 'sent' | 'delivered' | 'read' | 'failed';
 
 export type LocalMediaKind = 'image' | 'video' | 'audio';
 
@@ -183,7 +183,8 @@ type ScreenLinkMessagesDbBridge = {
   toggleReaction: (messageId: string, emoji: string, userId: string) => Promise<LocalReactionsMap>;
   deleteMessage: (messageId: string) => Promise<{ deleted: boolean; conversationId?: string }>;
   updateDelivery: (messageId: string, delivery: LocalMessageDelivery | null) => Promise<boolean>;
-  markRead: (conversationId: string) => Promise<boolean>;
+  markRead: (conversationId: string, latestId?: string) => Promise<boolean>;
+  readReceipt: (conversationId: string, ownerId: string, ids: string[]) => Promise<boolean>;
   clearConversation: (conversationId: string) => Promise<boolean>;
   getStorageStats: () => Promise<LocalStorageStats>;
   clearConversationMedia: (conversationId: string) => Promise<{ removedFiles: number; freedBytes: number }>;
@@ -218,7 +219,7 @@ const STORE_MEDIA_BLOBS = 'mediaBlobs';
 const INDEX_MESSAGES_CONV_TIME = 'by_conversation_time';
 
 const ALLOWED_KINDS = new Set<LocalConversationKind>(['dm', 'room']);
-const ALLOWED_DELIVERIES = new Set<LocalMessageDelivery>(['pending', 'sent', 'delivered', 'failed']);
+const ALLOWED_DELIVERIES = new Set<LocalMessageDelivery>(['pending', 'sent', 'delivered', 'read', 'failed']);
 const ALLOWED_MEDIA_KINDS = new Set<LocalMediaKind>(['image', 'video', 'audio']);
 const ALLOWED_MEDIA_STATUSES = new Set<LocalMediaStatus>(['ready', 'transferring', 'missing']);
 const CUSTOM_AVATAR = /^data:image\/(?:jpeg|png|webp);base64,[a-z0-9+/=]+$/i;
@@ -351,12 +352,12 @@ function sanitizePreviewText(value: unknown): string {
   return sanitizeMessageText(value).replace(/\s+/g, ' ').trim().slice(0, MAX_PREVIEW_LENGTH);
 }
 
-function previewTextForMessage(text: string, mediaKind?: LocalMediaKind): string {
+function previewTextForMessage(text: string, mediaKind?: LocalMediaKind, mediaName?: string): string {
   const cleaned = sanitizePreviewText(text);
   if (cleaned) return cleaned;
   if (mediaKind === 'video') return '🎬 Vídeo';
   if (mediaKind === 'audio') return '🎤 Áudio';
-  if (mediaKind === 'image') return '📷 Foto';
+  if (mediaKind === 'image') return mediaName === 'screenlink-sticker.webp' ? 'Figurinha' : '📷 Foto';
   return '';
 }
 
@@ -742,7 +743,7 @@ async function idbSaveMessage(message: LocalMessage, options: SaveMessageOptions
     throw new Error('Mensagem vazia não pode ser salva.');
   }
 
-  const preview = previewTextForMessage(text, media?.kind);
+  const preview = previewTextForMessage(text, media?.kind, media?.name);
   const db = await openMessagesIndexedDb();
   try {
     const tx = db.transaction([STORE_CONVERSATIONS, STORE_MESSAGES], 'readwrite');
@@ -1004,7 +1005,7 @@ async function idbDeleteMessage(messageId: string): Promise<{ deleted: boolean; 
     if (conv) {
       convStore.put({
         ...conv,
-        lastMessageText: latest ? previewTextForMessage(latest.text, latest.media?.kind) : '',
+        lastMessageText: latest ? previewTextForMessage(latest.text, latest.media?.kind, latest.media?.name) : '',
         lastMessageAt: latest ? latest.sentAt : 0,
         updatedAt: Math.max(conv.updatedAt || 0, Date.now())
       });
@@ -1031,7 +1032,7 @@ async function idbUpdateDelivery(messageId: string, delivery: LocalMessageDelive
       await awaitTx(tx);
       return false;
     }
-    store.put({ ...existing, delivery: nextDelivery });
+    if (existing.delivery !== 'read') store.put({ ...existing, delivery: nextDelivery });
     await awaitTx(tx);
     return true;
   } finally {
@@ -1039,13 +1040,18 @@ async function idbUpdateDelivery(messageId: string, delivery: LocalMessageDelive
   }
 }
 
-async function idbMarkRead(conversationId: string): Promise<boolean> {
+async function idbMarkRead(conversationId: string, latestId?: string): Promise<boolean> {
   const id = sanitizeId(conversationId);
   if (!id) return false;
   const db = await openMessagesIndexedDb();
   try {
-    const tx = db.transaction(STORE_CONVERSATIONS, 'readwrite');
+    const tx = db.transaction([STORE_CONVERSATIONS, STORE_MESSAGES], 'readwrite');
     const store = tx.objectStore(STORE_CONVERSATIONS);
+    if (latestId) {
+      const range = IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER]);
+      const tail = await idbReq(tx.objectStore(STORE_MESSAGES).index(INDEX_MESSAGES_CONV_TIME).openKeyCursor(range, 'prev'));
+      if (tail?.primaryKey !== latestId) return false;
+    }
     const existing = (await idbReq(store.get(id))) as LocalConversation | undefined;
     if (!existing) {
       await awaitTx(tx);
@@ -1506,9 +1512,25 @@ export async function updateDelivery(messageId: string, delivery: LocalMessageDe
   return native ? native.updateDelivery(messageId, delivery) : idbUpdateDelivery(messageId, delivery);
 }
 
-export async function markRead(conversationId: string): Promise<boolean> {
+export async function applyReadReceipt(conversationId: string, ownerId: string, ids: string[]) {
   const native = bridge();
-  return native ? native.markRead(conversationId) : idbMarkRead(conversationId);
+  if (native) return native.readReceipt(conversationId, ownerId, ids);
+  const db = await openMessagesIndexedDb();
+  try {
+    const tx = db.transaction(STORE_MESSAGES, 'readwrite');
+    const store = tx.objectStore(STORE_MESSAGES);
+    for (const id of ids) {
+      const msg = await idbReq(store.get(id)) as LocalMessage | undefined;
+      if (msg?.conversationId === conversationId && msg.senderId === ownerId) store.put({ ...msg, delivery: 'read' });
+    }
+    await awaitTx(tx);
+    return true;
+  } finally { db.close(); }
+}
+
+export async function markRead(conversationId: string, latestId?: string): Promise<boolean> {
+  const native = bridge();
+  return native ? native.markRead(conversationId, latestId) : idbMarkRead(conversationId, latestId);
 }
 
 export async function clearConversation(conversationId: string): Promise<boolean> {

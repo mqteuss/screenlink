@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import app.screenlink.android.data.STICKER_NAME
+import app.screenlink.android.data.STICKER_SIZE
+import app.screenlink.android.data.stickerDirectory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
@@ -2608,6 +2611,19 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun prepareMediaFromUri(uri: Uri): Result<PreparedMedia> = runCatching {
+        if (uri.scheme == "file" && uri.lastPathSegment?.endsWith(".webp") == true) {
+            val file = File(checkNotNull(uri.path)).canonicalFile
+            val directory = stickerDirectory(appContext, checkNotNull(currentAccountScope()))
+            require(file.parentFile == directory.canonicalFile)
+            val bytes = file.readBytes()
+            val bitmap = checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+            val thumb = Bitmap.createScaledBitmap(bitmap, 96, 96, true)
+            val encoded = ByteArrayOutputStream()
+            thumb.compress(Bitmap.CompressFormat.PNG, 100, encoded)
+            val preview = "data:image/png;base64," + Base64.getEncoder().encodeToString(encoded.toByteArray())
+            return@runCatching PreparedMedia(MediaKind.IMAGE, "image/webp", STICKER_NAME, bytes,
+                STICKER_SIZE, STICKER_SIZE, 0L, preview)
+        }
         val resolver = appContext.contentResolver
         val rawMime = resolver.getType(uri).orEmpty().lowercase()
         val displayName = resolveDisplayName(uri)
@@ -2762,16 +2778,24 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleDmAck(ack: DirectMessageAck) {
         val ownerId = currentAccountScope() ?: return
+        if (ack.recipientId != ownerId || ack.senderId.isBlank() || ack.senderId == ownerId) return
+        val convId = AccountScopePolicy.scopedConversationId(ownerId, ack.senderId)
+        val read = ack.readIds.isNotEmpty()
+        val ids = if (read) ack.readIds.toSet() else setOf(ack.messageId)
+        val target = if (read) ChatDelivery.READ else ChatDelivery.DELIVERED
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                localDb.updateMessageDelivery(ownerId, ack.messageId, ChatDelivery.DELIVERED)
+                if (read) localDb.applyReadReceipt(ownerId, convId, ack.readIds)
+                else localDb.updateMessageDelivery(ownerId, ack.messageId, target)
             }
             if (currentAccountScope() != ownerId) return@launch
             _uiState.update { state ->
-                if (state.activeDmMessages.any { it.id == ack.messageId }) {
+                if (state.activeDmConversationId == convId) {
                     state.copy(
                         activeDmMessages = state.activeDmMessages.map { msg ->
-                            if (msg.id == ack.messageId) msg.copy(delivery = ChatDelivery.DELIVERED) else msg
+                            if (msg.senderId == ownerId && msg.id in ids) {
+                                msg.copy(delivery = DirectMessageDeliveryPolicy.resolveNextDelivery(msg.delivery, target))
+                            } else msg
                         }
                     )
                 } else {
@@ -2779,6 +2803,16 @@ class RoomViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    suspend fun reportVisibleMessages(owner: String, peer: String, ids: List<String>): Boolean {
+        val state = _uiState.value
+        if (owner != currentAccountScope() || !directReadVisibility.foreground || state.settingsOpen ||
+            state.mode != RoomMode.LANDING || state.activeDmConversationId != AccountScopePolicy.scopedConversationId(owner, peer)
+        ) return false
+        val visible = state.activeDmMessages.filter { it.id in ids && it.senderId == peer && !it.system }.map { it.id }.take(64)
+        if (visible.isEmpty()) return false
+        return dmClient.sendAck(peer, visible.first(), owner, supabaseRepo.currentAccessToken(), visible)
     }
 
     fun toggleMuteConversation(conversationId: String) {

@@ -107,7 +107,8 @@ function DeliveryTick({
       </button>
     );
   }
-  const label = delivery === 'pending' ? 'Enviando' : delivery === 'delivered' ? 'Entregue' : 'Enviada';
+  const double = delivery === 'read' || delivery === 'delivered';
+  const label = delivery === 'read' ? 'Lida' : delivery === 'pending' ? 'Enviando' : delivery === 'delivered' ? 'Entregue' : 'Enviada';
   return (
     <span className={`sl-dm-tick is-${delivery}`} role="status" aria-label={label} title={label}>
       {delivery === 'pending' ? (
@@ -117,8 +118,8 @@ function DeliveryTick({
         </svg>
       ) : (
         <svg viewBox="0 0 19 13" aria-hidden="true">
-          {delivery === 'delivered' && <path d="m1.5 7 3 3L10.8 3.7" />}
-          <path d={delivery === 'delivered' ? 'm6.3 7 3 3 7.2-7.2' : 'm2.2 7 3 3 7.2-7.2'} />
+          {double && <path d="m1.5 7 3 3L10.8 3.7" />}
+          <path d={double ? 'm6.3 7 3 3 7.2-7.2' : 'm2.2 7 3 3 7.2-7.2'} />
         </svg>
       )}
     </span>
@@ -658,6 +659,7 @@ const MediaBubbleContent = memo(function MediaBubbleContent({
 });
 
 export interface SendDmOptions {
+  sticker?: boolean;
   replyTo?: LocalReplyPreview;
   mediaFile?: File;
   sentAt?: number;
@@ -684,6 +686,8 @@ export interface DirectChatPaneProps {
   onJumpToLatest?: () => Promise<void> | void;
   onJumpToMessage?: (messageId: string) => Promise<boolean>;
   onLatestVisibleMessage?: (conversationId: string, messageId: string) => void;
+  readBlocked?: boolean;
+  onMessagesRead?: (receipt: { senderId: string; recipientId: string; messageId: string; readIds: string[] }) => Promise<boolean>;
   preferredMicDeviceId?: string;
   audioDevices?: MediaDeviceInfo[];
   searchTrigger?: number;
@@ -730,6 +734,8 @@ export const DirectChatPane = memo(function DirectChatPane({
   onJumpToLatest,
   onJumpToMessage,
   onLatestVisibleMessage,
+  readBlocked = false,
+  onMessagesRead,
   preferredMicDeviceId = '',
   audioDevices = [],
   searchTrigger = 0,
@@ -1467,20 +1473,61 @@ export const DirectChatPane = memo(function DirectChatPane({
     stageMediaFiles(Array.from(event.dataTransfer.files ?? []));
   };
 
+  const readObstructed = Boolean(readBlocked || emojiOpen || searchOpen || profileModalOpen ||
+    sharedMediaOpen || lightboxItem || menuOpen || confirmClear || confirmClearMedia);
+  const reported = useRef(new Set<string>());
+  useEffect(() => { reported.current.clear(); }, [scopeKey, peerOnline]);
+  useEffect(() => {
+    const thread = threadRef.current;
+    if (!thread || !selfUserId || !onMessagesRead || readObstructed || historyStatus !== 'ready') return;
+    const incoming = new Set(messages.filter(m => m.senderId === peerUserId && !m.system).map(m => m.id));
+    const sent = reported.current;
+    let timer: number;
+    const check = () => {
+      if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+      const bounds = thread.getBoundingClientRect();
+      const ids: string[] = [];
+      for (const row of thread.querySelectorAll<HTMLElement>('[data-msg-id]')) {
+        const id = row.dataset.msgId;
+        if (!id || sent.has(id) || !incoming.has(id)) continue;
+        const box = row.getBoundingClientRect();
+        const visible = Math.min(box.bottom, bounds.bottom) - Math.max(box.top, bounds.top);
+        if (visible > 0 && visible >= Math.min(box.height, bounds.height) * .6) ids.push(id);
+      }
+      if (!ids.length) return;
+      ids.forEach(id => sent.add(id));
+      void onMessagesRead({ senderId: selfUserId, recipientId: peerUserId, messageId: ids[0], readIds: ids })
+        .catch(() => false).then(ok => { if (!ok) ids.forEach(id => sent.delete(id)); });
+    };
+    const schedule = () => { window.clearTimeout(timer); timer = window.setTimeout(check, 280); };
+    const observer = new ResizeObserver(schedule);
+    observer.observe(thread);
+    thread.addEventListener('scroll', schedule);
+    window.addEventListener('focus', schedule);
+    document.addEventListener('visibilitychange', schedule);
+    schedule();
+    return () => {
+      window.clearTimeout(timer);
+      observer.disconnect();
+      thread.removeEventListener('scroll', schedule);
+      window.removeEventListener('focus', schedule);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, [scopeKey, selfUserId, peerUserId, peerOnline, messages, historyStatus, readObstructed, onMessagesRead]);
+
   const reportLatestSeen = useCallback(() => {
     const thread = threadRef.current;
     const latest = messages.at(-1);
     if (!onLatestVisibleMessage || !latest || !thread || !canReportLatestDmViewport({
       ready: historyStatus === 'ready',
       hasNewer,
-      obstructed: Boolean(searchOpen || profileModalOpen || sharedMediaOpen || lightboxItem || menuOpen || confirmClear || confirmClearMedia),
+      obstructed: readObstructed,
       focused: document.hasFocus(),
       visibility: document.visibilityState,
       pixelsFromBottom: thread.scrollHeight - thread.scrollTop - thread.clientHeight
     })) return;
     onLatestVisibleMessage(conversationId, latest.id);
-  }, [conversationId, messages, onLatestVisibleMessage, historyStatus, hasNewer, searchOpen,
-    profileModalOpen, sharedMediaOpen, lightboxItem, menuOpen, confirmClear, confirmClearMedia]);
+  }, [conversationId, messages, onLatestVisibleMessage, historyStatus, hasNewer, readObstructed]);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(reportLatestSeen);
@@ -1574,7 +1621,8 @@ export const DirectChatPane = memo(function DirectChatPane({
     const start = Math.min(el?.selectionStart ?? current.length, current.length);
     const end = Math.min(el?.selectionEnd ?? current.length, current.length);
     const caret = start + emoji.length;
-    const next = `${current.slice(0, start)}${emoji}${current.slice(end)}`.slice(0, 4_000);
+    const next = `${current.slice(0, start)}${emoji}${current.slice(end)}`;
+    if (next.length > 4_000) return;
     commitDraft(next);
     if (!phone) setEmojiOpen(false);
     window.requestAnimationFrame(() => {
@@ -1791,7 +1839,7 @@ export const DirectChatPane = memo(function DirectChatPane({
         : msg.media?.kind === 'audio'
           ? '🎤 Áudio'
           : msg.media?.kind === 'image'
-            ? '📷 Foto'
+            ? msg.media.name === 'screenlink-sticker.webp' ? 'Figurinha' : '📷 Foto'
             : '';
     commitReplyTarget({
       id: msg.id,
@@ -2194,7 +2242,7 @@ export const DirectChatPane = memo(function DirectChatPane({
                               isAudioMedia
                                 ? 'is-audio-bubble'
                                 : mediaOnly
-                                  ? 'is-media-only'
+                                  ? msg.media?.name === 'screenlink-sticker.webp' ? 'is-media-only is-sticker' : 'is-media-only'
                                   : hasMedia
                                     ? 'has-media'
                                     : ''
@@ -2519,6 +2567,12 @@ export const DirectChatPane = memo(function DirectChatPane({
                       phone={false}
                       sheetProps={{}}
                       onSelect={handleInsertEmoji}
+                      owner={selfUserId || undefined}
+                      onSticker={async file => {
+                        const sent = await onSendMessage(peerUserId, '', { mediaFile: file, sticker: true });
+                        if (sent) setEmojiOpen(false);
+                        return sent;
+                      }}
                     />
                   </Suspense>
                 </div>

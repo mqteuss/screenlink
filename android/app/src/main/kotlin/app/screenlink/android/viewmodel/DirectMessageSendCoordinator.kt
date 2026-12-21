@@ -9,6 +9,7 @@ import app.screenlink.android.model.ChatMessage
  */
 object DirectMessageDeliveryPolicy {
     fun resolveNextDelivery(current: ChatDelivery?, target: ChatDelivery): ChatDelivery {
+        if (current == ChatDelivery.READ || target == ChatDelivery.READ) return ChatDelivery.READ
         if (current == ChatDelivery.DELIVERED && target != ChatDelivery.DELIVERED) {
             return ChatDelivery.DELIVERED
         }

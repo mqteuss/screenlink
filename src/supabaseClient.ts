@@ -530,6 +530,7 @@ export type EphemeralDmTypingPayload = {
 };
 
 export type EphemeralDmAckPayload = {
+  readIds?: string[];
   messageId: string;
   senderId: string;
   recipientId: string;
@@ -804,6 +805,9 @@ export function subscribeDirectMessages(
     .on('broadcast', { event: 'dm-ack' }, ({ payload }) => {
       if (!isValidDmAckPayload(payload)) return;
       callbacks.onAck({
+        readIds: Array.isArray(payload.readIds)
+          ? payload.readIds.slice(0, 64).filter(id => typeof id === 'string' && id.length > 0 && id.length <= 128)
+          : undefined,
         messageId: payload.messageId.slice(0, 128),
         senderId: payload.senderId.slice(0, 128),
         recipientId: payload.recipientId.slice(0, 128)

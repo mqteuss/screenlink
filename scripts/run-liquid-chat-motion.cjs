@@ -59,6 +59,13 @@ app.whenReady().then(async()=>{
     assert(await active('.sl-dm-menu-anchor > button'));
     await click('.sl-dm-emoji-anchor > button',true);
     await wait('!!document.querySelector(".emoji-picker")');
+    await wait('document.querySelectorAll(".emoji-picker-grid button").length >= 30');
+    assert(await ev(`(() => {
+      const panel = document.querySelector('.emoji-picker').getBoundingClientRect();
+      const cells = document.querySelectorAll('.emoji-picker-grid button');
+      const a = cells[0].getBoundingClientRect(), b = cells[1].getBoundingClientRect();
+      return panel.width >= 230 && panel.x >= 0 && panel.right <= innerWidth + 1 && a.right <= b.left + 1;
+    })()`), 'Emoji panel fits the window and neighboring cells do not overlap');
     assert.equal(await anim('.sl-dm-emoji-popover'),normal?'sl-chat-materialize':'none');
     await key('.emoji-picker input','Escape');
     await wait('!document.querySelector(".sl-dm-emoji-popover")');
@@ -107,6 +114,26 @@ app.whenReady().then(async()=>{
       await sleep(800);
       await click('.is-recording .sl-dm-send-btn',true);
       await wait('chatQA.audios[0]>0');
+      await click('.sl-dm-emoji-anchor > button');
+      await click('.sl-picker-tabs button:last-child');
+      await wait('document.querySelectorAll(".sl-sticker-grid img").length === 12');
+      await ev(`(async () => {
+        const photo = await fetch('/chat/cat-7.webp').then(r => r.blob());
+        const input = document.querySelector('.sl-stickers input');
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([photo], 'sample.webp', {type:'image/webp'}));
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change',{bubbles:true}));
+      })()`);
+      await wait('document.querySelector(".sl-sticker-preview img")?.naturalWidth === 384');
+      assert.equal(await ev(`(() => {
+        const ctx = document.createElement('canvas').getContext('2d');
+        ctx.drawImage(document.querySelector('.sl-sticker-preview img'),0,0);
+        return ctx.getImageData(0,0,1,1).data[3];
+      })()`), 0);
+      await click('.sl-sticker-preview > div:last-child > button:last-child');
+      await click('.sl-personal > button:first-child');
+      await wait('chatQA.writes.at(-1)?.name === "screenlink-sticker.webp"');
     }
     if(width===360) await click('.sl-dm-back-btn',true);
     await click('.sl-conv-list li:nth-child(2) button',true);

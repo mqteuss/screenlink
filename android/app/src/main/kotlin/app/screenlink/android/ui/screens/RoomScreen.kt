@@ -68,6 +68,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.EmojiEmotions
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.automirrored.rounded.ScreenShare
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.StopScreenShare
@@ -2086,6 +2088,12 @@ internal fun ChatBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var draft by rememberSaveable { mutableStateOf("") }
+    var pickerOpen by remember(roomCode) { mutableStateOf(false) }
+    if (pickerOpen) ChatPicker(
+        onDismiss = { pickerOpen = false },
+        onEmoji = { if (draft.length + it.length <= 1_000) draft += it },
+        onRoomSticker = onSend
+    )
     val compactHeight = LocalConfiguration.current.screenHeightDp in 1..420
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = messages.lastIndex.coerceAtLeast(0))
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -2272,7 +2280,7 @@ internal fun ChatBottomSheet(
                                                         )
                                                     }
                                                 }
-                                                ChatDelivery.DELIVERED -> {
+                                                ChatDelivery.DELIVERED, ChatDelivery.READ -> {
                                                     Icon(
                                                         imageVector = Icons.Rounded.DoneAll,
                                                         contentDescription = "Entregue",
@@ -2309,6 +2317,11 @@ internal fun ChatBottomSheet(
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it.take(1_000) },
+                    leadingIcon = {
+                        IconButton(onClick = { pickerOpen = true }, enabled = canSend) {
+                            Icon(Icons.Rounded.EmojiEmotions, "Emojis e figurinhas")
+                        }
+                    },
                     modifier = Modifier.weight(1f),
                     enabled = canSend,
                     placeholder = {
@@ -2364,6 +2377,14 @@ internal fun ChatBottomSheet(
 
 @Composable
 private fun ChatLinkedText(text: String) {
+    val sticker = remember(text) {
+        if (text.startsWith("🐾 [Gato ") && text.endsWith("]"))
+            text.removePrefix("🐾 [Gato ").substringBefore(" · ").toIntOrNull() else null
+    }
+    if (sticker != null && sticker in 1..12) {
+        StickerArt("cat-${sticker - 1}.webp", text, Modifier.size(150.dp))
+        return
+    }
     val annotated = remember(text) {
         buildAnnotatedString {
             append(text)

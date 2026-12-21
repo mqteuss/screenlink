@@ -1,0 +1,228 @@
+package app.screenlink.android.ui.screens
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Typeface
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.screenlink.android.data.*
+import kotlinx.coroutines.*
+import java.io.File
+import java.text.Normalizer
+
+private val groups = listOf("Carinhas e emoções", "Pessoas e corpo", "Componentes", "Animais e natureza",
+    "Comida e bebida", "Viagens e lugares", "Atividades", "Objetos", "Símbolos", "Bandeiras")
+private val marks = Regex("\\p{M}")
+private fun normalize(s: String) = Normalizer.normalize(s, Normalizer.Form.NFD).replace(marks, "").lowercase().trim()
+private data class Emoji(val group: Int, val glyph: String, val title: String, val search: String)
+private data class Catalog(val rows: List<Emoji>, val font: FontFamily)
+@Volatile private var cachedCatalog: Catalog? = null
+
+private fun loadCatalog(context: Context): Catalog {
+    cachedCatalog?.let { return it }
+    val rows = context.assets.open("emoji.tsv").bufferedReader().useLines { lines ->
+        lines.filter { it.isNotEmpty() }.map { line ->
+            val cells = line.split('\t')
+            Emoji(cells[0].toInt(), cells[1], cells[2], normalize(cells.drop(1).joinToString(" ")))
+        }.toList()
+    }
+    return Catalog(rows, FontFamily(Typeface.createFromAsset(context.assets, "NotoColorEmoji.ttf")))
+        .also { cachedCatalog = it }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ChatPicker(
+    onDismiss: () -> Unit,
+    onEmoji: (String) -> Unit,
+    owner: String? = null,
+    onSticker: (suspend (Uri) -> Boolean)? = null,
+    onRoomSticker: ((String) -> Boolean)? = null
+) {
+    var stickers by remember { mutableStateOf(false) }
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.72f).padding(horizontal = 12.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                FilterChip(!stickers, { stickers = false }, { Text("Emojis") })
+                FilterChip(stickers, { stickers = true }, { Text("Figurinhas") })
+                TextButton(onClick = onDismiss) { Text("Fechar") }
+            }
+            if (stickers) StickerTab(owner, onSticker, onRoomSticker, onDismiss)
+            else EmojiTab(owner) { onEmoji(it); onDismiss() }
+        }
+    }
+}
+
+@Composable
+private fun EmojiTab(owner: String?, onPick: (String) -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val catalog by produceState(initialValue = cachedCatalog) {
+        value = withContext(Dispatchers.IO) { loadCatalog(context) }
+    }
+    val data = catalog ?: return CircularProgressIndicator()
+    val prefs = remember { context.getSharedPreferences("recent-emoji", Context.MODE_PRIVATE) }
+    val key = owner ?: "room"
+    val recent = remember(key) { prefs.getString(key, "").orEmpty().split(' ').filter { it.isNotEmpty() } }
+    var query by remember { mutableStateOf("") }
+    var group by remember { mutableIntStateOf(0) }
+    val term = normalize(query)
+    val grid = rememberLazyGridState()
+    val rows = remember(data, group, term) {
+        when {
+            term.isNotEmpty() -> data.rows.filter { term in it.search }
+            group < 0 -> recent.mapNotNull { glyph -> data.rows.firstOrNull { it.glyph == glyph } }
+            else -> data.rows.filter { it.group == group }
+        }
+    }
+    LaunchedEffect(group, term) { grid.scrollToItem(0) }
+    OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+        placeholder = { Text("Buscar emoji") })
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(groups.size + 1) { i ->
+            FilterChip(group == i - 1 && term.isEmpty(), { group = i - 1; query = "" },
+                { Text(if (i == 0) "Recentes" else groups[i - 1]) })
+        }
+    }
+    if (rows.isEmpty()) Text("Nenhum emoji encontrado.")
+    LazyVerticalGrid(GridCells.Adaptive(46.dp), state = grid) {
+        items(rows, key = { it.glyph }) { row ->
+            Box(Modifier.height(48.dp).clickable(onClickLabel = row.title) {
+                prefs.edit().putString(key, (listOf(row.glyph) + recent).distinct().take(36).joinToString(" ")).apply()
+                onPick(row.glyph)
+            }, contentAlignment = Alignment.Center) {
+                Text(row.glyph, fontFamily = data.font, fontSize = 26.sp, lineHeight = 36.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StickerTab(owner: String?, send: (suspend (Uri) -> Boolean)?, room: ((String) -> Boolean)?, close: () -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val directory = remember(owner) { owner?.let { stickerDirectory(context, it) } }
+    val scope = rememberCoroutineScope()
+    var mine by remember(directory) { mutableStateOf(emptyList<File>()) }
+    var pack by remember { mutableStateOf(emptyList<String>()) }
+    var source by remember { mutableStateOf<Bitmap?>(null) }
+    var shape by remember { mutableStateOf(StickerShape.FIT) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf(false) }
+    fun perform(action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        error = false
+        scope.launch {
+            try { action() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { error = true }
+            finally { busy = false }
+        }
+    }
+    LaunchedEffect(directory) {
+        pack = withContext(Dispatchers.IO) { context.assets.open("stickers.txt").bufferedReader().use { it.readLines() } }
+        mine = withContext(Dispatchers.IO) {
+            directory?.listFiles().orEmpty().filter { it.name.startsWith("mine-") && it.extension == "webp" }.sortedByDescending { it.name }
+        }
+    }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) perform {
+            shape = StickerShape.FIT
+            source = withContext(Dispatchers.IO) { loadStickerSource(context, uri) }
+        }
+    }
+    if (error) Text("Não foi possível concluir. Tente novamente.", color = MaterialTheme.colorScheme.error)
+    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+    val photo = source
+    if (photo != null && directory != null) {
+        val preview = remember(photo, shape) { makeSticker(photo, shape) }
+        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Image(preview.asImageBitmap(), "Prévia sem bordas", Modifier.weight(1f).fillMaxWidth())
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(StickerShape.entries.size) { i ->
+                    val option = StickerShape.entries[i]
+                    FilterChip(option == shape, { shape = option }, { Text(option.label) })
+                }
+            }
+            Row {
+                TextButton(onClick = { source = null }) { Text("Cancelar") }
+                Button(enabled = !busy, onClick = { perform {
+                    val file = withContext(Dispatchers.IO) { saveSticker(directory, preview) }
+                    mine = listOf(file) + mine
+                    source = null
+                } }) { Text("Salvar figurinha") }
+            }
+        }
+        return
+    }
+    if (directory != null && send != null) {
+        TextButton(enabled = !busy, onClick = { pick.launch("image/*") }) { Text("＋ Criar figurinha") }
+    }
+    LazyVerticalGrid(GridCells.Adaptive(94.dp)) {
+        if (send != null) items(mine, key = { it.name }) { file ->
+            Box {
+                StickerArt(file, "Enviar minha figurinha", Modifier.fillMaxWidth().aspectRatio(1f).clickable {
+                    perform { if (send(Uri.fromFile(file))) close() else error = true }
+                })
+                IconButton(onClick = { perform {
+                    check(withContext(Dispatchers.IO) { file.delete() })
+                    mine = mine - file
+                } }, modifier = Modifier.align(Alignment.TopEnd).size(36.dp)) {
+                    Icon(Icons.Rounded.Close, "Excluir figurinha", Modifier.size(18.dp))
+                }
+            }
+        }
+        items(pack.size) { i ->
+            val asset = "cat-$i.webp"
+            StickerArt(asset, pack[i], Modifier.fillMaxWidth().aspectRatio(1f).clickable {
+                perform {
+                    val sent = if (room != null) room("🐾 [Gato ${i + 1} · ${pack[i]}]")
+                    else if (directory != null && send != null) {
+                        val file = withContext(Dispatchers.IO) {
+                            directory.mkdirs()
+                            File(directory, asset).also { out ->
+                                context.assets.open(asset).use { input -> out.outputStream().use { input.copyTo(it) } }
+                            }
+                        }
+                        send(Uri.fromFile(file))
+                    } else false
+                    if (sent) close() else error = true
+                }
+            })
+        }
+    }
+}
+
+@Composable
+internal fun StickerArt(source: Any, label: String, modifier: Modifier) {
+    val assets = LocalContext.current.assets
+    val bitmap by produceState<Bitmap?>(null, source) {
+        value = withContext(Dispatchers.IO) {
+            if (source is File) BitmapFactory.decodeFile(source.path)
+            else assets.open(source.toString()).use { BitmapFactory.decodeStream(it) }
+        }
+    }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        bitmap?.let { Image(it.asImageBitmap(), label, Modifier.fillMaxSize()) }
+    }
+}

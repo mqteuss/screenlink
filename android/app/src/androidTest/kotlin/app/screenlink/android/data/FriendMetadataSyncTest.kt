@@ -7,6 +7,8 @@ import android.database.sqlite.SQLiteDatabase
 import androidx.test.platform.app.InstrumentationRegistry
 import app.screenlink.android.model.CloudProfile
 import app.screenlink.android.model.FriendEntry
+import app.screenlink.android.model.ChatMessage
+import app.screenlink.android.model.ChatDelivery
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -14,7 +16,27 @@ import java.io.File
 import java.nio.file.Files
 
 class FriendMetadataSyncTest {
-    @Test fun identicalPollLeavesConversationStateAloneButUpdatesRealMetadataInScope() {
+    @Test fun readingUsesProtocolIdsAndCannotClearLaterArrivals() = withDb { db ->
+        val owner = "owner-a"
+        val peer = "peer-0"
+        val conversation = AccountScopePolicy.scopedConversationId(owner, peer)
+        db.syncFriendConversationMetadata(owner, listOf(
+            FriendEntry("friend-0", CloudProfile(peer, "handle", "Name", "orbit", "", 100), online = true)
+        ))
+        db.saveMessage(owner, conversation, ChatMessage("first", peer, "Ana", "Olá", 100), true)
+        db.saveMessage(owner, conversation, ChatMessage("second", peer, "Ana", "Oi", 200), true)
+        assertTrue(!db.markConversationReadIfLatest(owner, conversation, "first", 2))
+        assertTrue(!db.markConversationReadIfLatest(owner, conversation, "second", 1))
+        assertTrue(db.markConversationReadIfLatest(owner, conversation, "second", 2))
+        assertEquals(0, db.listConversations(owner).single().unreadCount)
+        db.saveMessage(owner, conversation, ChatMessage("out", owner, "Eu", "Oi", 300, delivery = ChatDelivery.SENT), false)
+        db.applyReadReceipt(owner, conversation, listOf("out", "second"))
+        db.updateMessageDelivery(owner, "out", ChatDelivery.DELIVERED)
+        assertEquals(ChatDelivery.READ, db.getMessageById(owner, "out")?.delivery)
+        assertTrue(db.getMessageById(owner, "second")?.delivery != ChatDelivery.READ)
+    }
+
+    private fun withDb(test: (LocalMessageDatabase) -> Unit) {
         val base = InstrumentationRegistry.getInstrumentation().targetContext
         val folder = Files.createTempDirectory(base.cacheDir.toPath(), "friend-metadata-").toFile()
         val context = object : ContextWrapper(base) {
@@ -28,7 +50,14 @@ class FriendMetadataSyncTest {
                 SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name).absolutePath, factory, errorHandler)
         }
         try {
-            LocalMessageDatabase(context).use { db ->
+            LocalMessageDatabase(context).use(test)
+        } finally {
+            folder.deleteRecursively()
+        }
+    }
+
+    @Test fun identicalPollLeavesConversationStateAloneButUpdatesRealMetadataInScope() {
+            withDb { db ->
                 val friends = List(100) { i ->
                     FriendEntry("friend-$i", CloudProfile("peer-$i", "handle$i", "Name $i", "orbit", "", 100), online = true)
                 }
@@ -76,9 +105,6 @@ class FriendMetadataSyncTest {
                 db.syncFriendConversationMetadata("owner-a", renamed)
                 assertEquals(listOf(renamedId), recordedUpdates(db))
             }
-        } finally {
-            folder.deleteRecursively()
-        }
     }
 
     private fun recordedUpdates(db: LocalMessageDatabase): List<String> =
